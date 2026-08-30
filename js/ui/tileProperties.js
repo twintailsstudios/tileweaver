@@ -236,9 +236,11 @@
                     }
                 }
             } else if (ts.image) {
+                const tw = ts.tilewidth || state.TILE_SIZE;
+                const th = ts.tileheight || state.TILE_SIZE;
                 const spacing = ts.spacing || 0;
                 const margin = ts.margin || 0;
-                const cols = Math.floor((ts.image.width - margin) / (state.TILE_SIZE + spacing));
+                const cols = Math.max(1, Math.floor((ts.image.width - 2 * margin + spacing) / (tw + spacing)));
 
                 if (activePropCol > 0) activePropCol--;
                 else if (activePropRow > 0) { activePropRow--; activePropCol = cols - 1; }
@@ -271,10 +273,12 @@
                     }
                 }
             } else if (ts.image) {
+                const tw = ts.tilewidth || state.TILE_SIZE;
+                const th = ts.tileheight || state.TILE_SIZE;
                 const spacing = ts.spacing || 0;
                 const margin = ts.margin || 0;
-                const cols = Math.floor((ts.image.width - margin) / (state.TILE_SIZE + spacing));
-                const rows = Math.floor((ts.image.height - margin) / (state.TILE_SIZE + spacing));
+                const cols = Math.max(1, Math.floor((ts.image.width - 2 * margin + spacing) / (tw + spacing)));
+                const rows = Math.max(1, Math.floor((ts.image.height - 2 * margin + spacing) / (th + spacing)));
 
                 if (activePropCol < cols - 1) activePropCol++;
                 else if (activePropRow < rows - 1) { activePropRow++; activePropCol = 0; }
@@ -498,7 +502,7 @@
                             const th = matchedTs.tileheight || state.TILE_SIZE;
                             const margin = matchedTs.margin || 0;
                             const spacing = matchedTs.spacing || 0;
-                            const tsCols = matchedTs.columns || Math.max(1, Math.floor((matchedTs.image.width - margin) / (tw + spacing)));
+                            const tsCols = matchedTs.columns || Math.max(1, Math.floor((matchedTs.image.width - 2 * margin + spacing) / (tw + spacing)));
                             let tx = obj.tx;
                             let ty = obj.ty;
                             if (tx === undefined || ty === undefined) {

@@ -1,6 +1,6 @@
 <!--
 ================================================================================
-TILEWEAVER v3.3.1 - RPG MAP & LEVEL EDITOR
+TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
 ================================================================================
 @fileoverview index.html - Primary Application Shell & Declarative DOM Layout
 @subsystem Core DOM & Application Shell
@@ -97,7 +97,7 @@ TILEWEAVER v3.3.1 - RPG MAP & LEVEL EDITOR
             "price": "0",
             "priceCurrency": "USD"
           },
-          "softwareVersion": "3.3.1",
+          "softwareVersion": "3.3.2",
           "image": "https://www.tileweaver.net/assets/tileweaver-og.png",
           "screenshot": "https://www.tileweaver.net/assets/tileweaver-og.png",
           "featureList": [
@@ -268,7 +268,7 @@ TILEWEAVER v3.3.1 - RPG MAP & LEVEL EDITOR
         <div class="flex items-center gap-3">
             <i class="ph-fill ph-map-trifold text-blue-500 text-2xl"></i>
             <h1 class="font-bold text-lg tracking-wide text-white flex items-center gap-2">
-                TileWeaver <span id="app-header-version" class="text-xs px-2 py-0.5 rounded bg-blue-600/30 text-blue-400 border border-blue-500/40 font-mono">v3.3.1</span>
+                TileWeaver <span id="app-header-version" class="text-xs px-2 py-0.5 rounded bg-blue-600/30 text-blue-400 border border-blue-500/40 font-mono">v3.3.2</span>
             </h1>
         </div>
         
@@ -335,6 +335,15 @@ TILEWEAVER v3.3.1 - RPG MAP & LEVEL EDITOR
                         <div class="flex flex-col">
                             <span class="font-semibold text-slate-100 group-hover:text-emerald-300 transition-colors">Game Engine Export (.json)</span>
                             <span class="text-[10px] text-slate-400 leading-tight mt-0.5">Universal format for Godot, Phaser, PixiJS, Unity & 2D engines</span>
+                        </div>
+                    </button>
+                    
+                    <!-- Option 2B: Phaser / Pre-Expanded Sub-Grid Export -->
+                    <button id="btn-export-preexpanded-tmj" class="w-full text-left px-3 py-2 hover:bg-slate-700 flex items-start gap-2.5 group transition-colors" title="Pre-decomposes dual-grid terrain into 16x16 sub-quadrant layers so Phaser and vanilla game engines can render multi-material transitions out of the box without plugins.">
+                        <i class="ph ph-grid-four text-teal-400 text-base mt-0.5 shrink-0"></i>
+                        <div class="flex flex-col">
+                            <span class="font-semibold text-slate-100 group-hover:text-teal-300 transition-colors">Phaser Pre-Expanded TMJ (.json)</span>
+                            <span class="text-[10px] text-slate-400 leading-tight mt-0.5">Pre-baked 16x16 sub-quadrants for vanilla game engines</span>
                         </div>
                     </button>
                     

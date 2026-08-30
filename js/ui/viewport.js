@@ -962,7 +962,7 @@
                             const isColl = Boolean(ts.isCollection && imgObj);
                             const stampCol = state.selectedStamp ? state.selectedStamp.col : 0;
                             const stampRow = state.selectedStamp ? state.selectedStamp.row : 0;
-                            const tsCols = ts.columns || (ts.image ? Math.max(1, Math.floor((ts.image.width - (ts.margin || 0)) / ((ts.tilewidth || state.TILE_SIZE) + (ts.spacing || 0)))) : 1);
+                            const tsCols = ts.columns || (ts.image ? Math.max(1, Math.floor((ts.image.width - 2 * (ts.margin || 0) + (ts.spacing || 0)) / ((ts.tilewidth || state.TILE_SIZE) + (ts.spacing || 0)))) : 1);
                             const localTileId = isColl ? (imgObj.tileId !== undefined ? imgObj.tileId : 0) : (stampRow * tsCols + stampCol);
 
                             const newObj = window.TileWeaver.objectInspector.createObjectOnActiveLayer({

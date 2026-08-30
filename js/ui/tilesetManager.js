@@ -1994,8 +1994,8 @@
         const margin = ts.margin || 0;
         const spacing = ts.spacing || 0;
 
-        const cols = Math.max(1, Math.floor((ts.image.width - margin) / (tw + spacing)));
-        const rows = Math.max(1, Math.floor((ts.image.height - margin) / (th + spacing)));
+        const cols = Math.max(1, Math.floor((ts.image.width - 2 * margin + spacing) / (tw + spacing)));
+        const rows = Math.max(1, Math.floor((ts.image.height - 2 * margin + spacing) / (th + spacing)));
 
         for (let r = 0; r < Math.min(rows, 6); r++) {
             for (let c = 0; c < Math.min(cols, 6); c++) {
@@ -2026,8 +2026,8 @@
         const margin = ts.margin || 0;
         const spacing = ts.spacing || 0;
 
-        const cols = Math.max(1, Math.floor((ts.image.width - margin) / (tw + spacing)));
-        const rows = Math.max(1, Math.floor((ts.image.height - margin) / (th + spacing)));
+        const cols = Math.max(1, Math.floor((ts.image.width - 2 * margin + spacing) / (tw + spacing)));
+        const rows = Math.max(1, Math.floor((ts.image.height - 2 * margin + spacing) / (th + spacing)));
 
         const newMargin = margin + extrude;
         const newSpacing = spacing + (2 * extrude);

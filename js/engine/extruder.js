@@ -72,8 +72,8 @@
             throw new Error("Invalid source image dimensions.");
         }
 
-        const cols = Math.floor((srcWidth - margin) / (tileWidth + spacing));
-        const rows = Math.floor((srcHeight - margin) / (tileHeight + spacing));
+        const cols = Math.floor((srcWidth - 2 * margin + spacing) / (tileWidth + spacing));
+        const rows = Math.floor((srcHeight - 2 * margin + spacing) / (tileHeight + spacing));
 
         if (cols <= 0 || rows <= 0) {
             throw new Error(`Cannot extrude image of size ${srcWidth}x${srcHeight} with tile size ${tileWidth}x${tileHeight}`);

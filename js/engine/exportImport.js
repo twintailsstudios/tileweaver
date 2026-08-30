@@ -147,7 +147,7 @@
                 spacing: t.spacing || 0,
                 tilewidth: t.tilewidth || state.TILE_SIZE,
                 tileheight: t.tileheight || state.TILE_SIZE,
-                columns: t.columns || (t.image ? Math.floor((t.image.width - (t.margin || 0)) / ((t.tilewidth || state.TILE_SIZE) + (t.spacing || 0))) : 0),
+                columns: t.columns || (t.image ? Math.max(1, Math.floor((t.image.width - 2 * (t.margin || 0) + (t.spacing || 0)) / ((t.tilewidth || state.TILE_SIZE) + (t.spacing || 0)))) : 0),
                 tilecount: t.tilecount || 0,
                 firstgid: t.firstgid || 1,
                 tileProperties: t.tileProperties || {},
@@ -223,7 +223,7 @@
     function exportTiledTMJ(filename = "map_game_engine.json") {
         let currentGid = 1;
         const tilesetMeta = (state.tilesets || []).map(ts => {
-            const firstgid = ts.firstgid !== undefined ? ts.firstgid : currentGid;
+            const firstgid = currentGid;
 
             if (ts.isCollection) {
                 const imageCount = ts.images ? ts.images.length : 0;
@@ -314,10 +314,10 @@
             const tw = ts.tilewidth || state.TILE_SIZE;
             const th = ts.tileheight || state.TILE_SIZE;
 
-            const cols = ts.columns !== undefined ? ts.columns : (ts.image ? Math.floor((ts.image.width - margin) / (tw + spacing)) : 1);
-            const rows = ts.image ? Math.floor((ts.image.height - margin) / (th + spacing)) : 1;
+            const cols = ts.columns !== undefined ? ts.columns : (ts.image ? Math.max(1, Math.floor((ts.image.width - 2 * margin + spacing) / (tw + spacing))) : 1);
+            const rows = ts.image ? Math.max(1, Math.floor((ts.image.height - 2 * margin + spacing) / (th + spacing))) : 1;
             const tilecount = ts.tilecount !== undefined ? ts.tilecount : (cols * rows);
-            currentGid = firstgid + tilecount;
+            currentGid = firstgid + Math.max(1, tilecount);
 
             // Generate asset relative image path referencing original path or assets/ folder
             let imagePath = '';
@@ -359,22 +359,49 @@
 
             // 2. Export Tile Gameplay Properties (from Tile Properties Inspector)
             if (ts.tileProperties) {
+                const processedLocalIds = new Set();
                 Object.entries(ts.tileProperties).forEach(([key, props]) => {
-                    const [txStr, tyStr] = key.split('_');
-                    const tx = parseInt(txStr);
-                    const ty = parseInt(tyStr);
+                    if (!props || typeof props !== 'object') return;
+                    
+                    // Match key format: "tx_ty" or "tile_tx_ty"
+                    const match = key.match(/^(?:tile_)?(\d+)_(\d+)$/);
+                    if (!match) return; // Skip non-grid keys or malformed keys
+                    
+                    const tx = parseInt(match[1], 10);
+                    const ty = parseInt(match[2], 10);
+                    if (isNaN(tx) || isNaN(ty)) return;
+                    
                     const localId = ty * cols + tx;
+                    if (processedLocalIds.has(localId)) return;
+                    processedLocalIds.add(localId);
+
                     let existing = tilesArr.find(t => t.id === localId);
                     if (!existing) {
                         existing = { id: localId, properties: [] };
                         tilesArr.push(existing);
                     }
                     existing.properties = existing.properties || [];
+
+                    // Unpack and flatten custom properties
+                    if (props.custom && typeof props.custom === 'object') {
+                        Object.entries(props.custom).forEach(([k, v]) => {
+                            if (v !== undefined && !existing.properties.some(p => p.name === k)) {
+                                existing.properties.push({
+                                    name: k,
+                                    type: typeof v === 'number' ? (Number.isInteger(v) ? 'int' : 'float') : typeof v === 'boolean' ? 'bool' : 'string',
+                                    value: v
+                                });
+                            }
+                        });
+                    }
+
+                    // Export top-level tile gameplay properties (skipping internal wrapper keys)
+                    const internalKeys = new Set(['custom', 'isCollection', 'key', 'tileKey', 'id']);
                     Object.entries(props).forEach(([pName, pVal]) => {
-                        if (!existing.properties.some(p => p.name === pName)) {
+                        if (!internalKeys.has(pName) && pVal !== undefined && typeof pVal !== 'object' && !existing.properties.some(p => p.name === pName)) {
                             existing.properties.push({
                                 name: pName,
-                                type: typeof pVal === 'number' ? 'int' : typeof pVal === 'boolean' ? 'bool' : 'string',
+                                type: typeof pVal === 'number' ? (Number.isInteger(pVal) ? 'int' : 'float') : typeof pVal === 'boolean' ? 'bool' : 'string',
                                 value: pVal
                             });
                         }
@@ -600,7 +627,7 @@
 
             const layerProps = [];
             if (l.locked) layerProps.push({ name: "locked", type: "bool", value: true });
-            if (l.terrainVertices && Array.isArray(l.terrainVertices) && l.terrainVertices.some(row => Array.isArray(row) && row.some(v => v !== 0))) {
+            if (l.terrainVertices && Array.isArray(l.terrainVertices)) {
                 layerProps.push({ name: "terrainVertices", type: "string", value: JSON.stringify(l.terrainVertices) });
             }
 
@@ -1286,8 +1313,8 @@
                             tileheight: rawTs.tileheight || rawTs.tileSize || state.TILE_SIZE,
                             imagewidth: rawTs.imagewidth || (loadedImage ? loadedImage.width : 160),
                             imageheight: rawTs.imageheight || (loadedImage ? loadedImage.height : 160),
-                            columns: rawTs.columns !== undefined ? rawTs.columns : (loadedImage ? Math.max(1, Math.floor((loadedImage.width - (rawTs.margin || 0)) / ((rawTs.tilewidth || state.TILE_SIZE) + (rawTs.spacing || 0)))) : 5),
-                            tilecount: rawTs.tilecount !== undefined ? rawTs.tilecount : (loadedImage ? (Math.max(1, Math.floor((loadedImage.width - (rawTs.margin || 0)) / ((rawTs.tilewidth || state.TILE_SIZE) + (rawTs.spacing || 0)))) * Math.max(1, Math.floor((loadedImage.height - (rawTs.margin || 0)) / ((rawTs.tileheight || state.TILE_SIZE) + (rawTs.spacing || 0))))) : 0),
+                            columns: rawTs.columns !== undefined ? rawTs.columns : (loadedImage ? Math.max(1, Math.floor((loadedImage.width - 2 * (rawTs.margin || 0) + (rawTs.spacing || 0)) / ((rawTs.tilewidth || state.TILE_SIZE) + (rawTs.spacing || 0)))) : 5),
+                            tilecount: rawTs.tilecount !== undefined ? rawTs.tilecount : (loadedImage ? (Math.max(1, Math.floor((loadedImage.width - 2 * (rawTs.margin || 0) + (rawTs.spacing || 0)) / ((rawTs.tilewidth || state.TILE_SIZE) + (rawTs.spacing || 0)))) * Math.max(1, Math.floor((loadedImage.height - 2 * (rawTs.margin || 0) + (rawTs.spacing || 0)) / ((rawTs.tileheight || state.TILE_SIZE) + (rawTs.spacing || 0))))) : 0),
                             tiles: rawTs.tiles || [],
                             image: loadedImage,
                             margin: rawTs.margin || 0,
@@ -1407,7 +1434,7 @@
                                         const tw = matchedTs.tilewidth || state.TILE_SIZE;
                                         const spacing = matchedTs.spacing || 0;
                                         const margin = matchedTs.margin || 0;
-                                        const tsCols = matchedTs.columns || (matchedTs.imagewidth ? Math.floor((matchedTs.imagewidth - margin) / (tw + spacing)) : (matchedTs.image ? Math.floor((matchedTs.image.width - margin) / (tw + spacing)) : 1));
+                                        const tsCols = matchedTs.columns || (matchedTs.imagewidth ? Math.max(1, Math.floor((matchedTs.imagewidth - 2 * margin + spacing) / (tw + spacing))) : (matchedTs.image ? Math.max(1, Math.floor((matchedTs.image.width - 2 * margin + spacing) / (tw + spacing))) : 1));
                                         if (tx === undefined || ty === undefined) {
                                             localTileId = (localTileId !== undefined) ? localTileId : diff;
                                             tx = localTileId % tsCols;
@@ -1757,11 +1784,223 @@
         showMessage(`Exported Packed Atlas PNG (${cleanName}, ${totalWidth}x${totalHeight}px)`, "success");
     }
 
+    /**
+     * Exports Pre-Expanded Dual-Grid Sub-Quadrant TMJ level format for Phaser & vanilla game engines.
+     * Decomposes all 32x32 dual-grid terrain layers into 16x16 sub-quadrant tile layers (2W x 2H),
+     * allowing standard game engine renderers without custom plugins to render seamless dual-grid terrain out of the box.
+     * @param {string} [filename="map_phaser_preexpanded.json"] - Output TMJ filename
+     */
+    function exportPreExpandedTMJ(filename = "map_phaser_preexpanded.json") {
+        const subTileSize = Math.floor(state.TILE_SIZE / 2);
+        const subWidth = state.mapWidth * 2;
+        const subHeight = state.mapHeight * 2;
+
+        let currentGid = 1;
+        const tilesetMeta = (state.tilesets || []).map(ts => {
+            const firstgid = currentGid;
+            const margin = ts.margin || 0;
+            const spacing = ts.spacing || 0;
+            const baseCols = ts.columns !== undefined ? ts.columns : (ts.image ? Math.max(1, Math.floor((ts.image.width - 2 * margin + spacing) / (state.TILE_SIZE + spacing))) : 1);
+            const baseRows = ts.image ? Math.max(1, Math.floor((ts.image.height - 2 * margin + spacing) / (state.TILE_SIZE + spacing))) : 1;
+
+            const cols16 = baseCols * 2;
+            const rows16 = baseRows * 2;
+            const tilecount = cols16 * rows16;
+            currentGid = firstgid + Math.max(1, tilecount);
+
+            let imagePath = ts.imagePath || ts.filename || `${ts.name.toLowerCase().replace(/\s+/g, '_')}.png`;
+            if (!imagePath.startsWith('assets/') && !imagePath.includes('/') && !imagePath.includes(':')) {
+                imagePath = `assets/${imagePath}`;
+            }
+
+            return {
+                firstgid,
+                name: ts.name,
+                image: imagePath,
+                imagewidth: ts.imagewidth || (ts.image ? ts.image.width : baseCols * state.TILE_SIZE),
+                imageheight: ts.imageheight || (ts.image ? ts.image.height : baseRows * state.TILE_SIZE),
+                tilewidth: subTileSize,
+                tileheight: subTileSize,
+                margin,
+                spacing,
+                columns: cols16,
+                tilecount,
+                properties: [
+                    { name: "tilesetId", type: "string", value: ts.id },
+                    { name: "isSubQuadrant16", type: "bool", value: true }
+                ]
+            };
+        });
+
+        // Helper: resolves 16x16 quadrant GID for a cell quadrant
+        const resolveQuadGID = (col, row, vTL, vTR, vBL, vBR, quadIndex, firstgid, columns) => {
+            const quadAnchorVal = (quadIndex === 0) ? vTL : (quadIndex === 1 ? vTR : (quadIndex === 2 ? vBL : vBR));
+            let vHoriz, vVert, vDiag;
+            if (quadIndex === 0) { vHoriz = vTR; vVert = vBL; vDiag = vBR; }
+            else if (quadIndex === 1) { vHoriz = vTL; vVert = vBR; vDiag = vBL; }
+            else if (quadIndex === 2) { vHoriz = vBR; vVert = vTL; vDiag = vTR; }
+            else { vHoriz = vBL; vVert = vTR; vDiag = vTL; }
+
+            let partnerVal = null;
+            let isHoriz = false;
+            let isVert = false;
+
+            if (vHoriz === quadAnchorVal && vVert === quadAnchorVal && vDiag === quadAnchorVal) {
+                partnerVal = null;
+            } else if (vHoriz === quadAnchorVal && vVert !== quadAnchorVal) {
+                partnerVal = vVert; isVert = true;
+            } else if (vVert === quadAnchorVal && vHoriz !== quadAnchorVal) {
+                partnerVal = vHoriz; isHoriz = true;
+            } else if (vHoriz !== quadAnchorVal && vVert !== quadAnchorVal) {
+                partnerVal = (vHoriz === vVert) ? vHoriz : (vVert === vDiag ? vHoriz : vVert);
+                if (vVert === vDiag) isHoriz = true;
+                else isVert = true;
+            } else if (vDiag !== quadAnchorVal) {
+                partnerVal = vDiag;
+            }
+
+            if (partnerVal === null) {
+                const mat = (state.materials || []).find(m => m.vertexVal === quadAnchorVal);
+                const tx = mat ? (mat.tx * 2) + (quadIndex % 2) : (quadIndex % 2);
+                const ty = mat ? (mat.ty * 2) + Math.floor(quadIndex / 2) : Math.floor(quadIndex / 2);
+                return firstgid + (ty * columns + tx);
+            }
+
+            const at = (state.autotiles || []).find(a => a.mode === 'dualgrid' || a.isDualGrid) || state.autotiles?.[0];
+            if (!at || !at.mapping) {
+                return firstgid + ((quadIndex % 2) + (Math.floor(quadIndex / 2) * columns));
+            }
+
+            let bitmask = 0;
+            const overlayVal = partnerVal;
+            if (isHoriz) {
+                const c0 = (quadIndex === 0 || quadIndex === 1) ? vTL : vBL;
+                const c1 = (quadIndex === 0 || quadIndex === 1) ? vTR : vBR;
+                bitmask = (c0 === overlayVal ? 1 : 0) | (c1 === overlayVal ? 2 : 0) | (c0 === overlayVal ? 4 : 0) | (c1 === overlayVal ? 8 : 0);
+            } else if (isVert) {
+                const r0 = (quadIndex === 0 || quadIndex === 2) ? vTL : vTR;
+                const r1 = (quadIndex === 0 || quadIndex === 2) ? vBL : vBR;
+                bitmask = (r0 === overlayVal ? 1 : 0) | (r0 === overlayVal ? 2 : 0) | (r1 === overlayVal ? 4 : 0) | (r1 === overlayVal ? 8 : 0);
+            } else {
+                bitmask = (vTL === overlayVal ? 1 : 0) | (vTR === overlayVal ? 2 : 0) | (vBL === overlayVal ? 4 : 0) | (vBR === overlayVal ? 8 : 0);
+            }
+
+            const slot = at.mapping[`grid_${bitmask}`] || at.mapping['grid_0'] || { tx: 0, ty: 0 };
+            const baseTx = Array.isArray(slot) ? slot[0].tx : (slot.tx || 0);
+            const baseTy = Array.isArray(slot) ? slot[0].ty : (slot.ty || 0);
+
+            const subTx = (baseTx * 2) + (quadIndex % 2);
+            const subTy = (baseTy * 2) + Math.floor(quadIndex / 2);
+            return firstgid + (subTy * columns + subTx);
+        };
+
+        const layers = (state.mapLayers || []).map((l, idx) => {
+            if (l.type === 'objectgroup') {
+                return {
+                    id: l.id || (idx + 1),
+                    name: l.name,
+                    type: "objectgroup",
+                    visible: l.visible !== undefined ? l.visible : true,
+                    opacity: l.opacity !== undefined ? l.opacity : 1.0,
+                    objects: (l.objects || []).map(obj => ({
+                        id: obj.id,
+                        name: obj.name || '',
+                        type: obj.type || obj.class || '',
+                        x: obj.x,
+                        y: obj.y,
+                        width: obj.width,
+                        height: obj.height,
+                        rotation: obj.rotation || 0,
+                        gid: obj.gid,
+                        visible: obj.visible !== undefined ? obj.visible : true,
+                        properties: obj.properties || []
+                    }))
+                };
+            }
+
+            const isDualGrid = l.terrainVertices && Array.isArray(l.terrainVertices);
+            const tsMeta = tilesetMeta[0] || { firstgid: 1, columns: 1 };
+            const firstgid = tsMeta.firstgid;
+            const columns = tsMeta.columns;
+
+            const flatData = [];
+            const verts = l.terrainVertices || [];
+
+            for (let subR = 0; subR < subHeight; subR++) {
+                const r = Math.floor(subR / 2);
+                const isSubBottom = (subR % 2 === 1);
+
+                for (let subC = 0; subC < subWidth; subC++) {
+                    const c = Math.floor(subC / 2);
+                    const isSubRight = (subC % 2 === 1);
+                    const quadIndex = (isSubBottom ? 2 : 0) + (isSubRight ? 1 : 0);
+
+                    if (isDualGrid && verts.length > 0) {
+                        const vTL = (r < verts.length && c < verts[r].length) ? verts[r][c] : 0;
+                        const vTR = (r < verts.length && c + 1 < verts[r].length) ? verts[r][c + 1] : 0;
+                        const vBL = (r + 1 < verts.length && c < verts[r + 1].length) ? verts[r + 1][c] : 0;
+                        const vBR = (r + 1 < verts.length && c + 1 < verts[r + 1].length) ? verts[r + 1][c + 1] : 0;
+
+                        const gid = resolveQuadGID(c, r, vTL, vTR, vBL, vBR, quadIndex, firstgid, columns);
+                        flatData.push(gid);
+                    } else {
+                        const cell = (l.data && l.data[r]) ? l.data[r][c] : null;
+                        if (cell) {
+                            const localBaseTx = (cell.tx || 0) * 2 + (isSubRight ? 1 : 0);
+                            const localBaseTy = (cell.ty || 0) * 2 + (isSubBottom ? 1 : 0);
+                            flatData.push(firstgid + (localBaseTy * columns + localBaseTx));
+                        } else {
+                            flatData.push(0);
+                        }
+                    }
+                }
+            }
+
+            return {
+                id: l.id || (idx + 1),
+                name: l.name,
+                type: "tilelayer",
+                visible: l.visible !== undefined ? l.visible : true,
+                opacity: l.opacity !== undefined ? l.opacity : 1.0,
+                width: subWidth,
+                height: subHeight,
+                data: flatData
+            };
+        });
+
+        const exportObj = {
+            compressionlevel: -1,
+            height: subHeight,
+            width: subWidth,
+            tilewidth: subTileSize,
+            tileheight: subTileSize,
+            infinite: false,
+            nextlayerid: layers.length + 1,
+            nextobjectid: 1,
+            orientation: "orthogonal",
+            renderorder: "right-down",
+            tiledversion: "1.10.0",
+            type: "map",
+            version: "1.10",
+            tilesets: tilesetMeta,
+            layers: layers,
+            properties: [
+                { name: "isPreExpandedSubGrid", type: "bool", value: true },
+                { name: "baseTileSize", type: "int", value: state.TILE_SIZE },
+                { name: "materials", type: "string", value: JSON.stringify(state.materials || []) }
+            ]
+        };
+
+        (window.TileWeaver.exportImport.downloadFile || downloadFile)(JSON.stringify(exportObj, null, 2), filename, "application/json");
+        showMessage(`Exported Phaser Pre-Expanded Sub-Grid Map (${filename})`, "success");
+    }
+
     // Expose export/import engine on window.TileWeaver namespace
     window.TileWeaver.exportImport = {
         downloadFile,
         exportNativeJSON,
         exportTiledTMJ,
+        exportPreExpandedTMJ,
         exportPNG,
         exportPackedAtlas,
         importMapJSON,

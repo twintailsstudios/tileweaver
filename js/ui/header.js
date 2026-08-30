@@ -30,6 +30,7 @@
         const {
             exportNativeJSON,
             exportTiledTMJ,
+            exportPreExpandedTMJ,
             exportPNG,
             exportPackedAtlas
         } = window.TileWeaver.exportImport || {};
@@ -201,6 +202,9 @@
         }
         if (exportTiledTMJ) {
             document.getElementById('btn-export-tmj')?.addEventListener('click', () => exportTiledTMJ("map_game_engine.json"));
+        }
+        if (exportPreExpandedTMJ) {
+            document.getElementById('btn-export-preexpanded-tmj')?.addEventListener('click', () => exportPreExpandedTMJ("map_phaser_preexpanded.json"));
         }
         if (exportPackedAtlas) {
             document.getElementById('btn-export-atlas')?.addEventListener('click', () => exportPackedAtlas());

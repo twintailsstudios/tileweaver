@@ -502,8 +502,8 @@
                 const th = ts.tileheight || state.TILE_SIZE;
                 const margin = ts.margin || 0;
                 const spacing = ts.spacing || 0;
-                const cols = ts.columns !== undefined ? ts.columns : Math.max(1, Math.floor((ts.image.width - margin) / (tw + spacing)));
-                const rows = Math.max(1, Math.floor((ts.image.height - margin) / (th + spacing)));
+                const cols = ts.columns !== undefined ? ts.columns : Math.max(1, Math.floor((ts.image.width - 2 * margin + spacing) / (tw + spacing)));
+                const rows = Math.max(1, Math.floor((ts.image.height - 2 * margin + spacing) / (th + spacing)));
                 const count = ts.tilecount !== undefined ? ts.tilecount : (cols * rows);
                 currentGid += count;
             } else {
@@ -540,7 +540,7 @@
                                 const tw = ts.tilewidth || state.TILE_SIZE;
                                 const spacing = ts.spacing || 0;
                                 const margin = ts.margin || 0;
-                                const tsCols = ts.columns !== undefined ? ts.columns : (ts.image ? Math.max(1, Math.floor((ts.image.width - margin) / (tw + spacing))) : 1);
+                                const tsCols = ts.columns !== undefined ? ts.columns : (ts.image ? Math.max(1, Math.floor((ts.image.width - 2 * margin + spacing) / (tw + spacing))) : 1);
                                 if (obj.tx !== undefined && obj.ty !== undefined) {
                                     localTileId = obj.ty * tsCols + obj.tx;
                                     obj.localTileId = localTileId;
