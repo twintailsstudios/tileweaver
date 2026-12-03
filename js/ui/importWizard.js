@@ -349,7 +349,8 @@
                     const reqNameLower = reqName.toLowerCase();
                     const reqBase = reqFileLower.replace(/\.[^/.]+$/, "");
 
-                    const isEmbedded = (reqFileLower && embeddedSet.has(reqFileLower)) ||
+                    const isEmbedded = Boolean(req.hasEmbeddedData) ||
+                                       (reqFileLower && embeddedSet.has(reqFileLower)) ||
                                        (reqNameLower && embeddedSet.has(reqNameLower)) ||
                                        (reqBase && embeddedSet.has(reqBase));
 

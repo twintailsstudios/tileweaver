@@ -1,11 +1,17 @@
 /**
  * @fileoverview TileWeaver - Global Unique Material Terrain Swatch Subsystem (V2 Studio)
  * @subsystem Modals, Wizards & Material Studio
+ * @archetype Interactive-DOMStudioController
+ * @tickBudget <= 0.05ms Viewport HUD hotkeys; sub-16.6ms studio panel rendering with precalculated frequencies
+ * @spatialAOI Viewport-local canvas HUD ribbon + map-wide terrainVertices frequency scan on panel refresh
+ * @databaseResilience N/A (Client-side browser & headless Node editor state)
+ * @memoryGC Batched DocumentFragment DOM assembly; zero per-frame allocations during idle/brush strokes
+ * @authors TastyTails & TileWeaver Engineering
  * @frameBudget 0.05ms Viewport HUD hotkeys, sub-16.6ms studio panel rendering with precalculated frequencies
  * @coordinateSpace 2D Vertex Array [y][x] to Dual-Grid Corner Indices (0..15)
- * @stateInvariants Single-source-of-truth state.materials, state.terrainStrokeValue, state.activeMaterialId
+ * @stateInvariants Single-source-of-truth state.materials (including ecological aiMaterial), state.terrainStrokeValue, state.activeMaterialId
  * @historyTracked pushHistoryState() recorded on priority reorder, swap, duplicate, deletion, property save
- * @exportCompatibility Native JSON v3.3 / Tiled TMJ 1.10+
+ * @exportCompatibility Native JSON v3.3 / Tiled TMJ 1.10+ / NPC_Alpha WorldMap.fromTiledJSON
  * --------------------------------------------------------------------------------------
  * Handles:
  * 1. Synchronizing unique materials from registered autotiles (`state.autotiles`).
@@ -40,6 +46,177 @@
     /** Active material ID inside inline quick properties drawer */
     let activeQuickDrawerMaterialId = null;
 
+    /** Memoized UI transition frequencies cache keyed by terrainVerticesRevision */
+    let cachedUiFreqsKey = '';
+    let cachedUiFreqsValue = null;
+    let swatchSearchRaf = null;
+
+    function escapeHtml(val) {
+        if (window.TileWeaver.dom && typeof window.TileWeaver.dom.escapeHtml === 'function') {
+            return window.TileWeaver.dom.escapeHtml(val);
+        }
+        return String(val ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    /**
+     * Authoritative ecological terrain presets provisioned on `alpha_ground_set` so designers
+     * can paint NPC stealth cover, grazing flora, reptile basking stones, and plateau ramps out-of-the-box.
+     */
+    const ALPHA_ECOLOGICAL_SWATCH_PRESETS = Object.freeze([
+        Object.freeze({ id: 'mat_tall_grass', name: 'Tall Grass', color: '#16a34a', tx: 19, ty: 1, aiMaterial: 'tall_grass' }),
+        Object.freeze({ id: 'mat_clover_patch', name: 'Clover Patch', color: '#4ade80', tx: 20, ty: 1, aiMaterial: 'edible_vegetation' }),
+        Object.freeze({ id: 'mat_sunlit_basking_stone', name: 'Sunlit Basking Stone', color: '#f59e0b', tx: 2, ty: 2, aiMaterial: 'sunbathing_spot' }),
+        Object.freeze({ id: 'mat_plateau_ramp', name: 'Plateau Ramp', color: '#a8a29e', tx: 21, ty: 1, aiMaterial: 'elevated_terrain' })
+    ]);
+
+    /**
+     * Infers a sensible canonical `aiMaterial` default from a material's display name and structural flags
+     * when no explicit `aiMaterial` has been authored yet.
+     *
+     * @param {string} name - Human-readable material name
+     * @param {boolean} isCliff - Whether the material is a 3D cliff autotile
+     * @param {boolean} isWall - Whether the material is a 16-tile wall/fence autotile
+     * @returns {string} Canonical `aiMaterial` string or `''`
+     */
+    function inferDefaultAiMaterial(name, isCliff, isWall) {
+        if (isCliff) return 'elevated_terrain';
+        if (isWall) return 'boulder';
+        const lower = String(name || '').trim().toLowerCase();
+        if (!lower) return '';
+        if (lower.includes('water') || lower.includes('river') || lower.includes('lake') || lower.includes('pond')) return 'water_source';
+        if (lower.includes('tall grass') || lower.includes('tall_grass')) return 'tall_grass';
+        if (lower.includes('clover') || lower.includes('edible') || lower.includes('flora')) return 'edible_vegetation';
+        if (lower.includes('basking') || lower.includes('sunlit') || lower.includes('sunbath')) return 'sunbathing_spot';
+        if (lower.includes('ramp') || lower.includes('plateau') || lower.includes('elevat')) return 'elevated_terrain';
+        if (lower.includes('sanctuary') || lower.includes('indoor')) return 'indoor_sanctuary';
+        if (lower.includes('tree')) return 'tree';
+        if (lower.includes('bush')) return 'bush';
+        if (lower.includes('grass') || lower.includes('dirt') || lower.includes('sand') || lower.includes('meadow')) return 'ground';
+        return '';
+    }
+
+    /**
+     * Synchronizes a material's `aiMaterial` tag onto its anchor tile entry in `tileset.tileProperties`
+     * so Tiled TMJ exports emit per-GID `aiMaterial` properties readable by `WorldMap.fromTiledJSON`.
+     *
+     * @param {Object} mat - Material swatch object
+     */
+    function syncMaterialAnchorTileAiProperty(mat) {
+        if (!mat || !state.tilesets) return;
+        const ts = state.tilesets.find(t => t.id === mat.tilesetId);
+        if (!ts || ts.isCollection) return;
+        const tx = typeof mat.tx === 'number' ? mat.tx : 0;
+        const ty = typeof mat.ty === 'number' ? mat.ty : 0;
+        const rawKey = `${tx}_${ty}`;
+        const tileKey = `tile_${tx}_${ty}`;
+        ts.tileProperties = ts.tileProperties || {};
+        const existing = ts.tileProperties[rawKey] || ts.tileProperties[tileKey];
+        if (!mat.aiMaterial) {
+            if (existing && existing.aiMaterial) {
+                existing.aiMaterial = '';
+            }
+            return;
+        }
+        const baseProps = existing || {
+            name: mat.name || '',
+            terrainType: 'Meadow',
+            passable: (mat.aiMaterial === 'water_source' || mat.aiMaterial === 'cliff_wall' || mat.aiMaterial === 'boulder') ? 'solid' : 'passable',
+            speedMult: 1.0,
+            isLadder: false,
+            isDamage: false,
+            isBush: mat.aiMaterial === 'tall_grass' || mat.aiMaterial === 'bush',
+            aiMaterial: mat.aiMaterial,
+            custom: {}
+        };
+        baseProps.aiMaterial = mat.aiMaterial;
+        ts.tileProperties[rawKey] = baseProps;
+        ts.tileProperties[tileKey] = baseProps;
+    }
+
+    /**
+     * Provisions the 4 canonical ecological terrain swatches (`Tall Grass`, `Clover Patch`,
+     * `Sunlit Basking Stone`, `Plateau Ramp`) whenever an `alpha_ground_set` tileset is loaded.
+     * WHY: Guarantees designers opening `alpha_map.json` in TileWeaver immediately see paintable
+     * NPC ecological swatches without perturbing synthetic unit-test tilesets.
+     *
+     * @param {boolean} [force=false] - Re-seed missing ecological swatches even if already seeded once
+     * @returns {number} Count of newly added ecological swatches
+     */
+    function ensureAlphaGroundEcologicalSwatches(force = false) {
+        if (!Array.isArray(state.tilesets) || state.tilesets.length === 0) return 0;
+        const alphaTs = state.tilesets.find(t => {
+            const n = String(t.name || '').toLowerCase();
+            const f = String(t.filename || t.imagePath || '').toLowerCase();
+            return n === 'alpha_ground_set' || f.includes('alpha_ground_set');
+        });
+        if (!alphaTs) return 0;
+        if (state.projectProfile !== 'ecological') {
+            state.projectProfile = 'ecological';
+            if (window.TileWeaver.dom && typeof window.TileWeaver.dom.syncProjectProfileUI === 'function') {
+                window.TileWeaver.dom.syncProjectProfileUI();
+            }
+        }
+        if (!force && state._alphaEcologicalSwatchesSeeded === alphaTs.id) return 0;
+
+        state.materials = state.materials || [];
+        state.autotiles = state.autotiles || [];
+        let added = 0;
+
+        for (let i = 0; i < ALPHA_ECOLOGICAL_SWATCH_PRESETS.length; i++) {
+            const preset = ALPHA_ECOLOGICAL_SWATCH_PRESETS[i];
+            const alreadyExists = state.materials.some(m =>
+                m && (m.id === preset.id || String(m.name || '').toLowerCase() === preset.name.toLowerCase())
+            );
+            if (alreadyExists) continue;
+
+            const autoId = `at_eco_${preset.aiMaterial}`;
+            let ecoAt = state.autotiles.find(a => a && a.id === autoId);
+            if (!ecoAt) {
+                ecoAt = {
+                    id: autoId,
+                    name: `${preset.name} (Ecological)`,
+                    mode: 'dualgrid',
+                    tilesetId: alphaTs.id,
+                    mat1Name: preset.name,
+                    mat2Name: preset.name,
+                    mapping: {
+                        grid_0: { tx: preset.tx, ty: preset.ty },
+                        grid_15: { tx: preset.tx, ty: preset.ty }
+                    }
+                };
+                state.autotiles.push(ecoAt);
+            }
+
+            const vertexVal = state.materials.length;
+            const newMat = {
+                id: preset.id,
+                name: preset.name,
+                color: preset.color,
+                priority: vertexVal,
+                vertexVal: vertexVal,
+                tilesetId: alphaTs.id,
+                tx: preset.tx,
+                ty: preset.ty,
+                aiMaterial: preset.aiMaterial,
+                isCliff: false,
+                isWall: false,
+                isStandalone: true,
+                autotileIds: [ecoAt.id]
+            };
+            state.materials.push(newMat);
+            syncMaterialAnchorTileAiProperty(newMat);
+            added++;
+        }
+
+        state._alphaEcologicalSwatchesSeeded = alphaTs.id;
+        return added;
+    }
+
     /**
      * Scans state.autotiles (dualgrid autotiles) to build/update state.materials map.
      * Deduplicates materials by name (case-insensitive) so that 'Grass' is a single global swatch.
@@ -70,7 +247,7 @@
             if (!at) continue;
             if (at.isWall || at.mode === '16tile' || at.mode === 'wall_9x3' || at.mode === 'wall') {
                 wallAutotiles.push(at);
-            } else if (at.isCliff || at.mode === 'cliff_vstretch') {
+            } else if (at.isCliff || at.mode === 'cliff_6x5') {
                 cliffAutotiles.push(at);
             } else if (at.mode === 'dualgrid' || at.mode === 'overlay_dualgrid') {
                 groundAutotiles.push(at);
@@ -93,7 +270,10 @@
                 matMap.set(key1, {
                     id: meta1 ? meta1.id : 'mat_' + key1.replace(/\s+/g, '_'),
                     name: name1,
-                    color: meta1 ? meta1.color : MATERIAL_COLORS[colorIdx++ % MATERIAL_COLORS.length],
+                    color: (meta1 && meta1.color) ? meta1.color : (at.mat1Color || MATERIAL_COLORS[colorIdx++ % MATERIAL_COLORS.length]),
+                    priority: (meta1 && typeof meta1.priority === 'number') ? meta1.priority : undefined,
+                    aiMaterial: (meta1 && meta1.aiMaterial !== undefined) ? meta1.aiMaterial : inferDefaultAiMaterial(name1, false, false),
+                    isStandalone: !!(meta1 && meta1.isStandalone),
                     tilesetId: tsId,
                     tx: tile1 ? tile1.tx : 0,
                     ty: tile1 ? tile1.ty : 0,
@@ -107,6 +287,7 @@
                     existing.autotileIds.push(at.id);
                 }
                 if (!existing.tilesetId && tsId) existing.tilesetId = tsId;
+                if (!meta1 && at.mat1Color) existing.color = at.mat1Color;
             }
 
             const name2 = (at.mat2Name || 'Overlay Material').trim();
@@ -119,7 +300,12 @@
                 matMap.set(key2, {
                     id: meta2 ? meta2.id : 'mat_' + key2.replace(/\s+/g, '_'),
                     name: name2,
-                    color: meta2 ? meta2.color : MATERIAL_COLORS[colorIdx++ % MATERIAL_COLORS.length],
+                    color: (meta2 && meta2.color) ? meta2.color : (at.mat2Color || MATERIAL_COLORS[colorIdx++ % MATERIAL_COLORS.length]),
+                    priority: (meta2 && typeof meta2.priority === 'number')
+                        ? meta2.priority
+                        : (typeof at.mat2Priority === 'number' ? at.mat2Priority : undefined),
+                    aiMaterial: (meta2 && meta2.aiMaterial !== undefined) ? meta2.aiMaterial : inferDefaultAiMaterial(name2, false, false),
+                    isStandalone: !!(meta2 && meta2.isStandalone),
                     tilesetId: tsId,
                     tx: tile2 ? tile2.tx : 0,
                     ty: tile2 ? tile2.ty : 0,
@@ -133,24 +319,52 @@
                     existing.autotileIds.push(at.id);
                 }
                 if (!existing.tilesetId && tsId) existing.tilesetId = tsId;
+                if (!meta2 && at.mat2Color) existing.color = at.mat2Color;
             }
         });
 
-        // Step 2: Register Cliff Autotiles SECOND (Single Unified "Cliffs" Swatch from mat1Name)
+        // Step 2: Register Cliff Autotiles SECOND
+        // IMPORTANT: `cliff_6x5` 2.5D autotiles MUST NEVER overwrite an existing ground material (`isCliff === false`,
+        // e.g. when `1. Cliff Top` is `'Grass'`) or merge two distinct `cliff_6x5` rock styles into one swatch!
+        const cliffElev = window.TileWeaver.cliffElevation;
         cliffAutotiles.forEach(at => {
+            if (cliffElev) {
+                if (typeof cliffElev.getStyleIdxForAutotile === 'function') cliffElev.getStyleIdxForAutotile(at.id);
+                if (typeof cliffElev.stampCliffAutotileProperties === 'function') cliffElev.stampCliffAutotileProperties(at);
+            }
             const m = at.mapping || {};
-            const name1 = (at.mat1Name || 'Cliffs').trim();
-            const key1 = name1.toLowerCase();
+            const is6x5 = at.mode === 'cliff_6x5';
+            let name1 = (at.mat1Name || 'Cliffs').trim();
+            let key1 = name1.toLowerCase();
             const raw1 = m['grid_15'] || m['grid_0'] || m['cliff_surface'];
             const tile1 = Array.isArray(raw1) ? raw1[0] : raw1;
-            const meta1 = existingMetaMap.get(key1);
             const tsId = (state.tilesets.some(t => t.id === at.tilesetId) ? at.tilesetId : defaultTsId) || at.tilesetId;
+
+            if (is6x5 && matMap.has(key1)) {
+                const candidateWall = (at.mat2Name || '').trim();
+                const candidateName = (at.name && !matMap.has(at.name.trim().toLowerCase()))
+                    ? at.name.trim()
+                    : (candidateWall ? `${name1} (${candidateWall})` : `${name1} (${at.id})`);
+                name1 = candidateName;
+                key1 = name1.toLowerCase();
+                let suffix = 2;
+                while (matMap.has(key1)) {
+                    name1 = `${candidateName} ${suffix++}`;
+                    key1 = name1.toLowerCase();
+                }
+            }
+
+            const meta1 = existingMetaMap.get(key1) || (is6x5
+                ? (state.materials || []).find(em => em && em.isCliff && Array.isArray(em.autotileIds) && em.autotileIds.includes(at.id))
+                : null);
 
             if (!matMap.has(key1)) {
                 matMap.set(key1, {
-                    id: meta1 ? meta1.id : 'mat_' + key1.replace(/\s+/g, '_'),
+                    id: meta1 ? meta1.id : 'mat_' + key1.replace(/[^a-z0-9_]+/g, '_'),
                     name: name1,
                     color: meta1 ? meta1.color : MATERIAL_COLORS[colorIdx++ % MATERIAL_COLORS.length],
+                    priority: (meta1 && typeof meta1.priority === 'number') ? meta1.priority : undefined,
+                    aiMaterial: (meta1 && meta1.aiMaterial !== undefined) ? meta1.aiMaterial : inferDefaultAiMaterial(name1, true, false),
                     tilesetId: tsId,
                     tx: tile1 ? tile1.tx : 0,
                     ty: tile1 ? tile1.ty : 0,
@@ -183,6 +397,8 @@
                     id: meta1 ? meta1.id : 'mat_' + key1.replace(/\s+/g, '_'),
                     name: name1,
                     color: meta1 ? meta1.color : '#3b82f6',
+                    priority: (meta1 && typeof meta1.priority === 'number') ? meta1.priority : undefined,
+                    aiMaterial: (meta1 && meta1.aiMaterial !== undefined) ? meta1.aiMaterial : inferDefaultAiMaterial(name1, false, true),
                     tilesetId: tsId,
                     tx: tile1 ? tile1.tx : 0,
                     ty: tile1 ? tile1.ty : 0,
@@ -205,11 +421,29 @@
             }
         });
 
+        // Step 4: Preserve pure standalone ecological swatches not backed by an autotile
+        const activeAtIds = new Set((state.autotiles || []).filter(Boolean).map(a => a.id));
+        existingMetaMap.forEach((meta, key) => {
+            if (!matMap.has(key) && meta && meta.isStandalone) {
+                const hasLinkedAt = Array.isArray(meta.autotileIds) && meta.autotileIds.length > 0;
+                if (!hasLinkedAt || meta.autotileIds.some(id => activeAtIds.has(id))) {
+                    matMap.set(key, {
+                        ...meta,
+                        aiMaterial: meta.aiMaterial !== undefined ? meta.aiMaterial : inferDefaultAiMaterial(meta.name, !!meta.isCliff, !!meta.isWall),
+                        autotileIds: Array.isArray(meta.autotileIds) ? meta.autotileIds.filter(id => activeAtIds.has(id)) : []
+                    });
+                }
+            }
+        });
+
         // Convert Map to array and assign integer vertex values (0, 1, 2, ...) and priorities
         state.materials = Array.from(matMap.values()).map((mat, idx) => {
             mat.vertexVal = idx;
             if (typeof mat.priority !== 'number') {
                 mat.priority = idx;
+            }
+            if (typeof mat.aiMaterial !== 'string') {
+                mat.aiMaterial = inferDefaultAiMaterial(mat.name, !!mat.isCliff, !!mat.isWall);
             }
             return mat;
         });
@@ -298,6 +532,14 @@
                                 mat.ty = tile.ty;
                                 mat.tilesetId = at.tilesetId;
                             }
+                        } else if (at.isCliff || at.mode === 'cliff_6x5') {
+                            const raw = at.mapping['grid_15'] || Object.values(at.mapping)[0];
+                            const tile = Array.isArray(raw) ? raw[0] : raw;
+                            if (tile) {
+                                mat.tx = tile.tx;
+                                mat.ty = tile.ty;
+                                mat.tilesetId = at.tilesetId;
+                            }
                         } else {
                             const isMat1 = at.mat1Name && at.mat1Name.toLowerCase() === mat.name.toLowerCase();
                             const slotKey = isMat1 ? 'grid_0' : 'grid_15';
@@ -329,9 +571,18 @@
         renderTerrainSwatchesUI();
         renderSwatchRibbonHUD();
 
-        // Switch tool: Autotile Brush [A] for Wall materials, Terrain Brush [T] for Ground/Cliff materials
+        // Switch tool: Autotile [A] for Wall, Cliff Sculpt [C] for 6x5 Cliffs, Terrain [T] for Ground
+        const primaryAt = (mat && Array.isArray(mat.autotileIds) && mat.autotileIds.length > 0 && Array.isArray(state.autotiles))
+            ? state.autotiles.find(a => a && a.id === mat.autotileIds[0])
+            : null;
+        const isCliff6x5 = Boolean(mat && mat.isCliff && primaryAt && primaryAt.mode === 'cliff_6x5');
+
         if (mat && mat.isWall) {
             window.TileWeaver.tools.selectTool('autotile');
+        } else if (isCliff6x5) {
+            if (state.currentTool !== 'cliff') {
+                window.TileWeaver.tools.selectTool('cliff');
+            }
         } else {
             if (state.currentTool !== 'terrain' && state.currentTool !== 'terrainBucket') {
                 window.TileWeaver.tools.selectTool('terrain');
@@ -441,8 +692,8 @@
                     const raw = primaryAT.mapping['post'] || primaryAT.mapping['solid'] || primaryAT.mapping['pipeH'] || primaryAT.mapping['cross'] || Object.values(primaryAT.mapping)[0];
                     const t = Array.isArray(raw) ? raw[0] : raw;
                     if (t) { thumbTx = t.tx; thumbTy = t.ty; }
-                } else if (primaryAT.isCliff || primaryAT.mode === 'cliff_vstretch') {
-                    const raw = primaryAT.mapping['grid_15'] || primaryAT.mapping['grid_0'] || primaryAT.mapping['cliff_surface'] || Object.values(primaryAT.mapping)[0];
+                } else if (primaryAT.isCliff || primaryAT.mode === 'cliff_6x5') {
+                    const raw = primaryAT.mapping['grid_15'] || primaryAT.mapping['grid_0'] || Object.values(primaryAT.mapping)[0];
                     const t = Array.isArray(raw) ? raw[0] : raw;
                     if (t) { thumbTx = t.tx; thumbTy = t.ty; }
                 } else {
@@ -641,8 +892,8 @@
             const m = primaryAT.mapping;
             // Material 1: Elevated Top Plateau / Cliff Surface Cap
             const capRaw = m['grid_15'] || m['cliff_surface'] || m['cliff_top'] || { tx: thumbTx, ty: thumbTy };
-            // Material 2: Cliff Side Wall Face / Vertical Rock (cliff_face_mid, cliff_face, cliff_face_l, etc.)
-            const faceRaw = m['cliff_face_mid'] || m['cliff_face'] || m['cliff_wall'] || m['cliff_face_l'] || m['cliff_face_r'] || m['cliff_face_v1'] || m['cliff_drop_side'] || m['grid_3'] || { tx: thumbTx, ty: thumbTy };
+            // Material 2: Cliff Side Wall Face / Vertical Rock (`wall_mid_c`, `wall_mid_l`, `grid_3`, etc.)
+            const faceRaw = m['wall_mid_c'] || m['wall_mid_l'] || m['grid_3'] || { tx: thumbTx, ty: thumbTy };
 
             const capTile = Array.isArray(capRaw) ? capRaw[0] : capRaw;
             const faceTile = Array.isArray(faceRaw) ? faceRaw[0] : faceRaw;
@@ -794,6 +1045,10 @@
         const tgtMat = state.materials.find(m => m.id === targetMatId);
         if (!srcMat || !tgtMat || srcMat === tgtMat) return;
 
+        if (window.TileWeaver.history && window.TileWeaver.history.pushHistoryState) {
+            window.TileWeaver.history.pushHistoryState();
+        }
+
         // Ground Material Priority Reordering
         if (!srcMat.isCliff && !srcMat.isWall && !tgtMat.isCliff && !tgtMat.isWall) {
             const groundMats = state.materials.filter(m => !m.isCliff && !m.isWall).sort((a, b) => (b.priority || 0) - (a.priority || 0));
@@ -823,15 +1078,17 @@
             state.materials.splice(insertIdx, 0, srcMat);
         }
 
-        if (window.TileWeaver.history && window.TileWeaver.history.pushHistoryState) {
-            window.TileWeaver.history.pushHistoryState();
-        }
-
+        state.structureRevision = (state.structureRevision || 0) + 1;
         renderTerrainSwatchesUI();
         renderSwatchRibbonHUD();
 
-        if (window.TileWeaver.rendering && window.TileWeaver.rendering.drawMap) {
-            window.TileWeaver.rendering.drawMap();
+        if (window.TileWeaver.rendering) {
+            if (typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+                window.TileWeaver.rendering.markAllChunksDirty();
+            }
+            if (window.TileWeaver.rendering.drawMap) {
+                window.TileWeaver.rendering.drawMap();
+            }
         }
 
         showMessage(`Priority Stack Updated: '${srcMat.name}' is now Priority ${srcMat.priority}`, "info");
@@ -966,8 +1223,8 @@
             const nameEl = document.createElement('div');
             nameEl.className = "flex items-center gap-1 min-w-0";
             nameEl.innerHTML = `
-                <span class="w-1.5 h-1.5 rounded-full shrink-0 shadow-sm" style="background-color: ${mat.color || '#22c55e'}"></span>
-                <span class="text-[10px] font-bold text-slate-100 truncate max-w-[65px] leading-none">${mat.name}</span>
+                <span class="w-1.5 h-1.5 rounded-full shrink-0 shadow-sm" style="background-color: ${escapeHtml(mat.color || '#22c55e')}"></span>
+                <span class="text-[10px] font-bold text-slate-100 truncate max-w-[65px] leading-none">${escapeHtml(mat.name)}</span>
                 ${isPinned ? '<i class="ph-fill ph-star text-[8.5px] text-yellow-400 shrink-0"></i>' : ''}
             `;
 
@@ -1017,35 +1274,42 @@
         infoContainer.className = "flex-1 min-w-0 flex flex-col gap-0.5";
 
         let badgeHTML = '';
+        const showEco = state.projectProfile === 'ecological';
+        const aiPillHTML = (showEco && mat.aiMaterial)
+            ? `<span class="px-1 py-0.5 rounded bg-emerald-950/90 text-emerald-300 font-bold border border-emerald-500/40 text-[9px]" title="NPC AI Material: ${escapeHtml(mat.aiMaterial)}">AI:${escapeHtml(mat.aiMaterial)}</span>`
+            : '';
         if (mat.isWall) {
             badgeHTML = `
                 <div class="flex items-center gap-1 text-[9px] text-slate-400 font-mono flex-wrap leading-none">
-                    <span class="px-1 py-0.2 rounded bg-blue-950 text-blue-300 font-bold border border-blue-500/30 flex items-center gap-0.5 text-[8.5px]">
+                    <span class="px-1 py-0.5 rounded bg-blue-950 text-blue-300 font-bold border border-blue-500/30 flex items-center gap-0.5 text-[9px]">
                         <i class="ph ph-wall text-[9px]"></i> 16-Tile Wall
                     </span>
-                    <span class="text-blue-400/80 font-mono text-[8.5px]">[A] Tool</span>
+                    <span class="text-blue-400/80 font-mono text-[9px]">[A] Tool</span>
+                    ${aiPillHTML}
                 </div>
             `;
         } else if (mat.isCliff) {
             badgeHTML = `
                 <div class="flex items-center gap-1 text-[9px] text-slate-400 font-mono flex-wrap leading-none">
-                    <span class="px-1 py-0.2 rounded bg-amber-950 text-amber-300 font-bold border border-amber-500/30 flex items-center gap-0.5 text-[8.5px]">
+                    <span class="px-1 py-0.5 rounded bg-amber-950 text-amber-300 font-bold border border-amber-500/30 flex items-center gap-0.5 text-[9px]">
                         <i class="ph ph-mountains text-[9px]"></i> 3D Cliff
                     </span>
-                    <span class="text-amber-400/80 font-mono text-[8.5px]">Pri: ${mat.priority || 0}</span>
+                    <span class="text-amber-400/80 font-mono text-[9px]">Pri: ${mat.priority || 0}</span>
+                    ${aiPillHTML}
                 </div>
             `;
         } else {
-            const partnersArr = Array.from(transitionPartners);
+            const partnersArr = Array.from(transitionPartners).map(p => escapeHtml(p));
             const partnersSnippet = partnersArr.length > 0
-                ? `<span class="text-[8.5px] text-slate-400 truncate max-w-[95px]" title="Blends with: ${partnersArr.join(', ')}">↔ ${partnersArr.slice(0, 2).join(', ')}${partnersArr.length > 2 ? '…' : ''}</span>`
+                ? `<span class="text-[9px] text-slate-400 truncate max-w-[95px]" title="Blends with: ${partnersArr.join(', ')}">↔ ${partnersArr.slice(0, 2).join(', ')}${partnersArr.length > 2 ? '…' : ''}</span>`
                 : '';
 
             badgeHTML = `
                 <div class="flex items-center gap-1 text-[9px] text-slate-400 font-mono flex-wrap leading-none">
-                    <span class="px-1 py-0.2 rounded bg-teal-950 text-teal-300 font-bold border border-teal-500/30 flex items-center gap-0.5 text-[8.5px]">
+                    <span class="px-1 py-0.5 rounded bg-teal-950 text-teal-300 font-bold border border-teal-500/30 flex items-center gap-0.5 text-[9px]">
                         <i class="ph ph-plant text-[9px]"></i> Pri: ${mat.priority || 0}
                     </span>
+                    ${aiPillHTML}
                     ${partnersSnippet}
                 </div>
             `;
@@ -1054,8 +1318,8 @@
         infoContainer.innerHTML = `
             <div class="flex items-center justify-between gap-1 leading-tight">
                 <div class="flex items-center gap-1 min-w-0">
-                    <span class="w-2 h-2 rounded-full shrink-0 shadow-sm" style="background-color: ${mat.color || '#22c55e'}"></span>
-                    <span class="text-[11px] font-bold truncate text-slate-100">${mat.name}</span>
+                    <span class="w-2 h-2 rounded-full shrink-0 shadow-sm" style="background-color: ${escapeHtml(mat.color || '#22c55e')}"></span>
+                    <span class="text-[11px] font-bold truncate text-slate-100">${escapeHtml(mat.name)}</span>
                     ${isPinned ? '<i class="ph-fill ph-star text-[9px] text-yellow-400 shrink-0" title="Pinned to Ribbon"></i>' : ''}
                 </div>
                 ${isActive ? '<span class="w-1.5 h-1.5 rounded-full bg-teal-400 animate-pulse shrink-0" title="Active Material"></span>' : ''}
@@ -1063,7 +1327,22 @@
             ${badgeHTML}
         `;
 
-        // Right Hover Quick-Action Menu Trigger Button [•••]
+        // Right Hover Quick-Action Buttons: 1-Click Terrain Wizard + Options Menu [•••]
+        const actionsGroup = document.createElement('div');
+        actionsGroup.className = "flex items-center gap-0.5 shrink-0";
+
+        const editWizBtn = document.createElement('button');
+        editWizBtn.type = 'button';
+        editWizBtn.title = `Edit '${mat.name}' Transitions in Terrain Wizard`;
+        editWizBtn.className = "swatch-hover-action p-0.5 rounded bg-slate-800 hover:bg-teal-900/80 text-teal-300 hover:text-white border border-slate-700 hover:border-teal-500 transition-all text-[11px] shrink-0";
+        editWizBtn.innerHTML = `<i class="ph ph-magic-wand"></i>`;
+        editWizBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (window.TileWeaver.autotileWizard && typeof window.TileWeaver.autotileWizard.openTerrainWizardForMaterial === 'function') {
+                window.TileWeaver.autotileWizard.openTerrainWizardForMaterial(mat.id);
+            }
+        });
+
         const actionBtn = document.createElement('button');
         actionBtn.type = 'button';
         actionBtn.title = "Material Options (Properties, Pin, Swap, Duplicate, Delete)";
@@ -1074,10 +1353,13 @@
             openSwatchContextMenu(e, mat);
         });
 
+        actionsGroup.appendChild(editWizBtn);
+        actionsGroup.appendChild(actionBtn);
+
         card.appendChild(dragHandle);
         card.appendChild(thumbCanvas);
         card.appendChild(infoContainer);
-        card.appendChild(actionBtn);
+        card.appendChild(actionsGroup);
 
         attachDragAndDropListeners(card, mat);
 
@@ -1122,11 +1404,11 @@
         info.className = "flex-1 min-w-0 flex items-center justify-between gap-1 leading-none";
         info.innerHTML = `
             <div class="flex items-center gap-1 min-w-0">
-                <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background-color: ${mat.color || '#22c55e'}"></span>
-                <span class="text-[10px] font-bold text-slate-200 truncate">${mat.name}</span>
+                <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background-color: ${escapeHtml(mat.color || '#22c55e')}"></span>
+                <span class="text-[10px] font-bold text-slate-200 truncate">${escapeHtml(mat.name)}</span>
                 ${isPinned ? '<i class="ph-fill ph-star text-[8px] text-yellow-400 shrink-0"></i>' : ''}
             </div>
-            <span class="text-[8.5px] font-mono text-slate-400 shrink-0">P:${mat.priority || 0}</span>
+            <span class="text-[9px] font-mono text-slate-400 shrink-0">P:${mat.priority || 0}</span>
         `;
 
         const actionBtn = document.createElement('button');
@@ -1183,8 +1465,8 @@
         const label = document.createElement('div');
         label.className = "w-full flex items-center justify-center gap-0.5 text-[9px] font-bold text-slate-200 truncate";
         label.innerHTML = `
-            <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background-color: ${mat.color || '#22c55e'}"></span>
-            <span class="truncate">${mat.name}</span>
+            <span class="w-1.5 h-1.5 rounded-full shrink-0" style="background-color: ${escapeHtml(mat.color || '#22c55e')}"></span>
+            <span class="truncate">${escapeHtml(mat.name)}</span>
             ${isPinned ? '<i class="ph-fill ph-star text-[7px] text-yellow-400 shrink-0"></i>' : ''}
         `;
 
@@ -1254,20 +1536,26 @@
             return;
         }
 
-        // Precalculate map transition frequencies once for all swatch cards
-        const transitionFreqs = calculateMapTransitionFrequencies();
+        // Precalculate map transition frequencies (memoized across search/filter/density toggles until terrainVerticesRevision changes)
+        const freqsKey = `${state.terrainVerticesRevision || 0}:${state.structureRevision || 0}:${state.materials.length}:${state.mapWidth || 0}x${state.mapHeight || 0}`;
+        if (cachedUiFreqsKey !== freqsKey || !cachedUiFreqsValue) {
+            cachedUiFreqsValue = calculateMapTransitionFrequencies();
+            cachedUiFreqsKey = freqsKey;
+        }
+        const transitionFreqs = cachedUiFreqsValue;
 
         // Apply Search Filter
         const matchingMaterials = state.materials.filter(mat => {
             if (!searchQuery) return true;
             const nameMatch = (mat.name || '').toLowerCase().includes(searchQuery);
             const idMatch = (mat.id || '').toLowerCase().includes(searchQuery);
+            const aiMatch = (mat.aiMaterial || '').toLowerCase().includes(searchQuery);
             const ts = state.tilesets.find(t => t.id === mat.tilesetId);
             const tsMatch = ts && ts.name ? ts.name.toLowerCase().includes(searchQuery) : false;
             const typeMatch = (mat.isWall && 'wall fence'.includes(searchQuery)) ||
                               (mat.isCliff && 'cliff mountain 3d'.includes(searchQuery)) ||
                               (!mat.isWall && !mat.isCliff && 'ground terrain dualgrid'.includes(searchQuery));
-            return nameMatch || idMatch || tsMatch || typeMatch;
+            return nameMatch || idMatch || aiMatch || tsMatch || typeMatch;
         });
 
         // Apply Category Tab Filter ('all' | 'ground' | 'cliff' | 'wall')
@@ -1284,7 +1572,7 @@
                 <div class="p-2.5 text-center text-slate-400 text-xs bg-slate-900/40 rounded-lg border border-slate-800 flex flex-col items-center gap-1">
                     <i class="ph ph-funnel text-base text-slate-500"></i>
                     <p class="font-semibold text-slate-300">No matching materials found.</p>
-                    <p class="text-[10px] text-slate-500">${searchQuery ? `No results for "${searchQuery}"` : `None in '${catFilter.toUpperCase()}' category`}</p>
+                    <p class="text-[10px] text-slate-500">${searchQuery ? `No results for "${escapeHtml(searchQuery)}"` : `None in '${escapeHtml(catFilter.toUpperCase())}' category`}</p>
                     <button id="btn-swatch-reset-filter" class="mt-0.5 text-[10px] text-teal-400 hover:underline font-semibold">Reset Filters</button>
                 </div>
             `;
@@ -1437,10 +1725,12 @@
         const nameInput = document.getElementById('quick-mat-name');
         const colorInput = document.getElementById('quick-mat-color');
         const priInput = document.getElementById('quick-mat-priority');
+        const aiSelect = document.getElementById('quick-mat-ai-material');
 
         if (nameInput) nameInput.value = mat.name || '';
         if (colorInput) colorInput.value = mat.color || '#22c55e';
         if (priInput) priInput.value = mat.priority || 0;
+        if (aiSelect) aiSelect.value = mat.aiMaterial || '';
 
         if (drawer) drawer.classList.remove('hidden');
     }
@@ -1472,10 +1762,16 @@
         const nameInput = document.getElementById('quick-mat-name');
         const colorInput = document.getElementById('quick-mat-color');
         const priInput = document.getElementById('quick-mat-priority');
+        const aiSelect = document.getElementById('quick-mat-ai-material');
 
         const newName = (nameInput ? nameInput.value : '').trim();
         const newColor = colorInput ? colorInput.value : mat.color;
         const newPri = parseInt(priInput ? priInput.value : mat.priority) || 0;
+
+        // Capture pre-mutation snapshot for lossless 1-step Undo
+        if (window.TileWeaver.history && window.TileWeaver.history.pushHistoryState) {
+            window.TileWeaver.history.pushHistoryState();
+        }
 
         if (newName && newName !== mat.name) {
             const oldName = mat.name;
@@ -1491,16 +1787,28 @@
 
         mat.color = newColor;
         mat.priority = newPri;
+        if (aiSelect) {
+            mat.aiMaterial = aiSelect.value || '';
+            syncMaterialAnchorTileAiProperty(mat);
+            if (mat.aiMaterial && window.TileWeaver.dom && typeof window.TileWeaver.dom.autoDetectEcologicalProfile === 'function') {
+                window.TileWeaver.dom.autoDetectEcologicalProfile();
+            }
+        }
+
+        state.terrainVerticesRevision = (state.terrainVerticesRevision || 0) + 1;
+        state.structureRevision = (state.structureRevision || 0) + 1;
 
         closeQuickPropertiesDrawer();
         renderTerrainSwatchesUI();
         renderSwatchRibbonHUD();
 
-        if (window.TileWeaver.rendering && window.TileWeaver.rendering.drawMap) {
-            window.TileWeaver.rendering.drawMap();
-        }
-        if (window.TileWeaver.history && window.TileWeaver.history.pushHistoryState) {
-            window.TileWeaver.history.pushHistoryState();
+        if (window.TileWeaver.rendering) {
+            if (typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+                window.TileWeaver.rendering.markAllChunksDirty();
+            }
+            if (typeof window.TileWeaver.rendering.drawMap === 'function') {
+                window.TileWeaver.rendering.drawMap();
+            }
         }
 
         showMessage(`Saved properties for '${mat.name}'!`, "success");
@@ -1512,6 +1820,11 @@
     function duplicateMaterial(materialId) {
         const mat = getMaterialById(materialId);
         if (!mat) return;
+
+        // Capture pre-mutation snapshot for lossless 1-step Undo
+        if (window.TileWeaver.history && window.TileWeaver.history.pushHistoryState) {
+            window.TileWeaver.history.pushHistoryState();
+        }
 
         const cloneId = 'mat_' + mat.name.toLowerCase().replace(/\s+/g, '_') + '_' + Date.now();
         const cloneName = `${mat.name} (Copy)`;
@@ -1526,6 +1839,7 @@
             tilesetId: mat.tilesetId,
             tx: mat.tx || 0,
             ty: mat.ty || 0,
+            aiMaterial: mat.aiMaterial || '',
             isCliff: !!mat.isCliff,
             isWall: !!mat.isWall,
             isStandalone: true,
@@ -1553,13 +1867,10 @@
         }
 
         state.materials.push(cloneMat);
+        state.structureRevision = (state.structureRevision || 0) + 1;
         renderTerrainSwatchesUI();
         renderSwatchRibbonHUD();
         selectMaterialSwatch(cloneMat.id);
-
-        if (window.TileWeaver.history && window.TileWeaver.history.pushHistoryState) {
-            window.TileWeaver.history.pushHistoryState();
-        }
 
         showMessage(`Duplicated material: '${cloneName}'!`, "success");
     }
@@ -1643,7 +1954,7 @@
         });
 
         if (summaryEl) {
-            summaryEl.innerHTML = `Linked to <strong class="text-white">${linkedAutotiles.length} autotile transition${linkedAutotiles.length === 1 ? '' : 's'}</strong> and painted on <strong class="text-white">${paintedVertexCount} map vertice${paintedVertexCount === 1 ? '' : 's'}</strong> across ${affectedLayersCount} layer${affectedLayersCount === 1 ? '' : 's'}.`;
+            summaryEl.innerHTML = `Linked to <strong class="text-white">${linkedAutotiles.length} autotile transition${linkedAutotiles.length === 1 ? '' : 's'}</strong> and painted on <strong class="text-white">${paintedVertexCount} map ${paintedVertexCount === 1 ? 'vertex' : 'vertices'}</strong> across ${affectedLayersCount} layer${affectedLayersCount === 1 ? '' : 's'}.`;
         }
 
         // Populate Replacement Materials Select (All materials except the deleted one)
@@ -1730,6 +2041,11 @@
         const mat = getMaterialById(materialId);
         if (!mat) return;
 
+        // Capture pre-mutation snapshot for lossless 1-step Undo
+        if (window.TileWeaver.history && window.TileWeaver.history.pushHistoryState) {
+            window.TileWeaver.history.pushHistoryState();
+        }
+
         const deletedVal = mat.vertexVal;
         const matNameLower = mat.name.toLowerCase();
 
@@ -1742,9 +2058,11 @@
             }
         }
 
-        // 1. Vertex Sweep across all map layers
+        // 1. Vertex Sweep across all map layers (accounting for contiguous vertexVal downward shift when row[c] > deletedVal!)
         let modifiedVerticesCount = 0;
-        const targetNewVal = (strategy === 'reassign' && replacementMat) ? replacementVal : 0;
+        const adjustedReplacementVal = (strategy === 'reassign' && replacementMat)
+            ? (replacementVal > deletedVal ? replacementVal - 1 : replacementVal)
+            : 0;
 
         (state.mapLayers || []).forEach(layer => {
             if (layer && layer.terrainVertices && Array.isArray(layer.terrainVertices)) {
@@ -1753,8 +2071,10 @@
                     if (!row || !Array.isArray(row)) continue;
                     for (let c = 0; c < row.length; c++) {
                         if (row[c] === deletedVal) {
-                            row[c] = targetNewVal;
+                            row[c] = adjustedReplacementVal;
                             modifiedVerticesCount++;
+                        } else if (typeof row[c] === 'number' && row[c] > deletedVal) {
+                            row[c] = row[c] - 1;
                         }
                     }
                 }
@@ -1771,11 +2091,14 @@
         });
         const prunedAutotilesCount = initialAutotileCount - state.autotiles.length;
 
-        // 3. Remove from state.materials
+        // 3. Remove from state.materials and compact contiguous vertexVal indices
         const matIdx = state.materials.findIndex(m => m.id === materialId);
         if (matIdx !== -1) {
             state.materials.splice(matIdx, 1);
         }
+        state.materials.forEach((m, idx) => {
+            if (m) m.vertexVal = idx;
+        });
 
         // 4. Remove from pinned & recent lists
         if (state.pinnedMaterialIds) {
@@ -1785,34 +2108,42 @@
             state.recentMaterialIds = state.recentMaterialIds.filter(id => id !== materialId);
         }
 
-        // 5. Update active material if it was deleted
-        if (state.activeMaterialId === materialId) {
-            const nextActiveMat = replacementMat || state.materials[0];
-            if (nextActiveMat) {
-                state.activeMaterialId = nextActiveMat.id;
-                state.terrainStrokeValue = nextActiveMat.vertexVal;
-                if (nextActiveMat.autotileIds && nextActiveMat.autotileIds.length > 0) {
-                    state.activeAutotileId = nextActiveMat.autotileIds[0];
-                }
-            }
-        }
-
-        // 6. Resync and re-render
+        // 5. Resync materials from autotiles first so compacted vertexVal indices are authoritative
         if (window.TileWeaver.tilesetManager && typeof window.TileWeaver.tilesetManager.renderAutotileSelect === 'function') {
             window.TileWeaver.tilesetManager.renderAutotileSelect();
         }
         syncMaterialsFromAutotiles();
+
+        // 6. Re-sync active material & terrainStrokeValue after vertexVal compaction
+        const desiredActiveId = state.activeMaterialId === materialId
+            ? (replacementMat ? replacementMat.id : (state.materials[0] ? state.materials[0].id : null))
+            : state.activeMaterialId;
+        const nextActiveMat = (desiredActiveId ? getMaterialById(desiredActiveId) : null) || state.materials[0] || null;
+        if (nextActiveMat) {
+            state.activeMaterialId = nextActiveMat.id;
+            state.terrainStrokeValue = nextActiveMat.vertexVal;
+            if (nextActiveMat.autotileIds && nextActiveMat.autotileIds.length > 0) {
+                state.activeAutotileId = nextActiveMat.autotileIds[0];
+            }
+        } else {
+            state.activeMaterialId = null;
+            state.terrainStrokeValue = 0;
+        }
+
+        state.terrainVerticesRevision = (state.terrainVerticesRevision || 0) + 1;
+        state.structureRevision = (state.structureRevision || 0) + 1;
+
         renderTerrainSwatchesUI();
         renderSwatchRibbonHUD();
 
-        // 7. Redraw map canvas
-        if (window.TileWeaver.rendering && window.TileWeaver.rendering.drawMap) {
-            window.TileWeaver.rendering.drawMap();
-        }
-
-        // 8. Push history state for full undo/redo
-        if (window.TileWeaver.history && window.TileWeaver.history.pushHistoryState) {
-            window.TileWeaver.history.pushHistoryState();
+        // 7. Invalidate render chunks and redraw map canvas
+        if (window.TileWeaver.rendering) {
+            if (typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+                window.TileWeaver.rendering.markAllChunksDirty();
+            }
+            if (typeof window.TileWeaver.rendering.drawMap === 'function') {
+                window.TileWeaver.rendering.drawMap();
+            }
         }
 
         if (strategy === 'reassign' && replacementMat) {
@@ -1836,6 +2167,7 @@
         const nameInput = document.getElementById('new-mat-name');
         const priorityInput = document.getElementById('new-mat-priority');
         const colorInput = document.getElementById('new-mat-color');
+        const aiSelect = document.getElementById('new-mat-ai-material');
         const coordsSpan = document.getElementById('new-mat-tile-coords');
         const canvas = document.getElementById('new-mat-preview-canvas');
 
@@ -1846,6 +2178,7 @@
 
         if (nameInput) nameInput.value = `Material ${state.materials.length + 1}`;
         if (priorityInput) priorityInput.value = state.materials.length;
+        if (aiSelect) aiSelect.value = '';
         if (colorInput) {
             const colors = ['#22c55e', '#d97706', '#06b6d4', '#a855f7', '#ec4899', '#eab308', '#3b82f6', '#14b8a6'];
             colorInput.value = colors[state.materials.length % colors.length];
@@ -1883,10 +2216,18 @@
         const nameInput = document.getElementById('new-mat-name');
         const priorityInput = document.getElementById('new-mat-priority');
         const colorInput = document.getElementById('new-mat-color');
+        const aiSelect = document.getElementById('new-mat-ai-material');
 
         const name = (nameInput ? nameInput.value : '').trim() || `Material ${state.materials.length + 1}`;
         const priority = parseInt(priorityInput ? priorityInput.value : '0') || 0;
         const color = (colorInput ? colorInput.value : '') || '#22c55e';
+        const explicitAi = aiSelect ? (aiSelect.value || '') : '';
+        const aiMaterial = explicitAi || inferDefaultAiMaterial(name, false, false);
+
+        // Capture pre-mutation snapshot for lossless 1-step Undo
+        if (window.TileWeaver.history && window.TileWeaver.history.pushHistoryState) {
+            window.TileWeaver.history.pushHistoryState();
+        }
 
         const activeTs = state.tilesets[state.activeTilesetIndex] || state.tilesets[0];
         const tsId = activeTs ? activeTs.id : 'ts_1';
@@ -1920,11 +2261,17 @@
             tilesetId: tsId,
             tx: tx,
             ty: ty,
+            aiMaterial: aiMaterial,
             isStandalone: true,
             autotileIds: [autoAT.id]
         };
 
         state.materials.push(newMat);
+        state.structureRevision = (state.structureRevision || 0) + 1;
+        syncMaterialAnchorTileAiProperty(newMat);
+        if (explicitAi && window.TileWeaver.dom && typeof window.TileWeaver.dom.autoDetectEcologicalProfile === 'function') {
+            window.TileWeaver.dom.autoDetectEcologicalProfile();
+        }
         closeNewMaterialModal();
         renderTerrainSwatchesUI();
         renderSwatchRibbonHUD();
@@ -2038,14 +2385,23 @@
                     at.mat2Name = tgtMat.name;
                 }
             });
+            syncMaterialsFromAutotiles();
         }
+
+        state.terrainVerticesRevision = (state.terrainVerticesRevision || 0) + 1;
+        state.structureRevision = (state.structureRevision || 0) + 1;
 
         closeSwapMaterialModal();
         renderTerrainSwatchesUI();
         renderSwatchRibbonHUD();
 
-        if (window.TileWeaver.rendering && window.TileWeaver.rendering.drawMap) {
-            window.TileWeaver.rendering.drawMap();
+        if (window.TileWeaver.rendering) {
+            if (typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+                window.TileWeaver.rendering.markAllChunksDirty();
+            }
+            if (typeof window.TileWeaver.rendering.drawMap === 'function') {
+                window.TileWeaver.rendering.drawMap();
+            }
         }
 
         showMessage(`Swapped '${srcMat.name}' with '${tgtMat.name}' across ${replaceCount} vertices!`, "success");
@@ -2061,17 +2417,30 @@
             window.TileWeaver.autotileWizard.openTerrainWizard();
         });
 
-        // Search Input Listeners
+        // Search Input Listeners (debounced via rAF in live browsers; synchronous in headless Node tests)
         const searchInput = document.getElementById('input-swatch-search');
         const clearSearchBtn = document.getElementById('btn-clear-swatch-search');
+        let swatchSearchRaf = 0;
 
         if (searchInput) {
             searchInput.addEventListener('input', (e) => {
                 state.swatchSearchQuery = e.target.value;
-                renderTerrainSwatchesUI();
+                if (typeof requestAnimationFrame === 'function') {
+                    if (swatchSearchRaf) cancelAnimationFrame(swatchSearchRaf);
+                    swatchSearchRaf = requestAnimationFrame(() => {
+                        swatchSearchRaf = 0;
+                        renderTerrainSwatchesUI();
+                    });
+                } else {
+                    renderTerrainSwatchesUI();
+                }
             });
             searchInput.addEventListener('keydown', (e) => {
                 if (e.key === 'Escape') {
+                    if (swatchSearchRaf && typeof cancelAnimationFrame === 'function') {
+                        cancelAnimationFrame(swatchSearchRaf);
+                        swatchSearchRaf = 0;
+                    }
                     searchInput.value = '';
                     state.swatchSearchQuery = '';
                     searchInput.blur();
@@ -2215,6 +2584,9 @@
     window.TileWeaver.terrainSwatches = {
         initTerrainSwatchesUI,
         syncMaterialsFromAutotiles,
+        inferDefaultAiMaterial,
+        syncMaterialAnchorTileAiProperty,
+        ensureAlphaGroundEcologicalSwatches,
         renderTerrainSwatchesUI,
         renderMaterialSwatches: renderTerrainSwatchesUI,
         renderSwatchRibbonHUD,

@@ -52,6 +52,7 @@
         const { initAutotileWizardUI } = window.TileWeaver.autotileWizard || {};
         const { initTilePropertiesUI } = window.TileWeaver.tileProperties || {};
         const { initMaterialPropertiesUI } = window.TileWeaver.materialProperties || {};
+        const { initCliffBrushHudUI, syncCliffBrushHudUI } = window.TileWeaver.cliffBrushHud || {};
         const { initAssetManagerUI, updateAssetCountBadge } = window.TileWeaver.assetManager || {};
         const { initUploadWizardUI } = window.TileWeaver.uploadWizard || {};
         const { initImportWizardUI } = window.TileWeaver.importWizard || {};
@@ -69,12 +70,26 @@
         // 4. Register Multi-Dock History Restoration Callback Relay (Re-draws UI docks and canvases after Undo/Redo)
         if (typeof setHistoryRestoreCallback === 'function') {
             setHistoryRestoreCallback(() => {
+                if (window.TileWeaver.dom && typeof window.TileWeaver.dom.syncProjectProfileUI === 'function') {
+                    window.TileWeaver.dom.syncProjectProfileUI();
+                }
                 if (typeof resizeCanvases === 'function') resizeCanvases();
                 if (typeof renderLayerUI === 'function') renderLayerUI();
                 if (typeof syncMaterialsFromAutotiles === 'function') syncMaterialsFromAutotiles();
                 if (typeof renderTerrainSwatchesUI === 'function') renderTerrainSwatchesUI();
                 if (typeof syncAssetsFromExistingTilesets === 'function') syncAssetsFromExistingTilesets();
                 if (typeof updateAssetCountBadge === 'function') updateAssetCountBadge();
+                if (window.TileWeaver.tilesetManager) {
+                    if (typeof window.TileWeaver.tilesetManager.renderTilesetSelect === 'function') {
+                        window.TileWeaver.tilesetManager.renderTilesetSelect();
+                    }
+                    if (typeof window.TileWeaver.tilesetManager.renderAutotileSelect === 'function') {
+                        window.TileWeaver.tilesetManager.renderAutotileSelect();
+                    }
+                    if (typeof window.TileWeaver.tilesetManager.renderAnimSelect === 'function') {
+                        window.TileWeaver.tilesetManager.renderAnimSelect();
+                    }
+                }
                 
                 // Synchronize Live Tile/Object Properties Inspector & Transform HUD with defensive error isolation
                 if (window.TileWeaver.tileProperties && typeof window.TileWeaver.tileProperties.updateLiveTilePropertiesPanel === 'function') {
@@ -93,6 +108,7 @@
                 }
 
                 if (typeof drawTileset === 'function') drawTileset();
+                if (typeof syncCliffBrushHudUI === 'function') syncCliffBrushHudUI();
                 if (typeof drawMap === 'function') drawMap();
             });
         }
@@ -106,9 +122,32 @@
         if (typeof initAutotileWizardUI === 'function') initAutotileWizardUI();
         if (typeof initTilePropertiesUI === 'function') initTilePropertiesUI();
         if (typeof initMaterialPropertiesUI === 'function') initMaterialPropertiesUI();
+        if (typeof initCliffBrushHudUI === 'function') initCliffBrushHudUI();
         if (typeof initAssetManagerUI === 'function') initAssetManagerUI();
         if (typeof initUploadWizardUI === 'function') initUploadWizardUI();
         if (typeof initImportWizardUI === 'function') initImportWizardUI();
+
+        // Synchronize Project Schema Profile visibility (Standard RPG vs Ecological AI)
+        if (window.TileWeaver.dom && typeof window.TileWeaver.dom.syncProjectProfileUI === 'function') {
+            window.TileWeaver.dom.syncProjectProfileUI();
+        }
+
+        // Auto-collapse Right Inspector Panel on narrow laptop screens (< 1400px) so the 2D map viewport gets maximum breathing room
+        if (typeof window !== 'undefined' && typeof window.innerWidth === 'number' && window.innerWidth > 0 && window.innerWidth < 1400) {
+            const stateObj = window.TileWeaver.state || (window.TileWeaver.stateModule && window.TileWeaver.stateModule.state);
+            const rightPanel = typeof document !== 'undefined' && typeof document.getElementById === 'function'
+                ? document.getElementById('right-inspector-panel')
+                : null;
+            if (stateObj && rightPanel && rightPanel.classList) {
+                stateObj.isRightInspectorCollapsed = true;
+                rightPanel.classList.add('right-sidebar-collapsed');
+                const icon = document.getElementById('icon-collapse-right-inspector');
+                if (icon && icon.classList) {
+                    icon.classList.remove('ph-caret-right');
+                    icon.classList.add('ph-caret-left');
+                }
+            }
+        }
 
         // 6. Asynchronously Initialize Tilesets & Trigger First Render Frame
         if (typeof initTilesetsUI === 'function') {
@@ -122,6 +161,7 @@
                 if (typeof updateHistoryButtons === 'function') updateHistoryButtons();
                 if (typeof updateTransformUI === 'function') updateTransformUI();
                 if (typeof drawTileset === 'function') drawTileset();
+                if (typeof syncCliffBrushHudUI === 'function') syncCliffBrushHudUI();
                 if (typeof drawMap === 'function') drawMap();
 
                 if (window.TileWeaver.tileProperties && typeof window.TileWeaver.tileProperties.updateLiveTilePropertiesPanel === 'function') {
@@ -131,6 +171,8 @@
                         console.warn('[TileWeaver:Bootstrap] Non-fatal warning refreshing live properties panel:', err);
                     }
                 }
+
+                handleStartupUrlShortcut();
 
                 if (typeof startAnimationLoop === 'function') {
                     startAnimationLoop();
@@ -159,16 +201,46 @@
     }
 
     /**
+     * Dispatches PWA / Web App Manifest URL hash shortcuts (#new, #autotile, #extrude, #import).
+     */
+    function handleStartupUrlShortcut() {
+        if (typeof window === 'undefined' || !window.location || typeof window.location.hash !== 'string') {
+            return;
+        }
+        const hash = window.location.hash.trim().toLowerCase();
+        if (!hash) return;
+
+        if (hash === '#import' && window.TileWeaver.importWizard && typeof window.TileWeaver.importWizard.openImportWizard === 'function') {
+            window.TileWeaver.importWizard.openImportWizard();
+        } else if (hash === '#autotile' && window.TileWeaver.autotileWizard && typeof window.TileWeaver.autotileWizard.openAutotileWizard === 'function') {
+            window.TileWeaver.autotileWizard.openAutotileWizard();
+        } else if (hash === '#extrude' && window.TileWeaver.tilesetManager && typeof window.TileWeaver.tilesetManager.openExtrudeModal === 'function') {
+            window.TileWeaver.tilesetManager.openExtrudeModal();
+        } else if (hash === '#demo' && window.TileWeaver.tilesetManager && typeof window.TileWeaver.tilesetManager.loadStarterRpgDemo === 'function') {
+            window.TileWeaver.tilesetManager.loadStarterRpgDemo();
+        }
+    }
+
+    /**
      * Checks whether the current project has active unsaved data (placed tiles, objects, layers, or history).
      * @returns {boolean} True if project has active content worth guarding against loss
      */
     function hasActiveProjectData() {
-        const btnUndo = typeof document !== 'undefined' ? document.getElementById('btn-undo') : null;
+        const state = window.TileWeaver.state || (window.TileWeaver.stateModule && window.TileWeaver.stateModule.state);
+        if (state && state.isDirty === true) {
+            return true;
+        }
+        if (state && state._savedClean === true && state.isDirty === false) {
+            return false;
+        }
+
+        const btnUndo = typeof document !== 'undefined' && typeof document.getElementById === 'function'
+            ? document.getElementById('btn-undo')
+            : null;
         if (btnUndo && !btnUndo.disabled) {
             return true;
         }
 
-        const state = window.TileWeaver.state;
         if (!state) return false;
 
         // Check if any custom tilesets or assets are loaded
@@ -179,6 +251,13 @@
         if (Array.isArray(state.mapLayers)) {
             for (const layer of state.mapLayers) {
                 if (Array.isArray(layer.objects) && layer.objects.length > 0) return true;
+                if (Array.isArray(layer.elevationVertices)) {
+                    for (const eRow of layer.elevationVertices) {
+                        if (Array.isArray(eRow) && eRow.some(v => v !== 0 && v !== null && v !== undefined)) {
+                            return true;
+                        }
+                    }
+                }
                 if (Array.isArray(layer.data)) {
                     for (const row of layer.data) {
                         if (Array.isArray(row) && row.some(cell => cell !== null && cell !== 0 && cell !== undefined)) {

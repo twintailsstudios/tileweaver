@@ -289,6 +289,16 @@
             });
         });
 
+        // Toggle cold-start onboarding empty overlay in Bottom Dock when zero tilesets exist
+        const emptyOnboarding = document.getElementById('dock-empty-onboarding');
+        if (emptyOnboarding && emptyOnboarding.classList) {
+            if (!state.tilesets || state.tilesets.length === 0) {
+                emptyOnboarding.classList.remove('hidden');
+            } else {
+                emptyOnboarding.classList.add('hidden');
+            }
+        }
+
         // Toggle UI modes for Collection Tilesets vs Standard Spritesheet Tilesets
         const activeTs = state.tilesets[state.activeTilesetIndex];
         const collContainer = document.getElementById('collection-inspector-container');
@@ -482,8 +492,40 @@
         item.addEventListener('click', () => {
             collTileset.activeImageId = imgObj.id;
             state.selectedObjectId = null;
-            renderCollectionGallery(collTileset);
-            renderTilesetSelect();
+            state.inspectorTargetMode = 'tile';
+
+            // Update card highlight classes in-place across all 3 collection containers (preserving horizontal scroll!)
+            ['collection-images-grid', 'dock-collection-grid', 'popout-collection-grid'].forEach(cid => {
+                const container = document.getElementById(cid);
+                if (container && typeof container.querySelectorAll === 'function') {
+                    container.querySelectorAll('.collection-item-card').forEach(card => {
+                        const active = card.dataset && card.dataset.imageId === imgObj.id;
+                        if (active) {
+                            card.classList.remove('border-slate-700', 'bg-slate-800', 'hover:border-slate-500');
+                            card.classList.add('border-indigo-500', 'bg-indigo-900/60', 'shadow-md', 'ring-2', 'ring-indigo-500/50');
+                        } else {
+                            card.classList.remove('border-indigo-500', 'bg-indigo-900/60', 'shadow-md', 'ring-2', 'ring-indigo-500/50');
+                            card.classList.add('border-slate-700', 'bg-slate-800', 'hover:border-slate-500');
+                        }
+                    });
+                }
+            });
+
+            const propsEl = document.getElementById('collection-image-props');
+            const imgNameEl = document.getElementById('collection-active-img-name');
+            const anchorSelect = document.getElementById('collection-anchor-select');
+            if (propsEl) propsEl.classList.remove('hidden');
+            if (imgNameEl) imgNameEl.textContent = imgObj.name;
+            if (anchorSelect) anchorSelect.value = imgObj.anchor || 'bottom-center';
+
+            ['btn-dock-replace-collection-img', 'btn-popout-replace-collection-img', 'btn-dock-delete-collection-img', 'btn-popout-delete-collection-img'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) {
+                    el.classList.remove('opacity-40', 'pointer-events-none');
+                    el.removeAttribute('disabled');
+                }
+            });
+
             if (window.TileWeaver.tileProperties && window.TileWeaver.tileProperties.updateLiveTilePropertiesPanel) {
                 window.TileWeaver.tileProperties.updateLiveTilePropertiesPanel();
             }
@@ -886,16 +928,25 @@
         reader.readAsDataURL(file);
     }
 
-    /** Populates autotile select dropdown */
+    /** Populates autotile select dropdown (works in both contextual viewport HUD and legacy container) */
     function renderAutotileSelect() {
         const container = document.getElementById('autotile-selector-container');
         const selectEl = document.getElementById('autotile-select');
-        if (!container || !selectEl) return;
+        if (!selectEl) return;
         selectEl.innerHTML = '';
 
-        if (state.autotiles.length === 0) {
-            container.classList.add('hidden');
+        if (!state.autotiles || state.autotiles.length === 0) {
+            if (container) container.classList.add('hidden');
+            const emptyOpt = document.createElement('option');
+            emptyOpt.value = '';
+            emptyOpt.textContent = '-- No Autotiles (Click Wizard) --';
+            selectEl.appendChild(emptyOpt);
             return;
+        }
+
+        if (container) container.classList.remove('hidden');
+        if (!state.activeAutotileId || !state.autotiles.some(a => a && a.id === state.activeAutotileId)) {
+            state.activeAutotileId = state.autotiles[0].id;
         }
 
         state.autotiles.forEach(at => {
@@ -908,25 +959,45 @@
         });
     }
 
-    /** Populates animated tile select dropdown */
+    /** Populates animated tile select dropdown & frame speed input */
     function renderAnimSelect() {
         const container = document.getElementById('anim-selector-container');
         const selectEl = document.getElementById('anim-select');
-        if (!container || !selectEl) return;
+        const fpsInput = document.getElementById('anim-fps-input');
+        const delBtn = document.getElementById('btn-delete-anim');
+        if (!selectEl) return;
         selectEl.innerHTML = '';
 
-        if (state.animatedTiles.length === 0) {
-            container.classList.add('hidden');
+        if (!state.animatedTiles || state.animatedTiles.length === 0) {
+            if (container) container.classList.add('hidden');
+            const emptyOpt = document.createElement('option');
+            emptyOpt.value = '';
+            emptyOpt.textContent = '-- Select 2+ Tiles + Make Anim --';
+            selectEl.appendChild(emptyOpt);
+            if (delBtn) delBtn.setAttribute('disabled', 'true');
             return;
+        }
+
+        if (container) container.classList.remove('hidden');
+        if (!state.activeAnimTileId || !state.animatedTiles.some(a => a && a.id === state.activeAnimTileId)) {
+            state.activeAnimTileId = state.animatedTiles[0].id;
         }
 
         state.animatedTiles.forEach(anim => {
             const opt = document.createElement('option');
             opt.value = anim.id;
-            opt.textContent = anim.name;
+            opt.textContent = `${anim.name} (${anim.frameDurationMs || 200}ms)`;
             if (anim.id === state.activeAnimTileId) opt.selected = true;
             selectEl.appendChild(opt);
         });
+
+        const activeAnim = state.animatedTiles.find(a => a && a.id === state.activeAnimTileId);
+        if (fpsInput && activeAnim) {
+            fpsInput.value = activeAnim.frameDurationMs || 200;
+        }
+        if (delBtn) {
+            delBtn.removeAttribute('disabled');
+        }
     }
 
     /** Updates active toggle button styles for Flip H, Flip V, and Rotation */
@@ -982,6 +1053,20 @@
         if (modal) modal.classList.add('hidden');
     }
 
+    function syncViewportNavHintOffset() {
+        const navHint = document.getElementById('viewport-nav-hint');
+        const dock = document.getElementById('dock-tileset-panel');
+        if (!navHint || !navHint.style) return;
+        if (!dock || (dock.classList && dock.classList.contains('hidden')) || !state.isTilesetDockOpen) {
+            navHint.style.bottom = '12px';
+        } else if (state.isTilesetDockCollapsed || (dock.classList && dock.classList.contains('dock-collapsed'))) {
+            navHint.style.bottom = '48px';
+        } else {
+            const h = parseInt(dock.style && dock.style.height ? dock.style.height : '280', 10) || 280;
+            navHint.style.bottom = `${h + 12}px`;
+        }
+    }
+
     /** Toggle Widescreen Bottom Dock Panel View */
     function toggleTilesetDock() {
         state.isTilesetDockOpen = !state.isTilesetDockOpen;
@@ -995,6 +1080,7 @@
             } else {
                 dock.classList.add('hidden');
             }
+            syncViewportNavHintOffset();
         }
     }
 
@@ -1010,15 +1096,19 @@
         if (state.isTilesetDockCollapsed) {
             dock.dataset.expandedHeight = dock.style.height || '280px';
             dock.style.height = '36px';
+            if (dock.classList) dock.classList.add('dock-collapsed');
             if (container) container.classList.add('hidden');
             if (resizer) resizer.classList.add('hidden');
             if (icon) icon.className = 'ph ph-caret-up';
+            syncViewportNavHintOffset();
             showMessage("Collapsed Widescreen Bottom Dock", "info");
         } else {
             dock.style.height = dock.dataset.expandedHeight || '280px';
+            if (dock.classList) dock.classList.remove('dock-collapsed');
             if (container) container.classList.remove('hidden');
             if (resizer) resizer.classList.remove('hidden');
             if (icon) icon.className = 'ph ph-caret-down';
+            syncViewportNavHintOffset();
             drawTileset();
             showMessage("Expanded Widescreen Bottom Dock", "info");
         }
@@ -1078,7 +1168,7 @@
                     }
                 }
             }
-            if (state.currentTool !== 'paint' && state.currentTool !== 'autotile') {
+            if (state.currentTool !== 'paint' && state.currentTool !== 'autotile' && state.currentTool !== 'animtile') {
                 window.TileWeaver.tools.selectTool('paint');
             }
             updateStatusBarDetails(col, row);
@@ -1088,8 +1178,13 @@
             drawTileset();
         });
 
+        let paletteHoverRaf = null;
         canvas.addEventListener('mousemove', (e) => {
             const { col, row } = getGridCoordinates(canvas, e);
+            const prev = state.tilesetHoverCoord || { col: -1, row: -1 };
+            if (prev.col === col && prev.row === row && !state.isSelectingTileset) {
+                return;
+            }
             state.tilesetHoverCoord = { col, row };
 
             if (state.isSelectingTileset) {
@@ -1106,7 +1201,16 @@
                 };
             }
             updateStatusBarDetails(col, row);
-            drawTileset();
+            if (typeof requestAnimationFrame === 'function') {
+                if (!paletteHoverRaf) {
+                    paletteHoverRaf = requestAnimationFrame(() => {
+                        paletteHoverRaf = null;
+                        drawTileset();
+                    });
+                }
+            } else {
+                drawTileset();
+            }
         });
 
         canvas.addEventListener('mouseleave', () => {
@@ -1178,12 +1282,23 @@
             document.addEventListener('mouseup', onMouseUp);
         });
 
+        let dockResizeRaf = null;
         function onMouseMove(e) {
             if (!isResizing) return;
             const dy = startY - e.clientY;
             const newHeight = Math.max(160, Math.min(600, startHeight + dy));
             dock.style.height = newHeight + 'px';
-            drawTileset();
+            syncViewportNavHintOffset();
+            if (typeof requestAnimationFrame === 'function') {
+                if (!dockResizeRaf) {
+                    dockResizeRaf = requestAnimationFrame(() => {
+                        dockResizeRaf = null;
+                        drawTileset();
+                    });
+                }
+            } else {
+                drawTileset();
+            }
         }
 
         function onMouseUp() {
@@ -1241,7 +1356,7 @@
             window.TileWeaver.history.pushHistoryState();
         }
 
-        // 1. Prune all placed objects belonging to the deleted tileset across all map layers
+        // 1. Prune all placed objects and tile cells belonging to the deleted tileset across all map layers
         if (state.mapLayers && Array.isArray(state.mapLayers)) {
             state.mapLayers.forEach(layer => {
                 if (layer.objects && Array.isArray(layer.objects)) {
@@ -1255,10 +1370,71 @@
                         return true;
                     });
                 }
+                if (layer.data && Array.isArray(layer.data)) {
+                    for (let r = 0; r < layer.data.length; r++) {
+                        const row = layer.data[r];
+                        if (!Array.isArray(row)) continue;
+                        for (let c = 0; c < row.length; c++) {
+                            const cell = row[c];
+                            if (!cell) continue;
+                            if (cell.tilesetId === targetTs.id) {
+                                if (Array.isArray(cell.overlays)) {
+                                    const rem = cell.overlays.filter(ov => ov && ov.tilesetId !== targetTs.id);
+                                    if (rem.length > 0) {
+                                        const promoted = rem.shift();
+                                        row[c] = Object.assign({}, promoted, rem.length > 0 ? { overlays: rem } : {});
+                                        continue;
+                                    }
+                                }
+                                row[c] = null;
+                            } else if (Array.isArray(cell.overlays)) {
+                                cell.overlays = cell.overlays.filter(ov => ov && ov.tilesetId !== targetTs.id);
+                                if (cell.overlays.length === 0) delete cell.overlays;
+                            }
+                        }
+                    }
+                }
             });
         }
 
-        // 2. Clear selected object id if it was one of the deleted objects
+        // 2. Prune autotiles, animatedTiles, and standalone materials referencing the deleted tileset
+        if (Array.isArray(state.autotiles)) {
+            state.autotiles = state.autotiles.filter(at => at && at.tilesetId !== targetTs.id);
+            if (state.activeAutotileId && !state.autotiles.some(at => at.id === state.activeAutotileId)) {
+                state.activeAutotileId = state.autotiles.length > 0 ? state.autotiles[0].id : null;
+            }
+        }
+        if (Array.isArray(state.animatedTiles)) {
+            state.animatedTiles = state.animatedTiles.filter(an => an && an.tilesetId !== targetTs.id);
+            if (state.activeAnimTileId && !state.animatedTiles.some(an => an.id === state.activeAnimTileId)) {
+                state.activeAnimTileId = state.animatedTiles.length > 0 ? state.animatedTiles[0].id : null;
+            }
+        }
+        if (Array.isArray(state.materials)) {
+            const removedVals = state.materials
+                .filter(m => m && m.tilesetId === targetTs.id && typeof m.vertexVal === 'number')
+                .map(m => m.vertexVal)
+                .sort((a, b) => b - a);
+            state.materials = state.materials.filter(m => m && m.tilesetId !== targetTs.id);
+            if (removedVals.length > 0 && Array.isArray(state.mapLayers)) {
+                removedVals.forEach(delVal => {
+                    state.mapLayers.forEach(layer => {
+                        if (!layer || !Array.isArray(layer.terrainVertices)) return;
+                        for (let r = 0; r < layer.terrainVertices.length; r++) {
+                            const vRow = layer.terrainVertices[r];
+                            if (!Array.isArray(vRow)) continue;
+                            for (let c = 0; c < vRow.length; c++) {
+                                if (vRow[c] === delVal) vRow[c] = 0;
+                                else if (vRow[c] > delVal) vRow[c] = vRow[c] - 1;
+                            }
+                        }
+                    });
+                });
+                state.terrainVerticesRevision = (state.terrainVerticesRevision || 0) + 1;
+            }
+        }
+
+        // 3. Clear selected object id if it was one of the deleted objects
         if (state.selectedObjectId) {
             const selRef = window.TileWeaver.objectInspector ? window.TileWeaver.objectInspector.getSelectedObjectRef() : null;
             if (!selRef) {
@@ -1266,24 +1442,247 @@
             }
         }
 
-        // 3. Remove tileset from state and recompute GIDs
+        // 4. Remove tileset from state and recompute GIDs
         state.tilesets.splice(state.activeTilesetIndex, 1);
         if (window.TileWeaver.stateModule && window.TileWeaver.stateModule.recomputeTilesetGids) {
             window.TileWeaver.stateModule.recomputeTilesetGids();
         }
         state.activeTilesetIndex = Math.max(0, Math.min(state.activeTilesetIndex, state.tilesets.length - 1));
+        state.structureRevision = (state.structureRevision || 0) + 1;
 
-        // 4. Update UI & re-render
+        // 5. Update UI & re-render
         renderTilesetSelect();
+        renderAutotileSelect();
+        renderAnimSelect();
+        if (window.TileWeaver.terrainSwatches) {
+            if (typeof window.TileWeaver.terrainSwatches.syncMaterialsFromAutotiles === 'function') {
+                window.TileWeaver.terrainSwatches.syncMaterialsFromAutotiles();
+            }
+            if (typeof window.TileWeaver.terrainSwatches.renderTerrainSwatchesUI === 'function') {
+                window.TileWeaver.terrainSwatches.renderTerrainSwatchesUI();
+            }
+        }
+        if (window.TileWeaver.assetManager && typeof window.TileWeaver.assetManager.updateAssetCountBadge === 'function') {
+            window.TileWeaver.assetManager.updateAssetCountBadge();
+        }
         if (window.TileWeaver.layerManager && window.TileWeaver.layerManager.renderLayersList) {
             window.TileWeaver.layerManager.renderLayersList();
         }
         if (window.TileWeaver.tileProperties && window.TileWeaver.tileProperties.updateLiveTilePropertiesPanel) {
             window.TileWeaver.tileProperties.updateLiveTilePropertiesPanel();
         }
+        if (window.TileWeaver.rendering && typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+            window.TileWeaver.rendering.markAllChunksDirty();
+        }
         drawTileset();
         drawMap();
         showMessage(`Tileset '${targetTs.name || "Tileset"}' deleted.`, "info");
+    }
+
+    /**
+     * Populates a ready-to-edit Starter RPG Demo kit using built-in procedural pixel-art generators
+     * (Grass Meadow + Animated Water, 16-Tile Dual-Grid Dirt Path, and Foliage & Props Collection).
+     */
+    async function loadStarterRpgDemo() {
+        if (window.TileWeaver.history && typeof window.TileWeaver.history.pushHistoryState === 'function') {
+            window.TileWeaver.history.pushHistoryState();
+        }
+
+        const grassDataUrl = generateDefaultTileset();
+        const dualGridDataUrl = generateDualGridDirtTileset();
+        const [grassImg, dualGridImg, propsColl] = await Promise.all([
+            loadImage(grassDataUrl),
+            loadImage(dualGridDataUrl),
+            generateDefaultCollectionTileset()
+        ]);
+
+        const tsGrassId = 'ts_' + (state.tilesetIdCounter++);
+        const tsDualId = 'ts_' + (state.tilesetIdCounter++);
+
+        const tsGrass = {
+            id: tsGrassId,
+            name: 'Starter Grass & Water',
+            filename: 'starter_grass_water.png',
+            image: grassImg,
+            margin: 0,
+            spacing: 0,
+            tilewidth: 32,
+            tileheight: 32,
+            columns: 5,
+            tilecount: 25,
+            tileProperties: {}
+        };
+
+        const tsDual = {
+            id: tsDualId,
+            name: 'Dual-Grid Grass & Dirt',
+            filename: 'starter_dualgrid_dirt.png',
+            image: dualGridImg,
+            margin: 0,
+            spacing: 0,
+            tilewidth: 32,
+            tileheight: 32,
+            columns: 4,
+            tilecount: 16,
+            tileProperties: {}
+        };
+
+        state.tilesets.push(tsGrass, tsDual, propsColl);
+        if (window.TileWeaver.stateModule && typeof window.TileWeaver.stateModule.recomputeTilesetGids === 'function') {
+            window.TileWeaver.stateModule.recomputeTilesetGids();
+        }
+
+        // 1. Register 16-Tile Dual-Grid Grass <-> Dirt Path Autotile
+        const dualMapping = {};
+        for (let r = 0; r < 4; r++) {
+            for (let c = 0; c < 4; c++) {
+                const mask = r * 4 + c;
+                dualMapping['grid_' + mask] = { tx: c, ty: r };
+            }
+        }
+        const dualAt = {
+            id: 'auto_' + (state.autotileCounter++),
+            name: 'Grass ↔ Dirt Path',
+            tilesetId: tsDualId,
+            mode: 'dualgrid',
+            mat1Name: 'Grass Meadow',
+            mat2Name: 'Dirt Path',
+            mat1Color: '#22c55e',
+            mat2Color: '#d97706',
+            mapping: dualMapping
+        };
+        state.autotiles.push(dualAt);
+        state.activeAutotileId = dualAt.id;
+
+        // 2. Register 9-Slice Meadow Island Autotile
+        const sliceMapping = {
+            topLeft: { tx: 0, ty: 0 }, topCenter: { tx: 1, ty: 0 }, topRight: { tx: 2, ty: 0 },
+            midLeft: { tx: 0, ty: 1 }, center: { tx: 1, ty: 1 }, midRight: { tx: 2, ty: 1 },
+            bottomLeft: { tx: 0, ty: 2 }, bottomCenter: { tx: 1, ty: 2 }, bottomRight: { tx: 2, ty: 2 }
+        };
+        state.autotiles.push({
+            id: 'auto_' + (state.autotileCounter++),
+            name: 'Meadow Border (9-Slice)',
+            tilesetId: tsGrassId,
+            mode: '9slice',
+            mapping: sliceMapping
+        });
+
+        // 3. Register 3-Frame Animated Water Shimmer
+        const waterAnim = {
+            id: 'anim_' + (state.animCounter++),
+            name: 'Water Shimmer',
+            tilesetId: tsGrassId,
+            frames: [{ tx: 0, ty: 3 }, { tx: 1, ty: 3 }, { tx: 2, ty: 3 }],
+            frameDurationMs: 240
+        };
+        state.animatedTiles.push(waterAnim);
+        state.activeAnimTileId = waterAnim.id;
+
+        if (window.TileWeaver.terrainSwatches && typeof window.TileWeaver.terrainSwatches.syncMaterialsFromAutotiles === 'function') {
+            window.TileWeaver.terrainSwatches.syncMaterialsFromAutotiles();
+        }
+
+        // 4. Paint a cozy starter crossroads & props if base layer is currently empty
+        const baseLayer = state.mapLayers && state.mapLayers[0];
+        const isMapBlank = baseLayer && Array.isArray(baseLayer.data) && baseLayer.data.every(row => !Array.isArray(row) || row.every(c => !c));
+        if (isMapBlank && baseLayer && Array.isArray(baseLayer.terrainVertices)) {
+            const dirtMat = (state.materials || []).find(m => m && m.name === 'Dirt Path');
+            const dirtVal = dirtMat && typeof dirtMat.vertexVal === 'number' ? dirtMat.vertexVal : 1;
+            const maxR = Math.min(baseLayer.data.length, 20);
+            const maxC = Math.min(baseLayer.data[0].length, 30);
+
+            for (let r = 0; r < maxR; r++) {
+                for (let c = 0; c < maxC; c++) {
+                    baseLayer.data[r][c] = { tilesetId: tsDualId, tx: 0, ty: 0, isDualGridComposite: true };
+                }
+            }
+            const midR = Math.floor(maxR / 2);
+            const midC = Math.floor(maxC / 2);
+            for (let c = 2; c < maxC - 2; c++) {
+                if (baseLayer.terrainVertices[midR]) baseLayer.terrainVertices[midR][c] = dirtVal;
+                if (baseLayer.terrainVertices[midR + 1]) baseLayer.terrainVertices[midR + 1][c] = dirtVal;
+            }
+            for (let r = 3; r < maxR - 3; r++) {
+                if (baseLayer.terrainVertices[r]) {
+                    baseLayer.terrainVertices[r][midC] = dirtVal;
+                    baseLayer.terrainVertices[r][midC + 1] = dirtVal;
+                }
+            }
+            // Small animated pond in top-right quadrant
+            for (let r = 3; r <= 5 && r < maxR; r++) {
+                for (let c = Math.max(0, maxC - 8); c <= Math.max(0, maxC - 5) && c < maxC; c++) {
+                    baseLayer.data[r][c] = { tilesetId: tsGrassId, tx: 0, ty: 3, animTileId: waterAnim.id };
+                }
+            }
+            // Props Object Layer
+            if (window.TileWeaver.stateModule && typeof window.TileWeaver.stateModule.createNewLayerObject === 'function' && propsColl.images && propsColl.images.length >= 2) {
+                const objLayer = window.TileWeaver.stateModule.createNewLayerObject('Starter Props', 'objectgroup');
+                const treeImg = propsColl.images[0];
+                const chestImg = propsColl.images[1];
+                objLayer.objects.push(
+                    {
+                        id: state.nextObjectId++,
+                        name: treeImg.name,
+                        type: 'Prop',
+                        x: Math.max(64, (midC - 4) * 32),
+                        y: Math.max(96, (midR - 1) * 32),
+                        width: treeImg.width,
+                        height: treeImg.height,
+                        gid: (propsColl.firstgid || 1) + (treeImg.tileId || 0),
+                        tilesetId: propsColl.id,
+                        imageId: treeImg.id,
+                        visible: true,
+                        rotation: 0,
+                        custom: {}
+                    },
+                    {
+                        id: state.nextObjectId++,
+                        name: chestImg.name,
+                        type: 'Loot',
+                        x: Math.max(96, (midC + 2) * 32),
+                        y: Math.max(96, (midR - 1) * 32),
+                        width: chestImg.width,
+                        height: chestImg.height,
+                        gid: (propsColl.firstgid || 1) + (chestImg.tileId || 1),
+                        tilesetId: propsColl.id,
+                        imageId: chestImg.id,
+                        visible: true,
+                        rotation: 0,
+                        custom: {}
+                    }
+                );
+                state.mapLayers.push(objLayer);
+            }
+            state.terrainVerticesRevision = (state.terrainVerticesRevision || 0) + 1;
+            state.structureRevision = (state.structureRevision || 0) + 1;
+        }
+
+        state.activeTilesetIndex = 0;
+        if (window.TileWeaver.stateModule && typeof window.TileWeaver.stateModule.syncAssetsFromExistingTilesets === 'function') {
+            window.TileWeaver.stateModule.syncAssetsFromExistingTilesets();
+        }
+        if (window.TileWeaver.assetManager && typeof window.TileWeaver.assetManager.updateAssetCountBadge === 'function') {
+            window.TileWeaver.assetManager.updateAssetCountBadge();
+        }
+        renderTilesetSelect();
+        renderAutotileSelect();
+        renderAnimSelect();
+        if (window.TileWeaver.terrainSwatches && typeof window.TileWeaver.terrainSwatches.renderTerrainSwatchesUI === 'function') {
+            window.TileWeaver.terrainSwatches.renderTerrainSwatchesUI();
+        }
+        if (window.TileWeaver.layerManager && typeof window.TileWeaver.layerManager.renderLayerUI === 'function') {
+            window.TileWeaver.layerManager.renderLayerUI();
+        }
+        if (window.TileWeaver.tools && typeof window.TileWeaver.tools.selectTool === 'function') {
+            window.TileWeaver.tools.selectTool('terrain');
+        }
+        if (window.TileWeaver.rendering && typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+            window.TileWeaver.rendering.markAllChunksDirty();
+        }
+        drawTileset();
+        drawMap();
+        showMessage("Loaded Starter RPG Demo! Paint with Terrain [T], Brush [P], or Anim [N].", "success");
     }
 
     /**
@@ -1383,10 +1782,84 @@
         document.getElementById('autotile-select')?.addEventListener('change', (e) => {
             state.activeAutotileId = e.target.value;
         });
+        const btnAutoWiz = document.getElementById('btn-open-autotile-wizard');
+        if (btnAutoWiz && !btnAutoWiz._twWizBound) {
+            btnAutoWiz._twWizBound = true;
+            btnAutoWiz.addEventListener('click', () => {
+                if (window.TileWeaver.autotileWizard && typeof window.TileWeaver.autotileWizard.openAutotileWizard === 'function') {
+                    window.TileWeaver.autotileWizard.openAutotileWizard();
+                }
+            });
+        }
+        const btnTerrWiz = document.getElementById('btn-open-terrain-wizard');
+        if (btnTerrWiz && !btnTerrWiz._twWizBound) {
+            btnTerrWiz._twWizBound = true;
+            btnTerrWiz.addEventListener('click', () => {
+                if (window.TileWeaver.autotileWizard && typeof window.TileWeaver.autotileWizard.openTerrainWizard === 'function') {
+                    window.TileWeaver.autotileWizard.openTerrainWizard();
+                }
+            });
+        }
 
         document.getElementById('anim-select')?.addEventListener('change', (e) => {
             state.activeAnimTileId = e.target.value;
+            const activeAnim = (state.animatedTiles || []).find(a => a && a.id === state.activeAnimTileId);
+            const fpsInput = document.getElementById('anim-fps-input');
+            if (fpsInput && activeAnim) {
+                fpsInput.value = activeAnim.frameDurationMs || 200;
+            }
         });
+
+        document.getElementById('anim-fps-input')?.addEventListener('change', (e) => {
+            const activeAnim = (state.animatedTiles || []).find(a => a && a.id === state.activeAnimTileId);
+            if (!activeAnim) return;
+            const ms = Math.max(40, Math.min(5000, parseInt(e.target.value, 10) || 200));
+            e.target.value = ms;
+            if (activeAnim.frameDurationMs !== ms) {
+                if (window.TileWeaver.history && typeof window.TileWeaver.history.pushHistoryState === 'function') {
+                    window.TileWeaver.history.pushHistoryState();
+                }
+                activeAnim.frameDurationMs = ms;
+                renderAnimSelect();
+                if (window.TileWeaver.rendering && typeof window.TileWeaver.rendering.requestRender === 'function') {
+                    window.TileWeaver.rendering.requestRender();
+                }
+            }
+        });
+
+        document.getElementById('btn-delete-anim')?.addEventListener('click', () => {
+            if (!state.activeAnimTileId || !Array.isArray(state.animatedTiles) || state.animatedTiles.length === 0) return;
+            const targetId = state.activeAnimTileId;
+            if (window.TileWeaver.history && typeof window.TileWeaver.history.pushHistoryState === 'function') {
+                window.TileWeaver.history.pushHistoryState();
+            }
+            state.animatedTiles = state.animatedTiles.filter(a => a && a.id !== targetId);
+            if (Array.isArray(state.mapLayers)) {
+                state.mapLayers.forEach(layer => {
+                    if (!layer || !Array.isArray(layer.data)) return;
+                    layer.data.forEach(row => {
+                        if (!Array.isArray(row)) return;
+                        row.forEach(cell => {
+                            if (cell && cell.animTileId === targetId) {
+                                delete cell.animTileId;
+                            }
+                        });
+                    });
+                });
+            }
+            state.activeAnimTileId = state.animatedTiles.length > 0 ? state.animatedTiles[0].id : null;
+            renderAnimSelect();
+            if (window.TileWeaver.rendering && typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+                window.TileWeaver.rendering.markAllChunksDirty();
+            }
+            drawMap();
+            showMessage('Deleted animated tile definition.', 'info');
+        });
+
+        document.getElementById('btn-load-starter-demo')?.addEventListener('click', () => {
+            loadStarterRpgDemo();
+        });
+        document.getElementById('btn-empty-upload-tileset')?.addEventListener('click', openAddTilesetModal);
 
         // Tile size input binding across dock, popout, sidebar
         ['tile-size-input', 'tile-size-dock', 'tile-size-popout'].forEach(id => {
@@ -1402,17 +1875,46 @@
             });
         });
 
+        const recomputeActiveTilesetGridAndRefresh = (ts) => {
+            if (!ts || ts.isCollection) return;
+            const imgW = ts.image ? (ts.image.naturalWidth || ts.image.width || 0) : (ts.imagewidth || 0);
+            const imgH = ts.image ? (ts.image.naturalHeight || ts.image.height || 0) : (ts.imageheight || 0);
+            const tw = ts.tilewidth || state.TILE_SIZE || 32;
+            const th = ts.tileheight || state.TILE_SIZE || 32;
+            const m = Math.max(0, ts.margin || 0);
+            const s = Math.max(0, ts.spacing || 0);
+            if (imgW > 0 && imgH > 0) {
+                ts.columns = Math.max(1, Math.floor(Math.max(0, imgW - 2 * m + s) / Math.max(1, tw + s)));
+                const rows = Math.max(1, Math.floor(Math.max(0, imgH - 2 * m + s) / Math.max(1, th + s)));
+                ts.tilecount = ts.columns * rows;
+            }
+            if (window.TileWeaver.stateModule && typeof window.TileWeaver.stateModule.recomputeTilesetGids === 'function') {
+                window.TileWeaver.stateModule.recomputeTilesetGids();
+            }
+            if (window.TileWeaver.rendering && typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+                window.TileWeaver.rendering.markAllChunksDirty();
+            }
+            drawTileset();
+            drawMap();
+            if (window.TileWeaver.terrainSwatches && typeof window.TileWeaver.terrainSwatches.renderTerrainSwatchesUI === 'function') {
+                window.TileWeaver.terrainSwatches.renderTerrainSwatchesUI();
+            }
+            if (window.TileWeaver.autotileWizard && typeof window.TileWeaver.autotileWizard.refreshWizardTilesetMetrics === 'function') {
+                window.TileWeaver.autotileWizard.refreshWizardTilesetMetrics();
+            }
+        };
+
         // Margin input binding across dock, popout, sidebar
         ['tileset-margin-input', 'tileset-margin-dock', 'tileset-margin-popout'].forEach(id => {
             document.getElementById(id)?.addEventListener('input', (e) => {
                 const ts = state.tilesets[state.activeTilesetIndex];
                 if (ts) {
-                    ts.margin = parseInt(e.target.value) || 0;
+                    ts.margin = Math.max(0, parseInt(e.target.value, 10) || 0);
                     ['tileset-margin-input', 'tileset-margin-dock', 'tileset-margin-popout'].forEach(subId => {
                         const el = document.getElementById(subId);
                         if (el) el.value = ts.margin;
                     });
-                    drawTileset();
+                    recomputeActiveTilesetGridAndRefresh(ts);
                 }
             });
         });
@@ -1422,12 +1924,12 @@
             document.getElementById(id)?.addEventListener('input', (e) => {
                 const ts = state.tilesets[state.activeTilesetIndex];
                 if (ts) {
-                    ts.spacing = parseInt(e.target.value) || 0;
+                    ts.spacing = Math.max(0, parseInt(e.target.value, 10) || 0);
                     ['tileset-spacing-input', 'tileset-spacing-dock', 'tileset-spacing-popout'].forEach(subId => {
                         const el = document.getElementById(subId);
                         if (el) el.value = ts.spacing;
                     });
-                    drawTileset();
+                    recomputeActiveTilesetGridAndRefresh(ts);
                 }
             });
         });
@@ -1489,8 +1991,16 @@
 
         document.getElementById('modal-upload-normal-input')?.addEventListener('change', (e) => {
             if (e.target.files && e.target.files[0]) {
-                handlePngUpload(e.target.files[0]);
+                // Snapshot FileList into a static Array BEFORE closeAddTilesetModal() resets input.value = ''
+                // (in real browsers, e.target.files is a live FileList that empties to length 0 when value = '').
+                const selectedFiles = Array.from(e.target.files);
                 closeAddTilesetModal();
+                if (window.TileWeaver.uploadWizard && typeof window.TileWeaver.uploadWizard.openUploadWizard === 'function') {
+                    window.TileWeaver.uploadWizard.openUploadWizard(selectedFiles, { mode: 1 });
+                } else {
+                    handlePngUpload(selectedFiles[0]);
+                }
+                e.target.value = '';
             }
         });
 
@@ -1501,7 +2011,7 @@
 
         document.getElementById('modal-upload-collection-input')?.addEventListener('change', (e) => {
             if (e.target.files && e.target.files.length > 0) {
-                const files = e.target.files;
+                const selectedFiles = Array.from(e.target.files);
                 const newColl = window.TileWeaver.stateModule.createNewCollectionTileset();
                 state.tilesets.push(newColl);
                 if (window.TileWeaver.stateModule && window.TileWeaver.stateModule.recomputeTilesetGids) {
@@ -1509,8 +2019,8 @@
                 }
                 state.activeTilesetIndex = state.tilesets.length - 1;
                 renderTilesetSelect();
-                handleAddCollectionImages(files, newColl);
                 closeAddTilesetModal();
+                handleAddCollectionImages(selectedFiles, newColl);
             }
         });
 
@@ -1565,14 +2075,25 @@
                 e.preventDefault();
                 singleDropzone.classList.remove('border-blue-500', 'bg-blue-950/20');
                 if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-                    handlePngUpload(e.dataTransfer.files[0]);
+                    const selectedFiles = Array.from(e.dataTransfer.files);
                     closeAddTilesetModal();
+                    if (window.TileWeaver.uploadWizard && typeof window.TileWeaver.uploadWizard.openUploadWizard === 'function') {
+                        window.TileWeaver.uploadWizard.openUploadWizard(selectedFiles, { mode: 1 });
+                    } else {
+                        handlePngUpload(selectedFiles[0]);
+                    }
                 }
             });
             singleFileInput.addEventListener('change', (e) => {
                 if (e.target.files && e.target.files[0]) {
-                    handlePngUpload(e.target.files[0]);
+                    const selectedFiles = Array.from(e.target.files);
                     closeAddTilesetModal();
+                    if (window.TileWeaver.uploadWizard && typeof window.TileWeaver.uploadWizard.openUploadWizard === 'function') {
+                        window.TileWeaver.uploadWizard.openUploadWizard(selectedFiles, { mode: 1 });
+                    } else {
+                        handlePngUpload(selectedFiles[0]);
+                    }
+                    e.target.value = '';
                 }
             });
         }
@@ -1588,13 +2109,16 @@
                 e.preventDefault();
                 multiDropzone.classList.remove('border-purple-500', 'bg-purple-950/20');
                 if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                    await handleMultiImageCollectionUpload(e.dataTransfer.files);
+                    const selectedFiles = Array.from(e.dataTransfer.files);
+                    await handleMultiImageCollectionUpload(selectedFiles);
                     closeAddTilesetModal();
                 }
             });
             multiFileInput.addEventListener('change', async (e) => {
                 if (e.target.files && e.target.files.length > 0) {
-                    await handleMultiImageCollectionUpload(e.target.files);
+                    const selectedFiles = Array.from(e.target.files);
+                    e.target.value = '';
+                    await handleMultiImageCollectionUpload(selectedFiles);
                     closeAddTilesetModal();
                 }
             });
@@ -1697,8 +2221,9 @@
         ['input-upload-collection-images', 'input-add-collection-image-dock', 'input-add-collection-image-popout'].forEach(id => {
             document.getElementById(id)?.addEventListener('change', (e) => {
                 if (e.target.files && e.target.files.length > 0) {
-                    handleAddCollectionImages(e.target.files);
+                    const selectedFiles = Array.from(e.target.files);
                     e.target.value = '';
+                    handleAddCollectionImages(selectedFiles);
                 }
             });
         });
@@ -1707,8 +2232,9 @@
         ['input-replace-collection-image-dock', 'input-replace-collection-image-popout', 'input-replace-live-prop-image', 'input-replace-live-prop-link'].forEach(id => {
             document.getElementById(id)?.addEventListener('change', (e) => {
                 if (e.target.files && e.target.files[0]) {
-                    handleReplaceCollectionImage(e.target.files[0]);
+                    const selectedFile = e.target.files[0];
                     e.target.value = '';
+                    handleReplaceCollectionImage(selectedFile);
                 }
             });
         });
@@ -1745,7 +2271,7 @@
             }
         });
 
-        // Dropzone & grid drag & drop handlers
+        // Dropzone & grid drag & drop handlers (stopPropagation so global window Upload Wizard overlay does not hijack collection drops)
         ['collection-dropzone', 'dock-collection-grid', 'popout-collection-grid'].forEach(id => {
             const dropzone = document.getElementById(id);
             if (!dropzone) return;
@@ -1754,15 +2280,23 @@
                     document.getElementById('input-upload-collection-images')?.click();
                 });
             }
-            dropzone.addEventListener('dragover', (e) => {
+            dropzone.addEventListener('dragenter', (e) => {
                 e.preventDefault();
+                e.stopPropagation();
                 dropzone.classList.add('border-indigo-400', 'bg-indigo-900/40');
             });
-            dropzone.addEventListener('dragleave', () => {
+            dropzone.addEventListener('dragover', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                dropzone.classList.add('border-indigo-400', 'bg-indigo-900/40');
+            });
+            dropzone.addEventListener('dragleave', (e) => {
+                e.stopPropagation();
                 dropzone.classList.remove('border-indigo-400', 'bg-indigo-900/40');
             });
             dropzone.addEventListener('drop', (e) => {
                 e.preventDefault();
+                e.stopPropagation();
                 dropzone.classList.remove('border-indigo-400', 'bg-indigo-900/40');
                 if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
                     handleAddCollectionImages(e.dataTransfer.files);
@@ -1776,6 +2310,9 @@
             if (ts && ts.isCollection && ts.images) {
                 const activeImg = ts.images.find(img => img.id === ts.activeImageId);
                 if (activeImg) {
+                    if (window.TileWeaver.history && typeof window.TileWeaver.history.pushHistoryState === 'function') {
+                        window.TileWeaver.history.pushHistoryState();
+                    }
                     activeImg.anchor = e.target.value;
                     drawMap();
                     showMessage(`Updated anchor for '${activeImg.name}' to ${e.target.value}`, "info");
@@ -1791,6 +2328,11 @@
             }
             const ts = state.tilesets[state.activeTilesetIndex];
             if (!ts || ts.isCollection) return;
+            if (window.TileWeaver.history && typeof window.TileWeaver.history.pushHistoryState === 'function') {
+                window.TileWeaver.history.pushHistoryState();
+            }
+            const fpsInput = document.getElementById('anim-fps-input');
+            const durationMs = Math.max(40, Math.min(5000, parseInt(fpsInput ? fpsInput.value : '200', 10) || 200));
             const frames = [];
             for (let c = 0; c < state.selectedStamp.width; c++) {
                 frames.push({ tx: state.selectedStamp.col + c, ty: state.selectedStamp.row });
@@ -1800,13 +2342,13 @@
                 name: `Anim (${state.selectedStamp.width} frames)`,
                 tilesetId: ts.id,
                 frames,
-                frameDurationMs: 250
+                frameDurationMs: durationMs
             };
             state.animatedTiles.push(newAnim);
             state.activeAnimTileId = newAnim.id;
             renderAnimSelect();
             window.TileWeaver.tools.selectTool('animtile');
-            showMessage(`Created Animation with ${frames.length} frames!`, "success");
+            showMessage(`Created Animation with ${frames.length} frames (${durationMs}ms/frame)!`, "success");
         };
 
         ['btn-make-anim', 'btn-make-anim-dock', 'btn-make-anim-popout'].forEach(id => {
@@ -2181,6 +2723,7 @@
         generateDirtPathTileset,
         generateDualGridDirtTileset,
         generateDefaultCollectionTileset,
+        loadStarterRpgDemo,
         renderTilesetSelect,
         renderCollectionGallery,
         renderAutotileSelect,

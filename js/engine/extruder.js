@@ -3,16 +3,16 @@
  * @subsystem Asset, Tileset & Extrusion Pipeline
  * @frameBudget 0.0 ms (Decoupled from 60 FPS animation loop; user/modal-gated)
  * @coordinateSpace ScreenPX -> CanvasDPR -> ViewportPanZoom -> GridTileXY
- * @stateInvariants Mutates state.tilesets[i].image, margin, and spacing atomically
- * @historyTracked Snapshots recorded via history.pushHistoryState()
+ * @stateInvariants Mutates state.tilesets[i].image, margin, spacing, columns, tilecount & linked AssetRecord atomically
+ * @historyTracked Pre-mutation snapshots recorded via history.pushHistoryState()
  * @exportCompatibility Native JSON v3.3 / Tiled TMJ 1.10+ (Margin & Spacing compliant)
  * -----------------------------------------------------------------------------------
  * Fixes texture bleeding and tile seams in WebGL/game engines (Phaser, Godot, PixiJS, Unity, etc.)
- * by repeating 1-pixel outer borders and corner pixels around each tile in a tileset.
+ * by repeating outer borders and corner pixels around each tile in a tileset.
  *
  * Mathematical formulas:
- *   cols = floor((W - margin) / (tileWidth + spacing))
- *   rows = floor((H - margin) / (tileHeight + spacing))
+ *   cols = floor((W - 2 * margin + spacing) / (tileWidth + spacing))
+ *   rows = floor((H - 2 * margin + spacing) / (tileHeight + spacing))
  *   newMargin = margin + extrude
  *   newSpacing = spacing + 2 * extrude
  *   newWidth = 2 * newMargin + cols * tileWidth + (cols - 1) * newSpacing
@@ -20,13 +20,10 @@
  */
 
 (function() {
-    /**
-     * Creates an HTMLCanvasElement or node canvas abstraction.
-     * @param {number} width - Canvas buffer width in pixels
-     * @param {number} height - Canvas buffer height in pixels
-     * @param {Function} [createCanvasFn] - Optional canvas factory (for Node.js headless environments)
-     * @returns {HTMLCanvasElement} Instantiated canvas element
-     */
+    'use strict';
+
+    const root = typeof window !== 'undefined' ? window : (typeof global !== 'undefined' ? global : (typeof globalThis !== 'undefined' ? globalThis : {}));
+
     function createCanvas(width, height, createCanvasFn) {
         if (createCanvasFn) {
             return createCanvasFn(width, height);
@@ -40,24 +37,6 @@
         throw new Error("No canvas factory available in this environment.");
     }
 
-    /**
-     * Core extrusion function: Given a source image or canvas, performs pixel-perfect 8-directional
-     * edge and corner extrusion for all tiles in the tileset.
-     *
-     * OPTIMIZATION (Draw Call Batching): Utilizes nearest-neighbor single-pass slice stretching
-     * (ctx.imageSmoothingEnabled = false) to eliminate O(e^2) inner loops, executing exactly
-     * 9 drawImage operations per tile regardless of extrusion depth.
-     *
-     * @param {HTMLImageElement|HTMLCanvasElement|Image} sourceImage - Source spritesheet image or canvas
-     * @param {Object} [options] - Configuration options
-     * @param {number} [options.tileWidth=32] - Tile width in pixels
-     * @param {number} [options.tileHeight=32] - Tile height in pixels
-     * @param {number} [options.margin=0] - Input margin around tileset in pixels
-     * @param {number} [options.spacing=0] - Input spacing between tiles in pixels
-     * @param {number} [options.extrude=1] - Extrusion padding amount in pixels (default 1px)
-     * @param {Function} [options.createCanvasFn] - Optional canvas factory for Node.js
-     * @returns {Object} Extrusion result containing canvas, metrics, and new margin/spacing
-     */
     function extrudeTilesetCanvas(sourceImage, options = {}) {
         const tileWidth = Math.max(1, Math.floor(options.tileWidth || 32));
         const tileHeight = Math.max(1, Math.floor(options.tileHeight || 32));
@@ -79,7 +58,6 @@
             throw new Error(`Cannot extrude image of size ${srcWidth}x${srcHeight} with tile size ${tileWidth}x${tileHeight}`);
         }
 
-        // INVARIANT: Linear layout math for padding and spacing inflation
         const newMargin = margin + extrude;
         const newSpacing = spacing + (2 * extrude);
         const newWidth = 2 * newMargin + cols * tileWidth + (cols - 1) * newSpacing;
@@ -88,11 +66,8 @@
         const outCanvas = createCanvas(newWidth, newHeight, options.createCanvasFn);
         const ctx = outCanvas.getContext('2d');
         ctx.imageSmoothingEnabled = false;
-
-        // Clear canvas with transparent alpha
         ctx.clearRect(0, 0, newWidth, newHeight);
 
-        // Process every tile in the grid
         for (let r = 0; r < rows; r++) {
             for (let c = 0; c < cols; c++) {
                 const srcX = margin + c * (tileWidth + spacing);
@@ -101,85 +76,32 @@
                 const destX = newMargin + c * (tileWidth + newSpacing);
                 const destY = newMargin + r * (tileHeight + newSpacing);
 
-                // 1. Central Tile Body (1:1 copy)
-                ctx.drawImage(
-                    sourceImage,
-                    srcX, srcY, tileWidth, tileHeight,
-                    destX, destY, tileWidth, tileHeight
-                );
-
-                // OPTIMIZATION: Batch single-stretch draw calls (O(1) draw calls per tile)
-                // 2. North Edge Extrusion (Single-batch 1px stretch across e px height)
-                ctx.drawImage(
-                    sourceImage,
-                    srcX, srcY, tileWidth, 1,
-                    destX, destY - extrude, tileWidth, extrude
-                );
-
-                // 3. South Edge Extrusion (Single-batch 1px stretch across e px height)
-                ctx.drawImage(
-                    sourceImage,
-                    srcX, srcY + tileHeight - 1, tileWidth, 1,
-                    destX, destY + tileHeight, tileWidth, extrude
-                );
-
-                // 4. West Edge Extrusion (Single-batch 1px stretch across e px width)
-                ctx.drawImage(
-                    sourceImage,
-                    srcX, srcY, 1, tileHeight,
-                    destX - extrude, destY, extrude, tileHeight
-                );
-
-                // 5. East Edge Extrusion (Single-batch 1px stretch across e px width)
-                ctx.drawImage(
-                    sourceImage,
-                    srcX + tileWidth - 1, srcY, 1, tileHeight,
-                    destX + tileWidth, destY, extrude, tileHeight
-                );
-
-                // 6. Top-Left (NW) Corner Extrusion (Single-batch 1x1 stretch across e x e area)
-                ctx.drawImage(
-                    sourceImage,
-                    srcX, srcY, 1, 1,
-                    destX - extrude, destY - extrude, extrude, extrude
-                );
-
-                // 7. Top-Right (NE) Corner Extrusion (Single-batch 1x1 stretch across e x e area)
-                ctx.drawImage(
-                    sourceImage,
-                    srcX + tileWidth - 1, srcY, 1, 1,
-                    destX + tileWidth, destY - extrude, extrude, extrude
-                );
-
-                // 8. Bottom-Left (SW) Corner Extrusion (Single-batch 1x1 stretch across e x e area)
-                ctx.drawImage(
-                    sourceImage,
-                    srcX, srcY + tileHeight - 1, 1, 1,
-                    destX - extrude, destY + tileHeight, extrude, extrude
-                );
-
-                // 9. Bottom-Right (SE) Corner Extrusion (Single-batch 1x1 stretch across e x e area)
-                ctx.drawImage(
-                    sourceImage,
-                    srcX + tileWidth - 1, srcY + tileHeight - 1, 1, 1,
-                    destX + tileWidth, destY + tileHeight, extrude, extrude
-                );
+                ctx.drawImage(sourceImage, srcX, srcY, tileWidth, tileHeight, destX, destY, tileWidth, tileHeight);
+                ctx.drawImage(sourceImage, srcX, srcY, tileWidth, 1, destX, destY - extrude, tileWidth, extrude);
+                ctx.drawImage(sourceImage, srcX, srcY + tileHeight - 1, tileWidth, 1, destX, destY + tileHeight, tileWidth, extrude);
+                ctx.drawImage(sourceImage, srcX, srcY, 1, tileHeight, destX - extrude, destY, extrude, tileHeight);
+                ctx.drawImage(sourceImage, srcX + tileWidth - 1, srcY, 1, tileHeight, destX + tileWidth, destY, extrude, tileHeight);
+                ctx.drawImage(sourceImage, srcX, srcY, 1, 1, destX - extrude, destY - extrude, extrude, extrude);
+                ctx.drawImage(sourceImage, srcX + tileWidth - 1, srcY, 1, 1, destX + tileWidth, destY - extrude, extrude, extrude);
+                ctx.drawImage(sourceImage, srcX, srcY + tileHeight - 1, 1, 1, destX - extrude, destY + tileHeight, extrude, extrude);
+                ctx.drawImage(sourceImage, srcX + tileWidth - 1, srcY + tileHeight - 1, 1, 1, destX + tileWidth, destY + tileHeight, extrude, extrude);
             }
         }
 
         let dataUrl = '';
-        try {
-            if (outCanvas.toDataURL) {
-                dataUrl = outCanvas.toDataURL('image/png');
+        if (options.includeDataUrl !== false) {
+            try {
+                if (outCanvas.toDataURL) {
+                    dataUrl = outCanvas.toDataURL('image/png');
+                }
+            } catch (_) {
+                dataUrl = '';
             }
-        } catch (e) {
-            // Tainted canvas under local file:// protocol or CORS restriction
-            dataUrl = '';
         }
 
         return {
             canvas: outCanvas,
-            dataUrl: dataUrl,
+            dataUrl,
             srcWidth,
             srcHeight,
             newWidth,
@@ -196,11 +118,6 @@
         };
     }
 
-    /**
-     * Loads an HTMLImageElement asynchronously from a Data URL or Image Source.
-     * @param {string} src - Data URL or remote/local URL string
-     * @returns {Promise<HTMLImageElement>} Resolved HTMLImageElement
-     */
     function loadImageAsync(src) {
         return new Promise((resolve, reject) => {
             const img = new Image();
@@ -210,22 +127,15 @@
             img.onload = () => resolve(img);
             img.onerror = () => reject(new Error("Failed to load image for extrusion"));
             img.src = src;
-            if (img.complete) {
+            if (img.complete && ((img.naturalWidth || 0) > 0 || (img.width || 0) > 0)) {
                 resolve(img);
             }
         });
     }
 
-    /**
-     * Applies extrusion in-place to an active tileset in TileWeaver.
-     * Replaces the image, adjusts margin/spacing, pushes a history state, and redraws canvases.
-     *
-     * @param {number} tilesetIndex - Index of tileset in state.tilesets
-     * @param {Object} [options] - Extrusion options (tileWidth, tileHeight, extrude)
-     * @returns {Promise<Object>} The extrusion result object
-     */
     async function applyExtrusionToTileset(tilesetIndex, options = {}) {
-        const stateModule = window.TileWeaver && window.TileWeaver.stateModule;
+        const tw = root.TileWeaver || {};
+        const stateModule = tw.stateModule;
         if (!stateModule) throw new Error("State module not loaded.");
         const state = stateModule.state;
 
@@ -246,61 +156,68 @@
             createCanvasFn: options.createCanvasFn
         });
 
-        // Load new HTMLImageElement or fallback to HTMLCanvasElement directly
         let newImg = result.canvas;
         if (result.dataUrl) {
             try {
                 newImg = await loadImageAsync(result.dataUrl);
-            } catch (e) {
+            } catch (_) {
                 newImg = result.canvas;
             }
         }
 
-        // INVARIANT: Atomic state assignment after texture hydration
+        // Record pre-mutation snapshot BEFORE mutating tileset state
+        if (tw.history && typeof tw.history.pushHistoryState === 'function') {
+            tw.history.pushHistoryState();
+        }
+
         ts.image = newImg;
         ts.margin = result.newMargin;
         ts.spacing = result.newSpacing;
+        ts.columns = result.cols;
+        ts.tilecount = result.cols * result.rows;
+        ts.imagewidth = result.newWidth;
+        ts.imageheight = result.newHeight;
+        if (result.dataUrl) ts.dataUrl = result.dataUrl;
 
-        // Synchronize input fields across dock, popout, and inspector UI
-        ['tileset-margin-input', 'tileset-margin-dock', 'tileset-margin-popout'].forEach(id => {
-            const el = document.getElementById(id);
-            if (el) el.value = ts.margin;
-        });
-        ['tileset-spacing-input', 'tileset-spacing-dock', 'tileset-spacing-popout'].forEach(id => {
-            const el = document.getElementById(id);
-            if (el) el.value = ts.spacing;
-        });
-
-        // Push undo history snapshot
-        if (window.TileWeaver.history && window.TileWeaver.history.pushHistoryState) {
-            window.TileWeaver.history.pushHistoryState(`Extruded Tileset: ${ts.name}`);
+        // Keep Asset Vault record in lockstep so syncAssetsFromExistingTilesets never reverts ts.image
+        if (ts.assetId && typeof stateModule.updateAssetInState === 'function') {
+            stateModule.updateAssetInState(ts.assetId, newImg, result.dataUrl);
+        }
+        if (typeof stateModule.recomputeTilesetGids === 'function') {
+            stateModule.recomputeTilesetGids();
+        }
+        if (tw.rendering && typeof tw.rendering.markAllChunksDirty === 'function') {
+            tw.rendering.markAllChunksDirty();
         }
 
-        // Redraw canvases
-        if (window.TileWeaver.rendering) {
-            window.TileWeaver.rendering.drawTileset();
-            window.TileWeaver.rendering.drawMap();
-        }
-        if (window.TileWeaver.tilesetManager) {
-            window.TileWeaver.tilesetManager.renderTilesetSelect();
+        if (typeof document !== 'undefined') {
+            ['tileset-margin-input', 'tileset-margin-dock', 'tileset-margin-popout'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.value = ts.margin;
+            });
+            ['tileset-spacing-input', 'tileset-spacing-dock', 'tileset-spacing-popout'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) el.value = ts.spacing;
+            });
         }
 
-        if (window.TileWeaver.toast && window.TileWeaver.toast.showMessage) {
-            window.TileWeaver.toast.showMessage(`Extruded '${ts.name}' (Margin: ${ts.margin}px, Spacing: ${ts.spacing}px)`, "success");
+        if (tw.rendering) {
+            if (typeof tw.rendering.drawTileset === 'function') tw.rendering.drawTileset();
+            if (typeof tw.rendering.drawMap === 'function') tw.rendering.drawMap();
+        }
+        if (tw.tilesetManager && typeof tw.tilesetManager.renderTilesetSelect === 'function') {
+            tw.tilesetManager.renderTilesetSelect();
+        }
+        if (tw.toast && typeof tw.toast.showMessage === 'function') {
+            tw.toast.showMessage(`Extruded '${ts.name}' (Margin: ${ts.margin}px, Spacing: ${ts.spacing}px)`, "success");
         }
 
         return result;
     }
 
-    /**
-     * Clones a tileset as a new extruded tileset and adds it to state.tilesets.
-     *
-     * @param {number} tilesetIndex - Index of tileset in state.tilesets
-     * @param {Object} [options] - Extrusion options (tileWidth, tileHeight, extrude)
-     * @returns {Promise<Object>} The cloned tileset object
-     */
     async function cloneAsExtrudedTileset(tilesetIndex, options = {}) {
-        const stateModule = window.TileWeaver && window.TileWeaver.stateModule;
+        const tw = root.TileWeaver || {};
+        const stateModule = tw.stateModule;
         if (!stateModule) throw new Error("State module not loaded.");
         const state = stateModule.state;
 
@@ -325,55 +242,79 @@
         if (result.dataUrl) {
             try {
                 newImg = await loadImageAsync(result.dataUrl);
-            } catch (e) {
+            } catch (_) {
                 newImg = result.canvas;
             }
         }
 
+        // Record pre-mutation snapshot BEFORE appending cloned tileset
+        if (tw.history && typeof tw.history.pushHistoryState === 'function') {
+            tw.history.pushHistoryState();
+        }
+
+        const newId = 'ts_' + (state.tilesetIdCounter++);
+        const newFilename = `${ts.name.toLowerCase().replace(/\s+/g, '_')}_extruded.png`;
+        let assetId = null;
+
+        if (typeof stateModule.createNewAssetRecord === 'function' && typeof stateModule.addAssetToState === 'function') {
+            const assetRec = stateModule.createNewAssetRecord(
+                `${ts.name} (Extruded)`,
+                newFilename,
+                newImg,
+                result.dataUrl || '',
+                0,
+                'image/png',
+                ['tileset', 'extruded'],
+                [newId]
+            );
+            stateModule.addAssetToState(assetRec);
+            assetId = assetRec.id;
+        }
+
         const newTs = {
-            id: 'ts_' + (state.tilesetIdCounter++),
+            id: newId,
+            assetId,
             name: `${ts.name} (Extruded)`,
-            filename: `${ts.name.toLowerCase().replace(/\s+/g, '_')}_extruded.png`,
+            filename: newFilename,
             image: newImg,
+            dataUrl: result.dataUrl || '',
             margin: result.newMargin,
             spacing: result.newSpacing,
             tilewidth: tileWidth,
             tileheight: tileHeight,
+            imagewidth: result.newWidth,
+            imageheight: result.newHeight,
+            columns: result.cols,
+            tilecount: result.cols * result.rows,
             tileProperties: JSON.parse(JSON.stringify(ts.tileProperties || {}))
         };
 
         state.tilesets.push(newTs);
         state.activeTilesetIndex = state.tilesets.length - 1;
 
-        // Push history snapshot
-        if (window.TileWeaver.history && window.TileWeaver.history.pushHistoryState) {
-            window.TileWeaver.history.pushHistoryState(`Created Extruded Tileset: ${newTs.name}`);
+        if (typeof stateModule.recomputeTilesetGids === 'function') {
+            stateModule.recomputeTilesetGids();
         }
-
-        // Redraw canvases
-        if (window.TileWeaver.rendering) {
-            window.TileWeaver.rendering.drawTileset();
-            window.TileWeaver.rendering.drawMap();
+        if (tw.assetManager && typeof tw.assetManager.updateAssetCountBadge === 'function') {
+            tw.assetManager.updateAssetCountBadge();
         }
-        if (window.TileWeaver.tilesetManager) {
-            window.TileWeaver.tilesetManager.renderTilesetSelect();
+        if (tw.rendering) {
+            if (typeof tw.rendering.drawTileset === 'function') tw.rendering.drawTileset();
+            if (typeof tw.rendering.drawMap === 'function') tw.rendering.drawMap();
         }
-
-        if (window.TileWeaver.toast && window.TileWeaver.toast.showMessage) {
-            window.TileWeaver.toast.showMessage(`Created extruded tileset '${newTs.name}'`, "success");
+        if (tw.tilesetManager && typeof tw.tilesetManager.renderTilesetSelect === 'function') {
+            tw.tilesetManager.renderTilesetSelect();
+        }
+        if (tw.toast && typeof tw.toast.showMessage === 'function') {
+            tw.toast.showMessage(`Created extruded tileset '${newTs.name}'`, "success");
         }
 
         return newTs;
     }
 
-    /**
-     * Downloads the extruded PNG file directly via browser file download.
-     *
-     * @param {number} tilesetIndex - Index of tileset in state.tilesets
-     * @param {Object} [options] - Extrusion options (tileWidth, tileHeight, extrude)
-     */
     function downloadExtrudedTileset(tilesetIndex, options = {}) {
-        const stateModule = window.TileWeaver && window.TileWeaver.stateModule;
+        const tw = root.TileWeaver || {};
+        const stateModule = tw.stateModule;
         if (!stateModule) return;
         const state = stateModule.state;
 
@@ -384,34 +325,28 @@
         const tileHeight = Math.max(1, Math.floor(options.tileHeight || ts.tileheight || state.TILE_SIZE || 32));
         const extrude = Math.max(1, Math.floor(options.extrude !== undefined ? options.extrude : 1));
 
+        const hasAsyncBlob = typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function';
         const result = extrudeTilesetCanvas(ts.image, {
             tileWidth,
             tileHeight,
             margin: ts.margin || 0,
             spacing: ts.spacing || 0,
             extrude,
+            includeDataUrl: !hasAsyncBlob,
             createCanvasFn: options.createCanvasFn
         });
 
         const cleanName = (ts.name || 'tileset').toLowerCase().replace(/\s+/g, '_');
         const filename = `${cleanName}_extruded_${extrude}px.png`;
 
-        if (result.dataUrl) {
-            const a = document.createElement('a');
-            a.href = result.dataUrl;
-            a.download = filename;
-            document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-
-            if (window.TileWeaver.toast && window.TileWeaver.toast.showMessage) {
-                window.TileWeaver.toast.showMessage(`Downloaded extruded tileset '${filename}'`, "success");
-            }
-        } else if (result.canvas && result.canvas.toBlob) {
+        if (hasAsyncBlob && result.canvas && typeof result.canvas.toBlob === 'function') {
             try {
                 result.canvas.toBlob((blob) => {
                     if (!blob) {
-                        throw new Error("Could not export tainted canvas");
+                        if (tw.toast?.showMessage) {
+                            tw.toast.showMessage("Direct PNG download is blocked by browser file:// security. Run 'npm start' or use in-editor extrusion.", "error");
+                        }
+                        return;
                     }
                     const url = URL.createObjectURL(blob);
                     const a = document.createElement('a');
@@ -420,20 +355,27 @@
                     document.body.appendChild(a);
                     a.click();
                     document.body.removeChild(a);
-                    URL.revokeObjectURL(url);
-                    if (window.TileWeaver.toast && window.TileWeaver.toast.showMessage) {
-                        window.TileWeaver.toast.showMessage(`Downloaded extruded tileset '${filename}'`, "success");
+                    setTimeout(() => URL.revokeObjectURL(url), 1000);
+                    if (tw.toast?.showMessage) {
+                        tw.toast.showMessage(`Downloaded extruded tileset '${filename}'`, "success");
                     }
                 }, 'image/png');
-            } catch (e) {
-                if (window.TileWeaver.toast && window.TileWeaver.toast.showMessage) {
-                    window.TileWeaver.toast.showMessage("Direct PNG download is blocked by browser file:// security. Please run a local web server ('npm start') or use in-editor extrusion.", "error");
-                }
+                return;
+            } catch (_) {}
+        }
+
+        if (result.dataUrl) {
+            const a = document.createElement('a');
+            a.href = result.dataUrl;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            if (tw.toast?.showMessage) {
+                tw.toast.showMessage(`Downloaded extruded tileset '${filename}'`, "success");
             }
-        } else {
-            if (window.TileWeaver.toast && window.TileWeaver.toast.showMessage) {
-                window.TileWeaver.toast.showMessage("Direct PNG download is blocked by browser file:// security. Please run a local web server ('npm start') or use in-editor extrusion.", "error");
-            }
+        } else if (tw.toast?.showMessage) {
+            tw.toast.showMessage("Direct PNG download is blocked by browser file:// security. Please run a local web server ('npm start') or use in-editor extrusion.", "error");
         }
     }
 
@@ -445,10 +387,9 @@
         downloadExtrudedTileset
     };
 
-    if (typeof window !== 'undefined') {
-        window.TileWeaver = window.TileWeaver || {};
-        window.TileWeaver.extruder = extruderModule;
-    }
+    root.TileWeaver = root.TileWeaver || {};
+    root.TileWeaver.extruder = extruderModule;
+
     if (typeof module !== 'undefined' && module.exports) {
         module.exports = extruderModule;
     }

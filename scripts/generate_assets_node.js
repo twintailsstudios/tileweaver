@@ -154,3 +154,9 @@ console.log('Saved assets/dirt_path.png');
 
 fs.writeFileSync(path.join(assetsDir, 'dualgrid_dirt.png'), generateDualGridDirtTileset());
 console.log('Saved assets/dualgrid_dirt.png');
+
+const { createHighlandCliff6x5Canvas, verifyHighlandCliff6x5Canvas } = require('./generate_cliff_6x5_tileset.js');
+const cliff6x5Canvas = createHighlandCliff6x5Canvas();
+verifyHighlandCliff6x5Canvas(cliff6x5Canvas);
+fs.writeFileSync(path.join(assetsDir, 'highland_cliff_6x5.png'), cliff6x5Canvas.toBuffer('image/png'));
+console.log('Saved assets/highland_cliff_6x5.png');

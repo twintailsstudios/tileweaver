@@ -169,9 +169,19 @@
         /** Active creation mode in Terrain Wizard ('ground', 'cliff', 'wall') */
         terrainWizardMode: 'ground',
 
-        // --- Dedicated Cliffside Brush State ---
-        /** Active cliff brush vertical height in tiles (Default: 2 tiles) */
+        // --- Dedicated Cliffside Sculpt & 2.5D Elevation State ---
+        /** Active cliff brush vertical wall height per elevation tier H in tiles (1, 2, or 3; Default: 2 tiles) */
         cliffBrushHeight: 2,
+        /** Active cliff sculpt brush operation ('raise' | 'lower' | 'flatten') */
+        cliffSculptMode: 'raise',
+        /** Multi-tier cliff edge geometry constraint ('terrace' auto-pushes step outward | 'sheer' merges into tall wall) */
+        cliffEdgeMode: 'terrace',
+        /** Tracks momentary Alt key hold for instant Raise <-> Lower sculpt inversion */
+        isAltPressed: false,
+        /** Target plateau elevation tier Z locked at mousedown (-1 when idle) so sweeping strokes never runaway-increment */
+        strokeLockedElevationZ: -1,
+        /** Monotonic revision counter incremented whenever any layer's elevationVertices change */
+        elevationVerticesRevision: 0,
         /** Cliff layer targeting mode ('auto' dedicated layer stack vs 'custom' split layer assignment) */
         cliffTargetLayerMode: 'auto',
         /** Custom layer assignment routing object */
@@ -224,6 +234,18 @@
         showPassability: true,
         /** Toggle visibility of Region ID overlay colors */
         showRegions: true,
+        /** Toggle dimming of non-active layers (false = 100% WYSIWYG true map colors) */
+        dimInactiveLayers: false,
+        /** Active project schema profile ('standard' General RPG vs 'ecological' NPC AI) */
+        projectProfile: 'standard',
+        /** Active right-inspector focus target ('tile' | 'object') */
+        inspectorTargetMode: 'tile',
+        /** Monotonic revision counter incremented whenever any layer's terrainVertices change */
+        terrainVerticesRevision: 0,
+        /** Monotonic revision counter incremented whenever tilesets, autotiles, or materials mutate */
+        structureRevision: 0,
+        /** Tracks whether unsaved edits exist since startup or last project export */
+        isDirty: false,
 
         // --- Autotile Wizard Modal State ---
         /** Selected autotile mode in wizard modal ('9slice', 'dualgrid', '16tile', '25tile', '47tile') */
@@ -247,15 +269,17 @@
      * @returns {Object} Layer object containing `data` array or `objects` array.
      */
     function createNewLayerObject(name, type = 'tilelayer') {
+        const layerNum = state.layerIdCounter++;
         const layer = {
-            id: 'layer_' + (state.layerIdCounter++),
-            name: name || (type === 'objectgroup' ? `Objects ${state.layerIdCounter}` : `Layer ${state.layerIdCounter}`),
+            id: 'layer_' + layerNum,
+            name: name || (type === 'objectgroup' ? `Objects ${layerNum}` : `Layer ${layerNum}`),
             type: type,
             visible: true,
             locked: false,
             opacity: 1.0,
             data: [],
             terrainVertices: [],
+            elevationVertices: [],
             objects: [],
             draworder: 'topdown'
         };
@@ -266,9 +290,10 @@
                 layer.data.push(new Array(state.mapWidth).fill(null));
             }
 
-            // OPTIMIZATION: Zero-allocation packed array instantiation for 2D Dual-Grid vertex grid ((H+1) x (W+1) -> 0)
+            // OPTIMIZATION: Zero-allocation packed array instantiation for 2D Dual-Grid & 2.5D Elevation vertex grids ((H+1) x (W+1) -> 0)
             for (let y = 0; y <= state.mapHeight; y++) {
                 layer.terrainVertices.push(new Array(state.mapWidth + 1).fill(0));
+                layer.elevationVertices.push(new Array(state.mapWidth + 1).fill(0));
             }
         }
         return layer;
@@ -368,10 +393,12 @@
      * @returns {Object} Collection tileset object.
      */
     function createNewCollectionTileset(name) {
-        const id = 'ts_coll_' + (state.tilesetIdCounter++);
+        const tsNum = state.tilesetIdCounter++;
+        const id = 'ts_coll_' + tsNum;
+        state.structureRevision = (state.structureRevision || 0) + 1;
         return {
             id: id,
-            name: name || `Collection ${state.tilesetIdCounter}`,
+            name: name || `Collection ${tsNum}`,
             isCollection: true,
             images: [],
             activeImageId: null,
@@ -475,6 +502,25 @@
             if (tileset.activeImageId === imageId) {
                 tileset.activeImageId = tileset.images.length > 0 ? tileset.images[0].id : null;
             }
+            // Prune orphaned placed objects and tile cells referencing the deleted collection image
+            if (Array.isArray(state.mapLayers)) {
+                state.mapLayers.forEach(layer => {
+                    if (!layer) return;
+                    if (layer.type === 'objectgroup' && Array.isArray(layer.objects)) {
+                        layer.objects = layer.objects.filter(obj => !(obj && obj.tilesetId === tileset.id && obj.imageId === imageId));
+                    } else if (Array.isArray(layer.data)) {
+                        for (let r = 0; r < layer.data.length; r++) {
+                            const row = layer.data[r];
+                            if (!Array.isArray(row)) continue;
+                            for (let c = 0; c < row.length; c++) {
+                                if (row[c] && row[c].tilesetId === tileset.id && row[c].imageId === imageId) {
+                                    row[c] = null;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
             recomputeTilesetGids();
         }
     }
@@ -485,7 +531,29 @@
      * to ensure contiguous, non-overlapping GID allocations and zero object scrambling.
      */
     function recomputeTilesetGids() {
+        state.structureRevision = (state.structureRevision || 0) + 1;
         if (!state.tilesets || state.tilesets.length === 0) return;
+
+        // Pre-bind legacy GID-only objects BEFORE mutating ts.firstgid offsets
+        if (state.mapLayers && Array.isArray(state.mapLayers)) {
+            state.mapLayers.forEach(layer => {
+                if (layer && layer.type === 'objectgroup' && Array.isArray(layer.objects)) {
+                    layer.objects.forEach(obj => {
+                        if (!obj || obj.tilesetId || !obj.gid) return;
+                        const prevTs = getTilesetForGid(obj.gid);
+                        if (prevTs) {
+                            obj.tilesetId = prevTs.id;
+                            const rawGid = (obj.gid >>> 0) & 0x1FFFFFFF;
+                            const prevDiff = Math.max(0, rawGid - (prevTs.firstgid || 1));
+                            if (obj.localTileId === undefined) {
+                                obj.localTileId = prevDiff;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
         let currentGid = 1;
         state.tilesets.forEach(ts => {
             ts.firstgid = currentGid;
@@ -598,8 +666,9 @@
      * @returns {Object} Newly created AssetRecord.
      */
     function createNewAssetRecord(name, filename, imgElement, dataUrl = '', sizeBytes = 0, mimeType = 'image/png', tags = [], assignedTilesetIds = []) {
-        const id = 'asset_' + (state.assetIdCounter++) + '_' + Math.random().toString(36).substring(2, 7);
-        const cleanName = name || (filename ? filename.replace(/\.[^/.]+$/, "") : `Asset ${state.assetIdCounter}`);
+        const assetNum = state.assetIdCounter++;
+        const id = 'asset_' + assetNum + '_' + Math.random().toString(36).substring(2, 7);
+        const cleanName = name || (filename ? filename.replace(/\.[^/.]+$/, "") : `Asset ${assetNum}`);
         const cleanFilename = filename || `${cleanName}.png`;
         const w = imgElement ? (imgElement.naturalWidth || imgElement.width || 32) : 32;
         const h = imgElement ? (imgElement.naturalHeight || imgElement.height || 32) : 32;
@@ -660,22 +729,27 @@
                     const tsName = (ts.name || '').toLowerCase();
                     const tsBase = tsFilename.replace(/\.[^/.]+$/, "");
 
-                    const matches = (tsFilename === assetFilename) || 
-                                    (tsName === assetName) || 
-                                    (tsBase === assetBase) ||
-                                    (ts.assetId === assetRecord.id) ||
-                                    (assetRecord.assignedTilesetIds && assetRecord.assignedTilesetIds.includes(ts.id));
+                    const explicitLink = (ts.assetId === assetRecord.id) ||
+                                         (assetRecord.assignedTilesetIds && assetRecord.assignedTilesetIds.includes(ts.id));
+                    const fuzzyMatch = (tsFilename === assetFilename) ||
+                                       (tsName === assetName) ||
+                                       (tsBase === assetBase);
 
-                    if (matches && (ts.isMissing || !ts.assetId || ts.image !== assetRecord.image)) {
+                    if ((explicitLink && ts.image !== assetRecord.image) || (fuzzyMatch && (ts.isMissing || !ts.image))) {
                         ts.image = assetRecord.image;
                         ts.assetId = assetRecord.id;
                         ts.isMissing = false;
                         ts.filename = assetRecord.filename || ts.filename;
+                        if (assetRecord.dataUrl) ts.dataUrl = assetRecord.dataUrl;
 
                         const newW = assetRecord.width || (assetRecord.image ? assetRecord.image.width : 160);
                         const newH = assetRecord.height || (assetRecord.image ? assetRecord.image.height : 160);
-                        ts.columns = Math.max(1, Math.floor((newW - (ts.margin || 0)) / ((ts.tilewidth || state.TILE_SIZE) + (ts.spacing || 0))));
-                        ts.tilecount = ts.columns * Math.max(1, Math.floor((newH - (ts.margin || 0)) / ((ts.tileheight || state.TILE_SIZE) + (ts.spacing || 0))));
+                        const margin = ts.margin || 0;
+                        const spacing = ts.spacing || 0;
+                        const tw = ts.tilewidth || state.TILE_SIZE;
+                        const th = ts.tileheight || state.TILE_SIZE;
+                        ts.columns = Math.max(1, Math.floor((newW - 2 * margin + spacing) / (tw + spacing)));
+                        ts.tilecount = ts.columns * Math.max(1, Math.floor((newH - 2 * margin + spacing) / (th + spacing)));
 
                         if (!assetRecord.assignedTilesetIds) assetRecord.assignedTilesetIds = [];
                         if (!assetRecord.assignedTilesetIds.includes(ts.id)) assetRecord.assignedTilesetIds.push(ts.id);
@@ -688,12 +762,12 @@
                         const imgName = (imgObj.name || '').toLowerCase();
                         const imgBase = imgFilename.replace(/\.[^/.]+$/, "");
 
-                        const matches = (imgFilename === assetFilename) || 
-                                        (imgName === assetName) || 
-                                        (imgBase === assetBase) ||
-                                        (imgObj.assetId && imgObj.assetId === assetRecord.id);
+                        const explicitImgLink = (imgObj.assetId && imgObj.assetId === assetRecord.id);
+                        const fuzzyImgMatch = (imgFilename === assetFilename) ||
+                                              (imgName === assetName) ||
+                                              (imgBase === assetBase);
 
-                        if (matches && (imgObj.isMissing || !imgObj.assetId || imgObj.image !== assetRecord.image)) {
+                        if ((explicitImgLink && imgObj.image !== assetRecord.image) || (fuzzyImgMatch && (imgObj.isMissing || !imgObj.image))) {
                             imgObj.image = assetRecord.image;
                             imgObj.dataUrl = assetRecord.dataUrl;
                             imgObj.assetId = assetRecord.id;
@@ -713,7 +787,8 @@
             });
 
             if (reconnectedCount > 0) {
-                const tw = window.TileWeaver || window.TileWeaver;
+                state.structureRevision = (state.structureRevision || 0) + 1;
+                const tw = root.TileWeaver;
                 if (tw && tw.stateModule && tw.stateModule.recomputeTilesetGids) {
                     tw.stateModule.recomputeTilesetGids();
                 }
@@ -848,7 +923,40 @@
             });
         }
 
-        // 3. Count placed tiles & objects across all map layers referencing this asset
+        // 2b. Collect linked animation IDs and dual-grid material vertex values
+        const linkedAnimIds = new Set();
+        if (Array.isArray(state.animatedTiles)) {
+            state.animatedTiles.forEach(anim => {
+                if (anim && linkedTilesetIds.has(anim.tilesetId)) {
+                    linkedAnimIds.add(anim.id);
+                }
+            });
+        }
+        const linkedVertexVals = new Set();
+        if (Array.isArray(state.materials)) {
+            state.materials.forEach(mat => {
+                if (mat && linkedTilesetIds.has(mat.tilesetId) && typeof mat.vertexVal === 'number') {
+                    linkedVertexVals.add(mat.vertexVal);
+                }
+            });
+        }
+        const linkedCliffStyleIndices = new Set();
+        if (Array.isArray(state.autotiles)) {
+            let cliffOrdinal = 0;
+            state.autotiles.forEach(at => {
+                if (!at) return;
+                const isCliff6x5 = at.mode === 'cliff_6x5' || at.isCliff;
+                if (isCliff6x5) {
+                    const sIdx = typeof at.cliffStyleIdx === 'number' ? (at.cliffStyleIdx & 0xFF) : cliffOrdinal;
+                    if (linkedTilesetIds.has(at.tilesetId)) {
+                        linkedCliffStyleIndices.add(sIdx);
+                    }
+                    cliffOrdinal++;
+                }
+            });
+        }
+
+        // 3. Count placed tiles, overlays, animations, dual-grid vertices & objects across all map layers referencing this asset
         if (state.mapLayers) {
             state.mapLayers.forEach(layer => {
                 let countInLayer = 0;
@@ -856,8 +964,36 @@
                     for (let y = 0; y < state.mapHeight; y++) {
                         for (let x = 0; x < state.mapWidth; x++) {
                             const tile = layer.data[y] ? layer.data[y][x] : null;
-                            if (tile && linkedTilesetIds.has(tile.tilesetId)) {
-                                countInLayer++;
+                            if (tile) {
+                                const hitBase = linkedTilesetIds.has(tile.tilesetId);
+                                const hitAnim = tile.animTileId && linkedAnimIds.has(tile.animTileId);
+                                const hitOverlay = Array.isArray(tile.overlays) && tile.overlays.some(ov => ov && linkedTilesetIds.has(ov.tilesetId));
+                                if (hitBase || hitAnim || hitOverlay) {
+                                    countInLayer++;
+                                }
+                            }
+                        }
+                    }
+                    if (countInLayer === 0 && linkedVertexVals.size > 0 && Array.isArray(layer.terrainVertices)) {
+                        for (let vy = 0; vy <= state.mapHeight; vy++) {
+                            const vRow = layer.terrainVertices[vy];
+                            if (!vRow) continue;
+                            for (let vx = 0; vx <= state.mapWidth; vx++) {
+                                if (vRow[vx] !== 0 && linkedVertexVals.has(vRow[vx])) {
+                                    countInLayer++;
+                                }
+                            }
+                        }
+                    }
+                    if (countInLayer === 0 && linkedCliffStyleIndices.size > 0 && Array.isArray(layer.elevationVertices)) {
+                        for (let vy = 0; vy <= state.mapHeight; vy++) {
+                            const eRow = layer.elevationVertices[vy];
+                            if (!eRow) continue;
+                            for (let vx = 0; vx <= state.mapWidth; vx++) {
+                                const packed = eRow[vx] | 0;
+                                if ((packed & 0xFF) > 0 && linkedCliffStyleIndices.has((packed >>> 8) & 0xFF)) {
+                                    countInLayer++;
+                                }
                             }
                         }
                     }

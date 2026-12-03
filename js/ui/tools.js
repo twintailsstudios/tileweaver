@@ -31,6 +31,7 @@
         'rect': { id: 'tool-rect', name: 'Rectangle [R]', group: 'shape' },
         'terrain': { id: 'tool-terrain', name: 'Terrain Brush [T]', group: 'world' },
         'terrainBucket': { id: 'tool-terrain-bucket', name: 'Terrain Fill', group: 'world' },
+        'cliff': { id: 'tool-cliff', name: 'Cliff Sculpt [C]', group: 'world' },
         'passability': { id: 'tool-passability', name: 'Passability (O/X)', group: 'world' },
         'region': { id: 'tool-region', name: 'Region IDs', group: 'world' },
         'objectSelect': { id: 'tool-object-select', name: 'Object Select [O]', group: 'object' },
@@ -44,10 +45,26 @@
     });
 
     /** Set of tools that use toggle button styling (.btn-toggle-active) */
-    const WORLD_TOGGLE_TOOLS = new Set(['terrain', 'terrainBucket', 'passability', 'region']);
+    const WORLD_TOGGLE_TOOLS = new Set(['terrain', 'terrainBucket', 'cliff', 'passability', 'region']);
 
     /** Tool category tab identifier list */
     const CATEGORY_TABS = ['draw', 'shape', 'object', 'world'];
+
+    /** Primary fallback tool per category tab */
+    const PRIMARY_TAB_TOOL = Object.freeze({
+        draw: 'paint',
+        shape: 'bucket',
+        object: 'objectSelect',
+        world: 'terrain'
+    });
+
+    /** Remembers the most recently selected tool in each category tab */
+    const lastToolPerTab = {
+        draw: 'paint',
+        shape: 'bucket',
+        object: 'objectSelect',
+        world: 'terrain'
+    };
 
     /**
      * Checks if any modal dialog overlay is currently visible in the DOM.
@@ -85,7 +102,8 @@
 
             // Automatically switch tool category tab if needed (switchToolTab updates tab states)
             if (config.group) {
-                switchToolTab(config.group);
+                lastToolPerTab[config.group] = toolName;
+                switchToolTab(config.group, false);
             } else {
                 updateToolTabStates();
             }
@@ -98,8 +116,8 @@
             window.TileWeaver.viewport.updateContextualHUD(toolName);
         }
 
-        // Automatic Handoff: Switch sidebar tab to Terrain Swatches when Terrain tool selected
-        if (toolName === 'terrain') {
+        // Automatic Handoff: Switch sidebar tab to Terrain Swatches when Terrain or Cliff Sculpt tool selected
+        if (toolName === 'terrain' || toolName === 'cliff') {
             if (window.TileWeaver.terrainSwatches) {
                 const ts = window.TileWeaver.terrainSwatches;
                 if (typeof ts.setSidebarTab === 'function') {
@@ -152,8 +170,9 @@
     /**
      * Switches active drawing tools category tab ('draw', 'shape', 'object', 'world').
      * @param {string} tabName - Category tab identifier to activate.
+     * @param {boolean} [autoSelectGroupTool=false] - When true (user tab click), ensures an active tool from that tab is selected.
      */
-    function switchToolTab(tabName) {
+    function switchToolTab(tabName, autoSelectGroupTool = false) {
         updateToolTabStates();
         const tabBtn = document.getElementById(`tool-tab-${tabName}`);
         if (tabBtn && tabBtn.hasAttribute('disabled')) return;
@@ -172,6 +191,16 @@
                 }
             }
         });
+
+        if (autoSelectGroupTool) {
+            const currentCfg = TOOL_BUTTON_MAP[state.currentTool];
+            if (!currentCfg || currentCfg.group !== tabName) {
+                const targetTool = lastToolPerTab[tabName] || PRIMARY_TAB_TOOL[tabName];
+                if (targetTool && TOOL_BUTTON_MAP[targetTool]) {
+                    selectTool(targetTool);
+                }
+            }
+        }
     }
 
     /**
@@ -193,6 +222,10 @@
             }
         });
 
+        if (window.TileWeaver.cliffBrushHud && typeof window.TileWeaver.cliffBrushHud.syncCliffBrushHudUI === 'function') {
+            window.TileWeaver.cliffBrushHud.syncCliffBrushHudUI();
+        }
+
         if (window.TileWeaver.toast && typeof window.TileWeaver.toast.showMessage === 'function') {
             window.TileWeaver.toast.showMessage(`Terrain brush radius set to ${validRadius === 1 ? '1x1' : validRadius === 2 ? '3x3' : '5x5'}!`, "info");
         }
@@ -213,7 +246,7 @@
 
         // Category Tab click listeners
         CATEGORY_TABS.forEach(tab => {
-            document.getElementById(`tool-tab-${tab}`)?.addEventListener('click', () => switchToolTab(tab));
+            document.getElementById(`tool-tab-${tab}`)?.addEventListener('click', () => switchToolTab(tab, true));
         });
 
         // Terrain Brush Radius listeners
@@ -278,18 +311,50 @@
                 }
             }
 
-            // Tool Shortcuts
-            switch (e.key.toLowerCase()) {
-                case 'p': selectTool('paint'); break;
-                case 'a': selectTool('autotile'); break;
-                case 'n': selectTool('animtile'); break;
-                case 'b': selectTool('bucket'); break;
-                case 'l': selectTool('line'); break;
-                case 'r': selectTool('rect'); break;
-                case 'e': selectTool('erase'); break;
-                case 'i': selectTool('picker'); break;
-                case 't': selectTool('terrain'); break;
-                case 'o': selectTool('objectSelect'); break;
+            // Bare +/- Zoom Hotkeys (without modifiers)
+            if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === '=' || e.key === '+')) {
+                e.preventDefault();
+                if (window.TileWeaver.viewport && window.TileWeaver.viewport.setZoomLevel) {
+                    window.TileWeaver.viewport.setZoomLevel(state.zoomLevel + 0.25);
+                }
+                return;
+            }
+            if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === '-' || e.key === '_')) {
+                e.preventDefault();
+                if (window.TileWeaver.viewport && window.TileWeaver.viewport.setZoomLevel) {
+                    window.TileWeaver.viewport.setZoomLevel(state.zoomLevel - 0.25);
+                }
+                return;
+            }
+
+            // Tool Shortcuts (strictly unmodified single keys so Ctrl+A / Ctrl+R / Ctrl+P are never hijacked)
+            if (!e.ctrlKey && !e.metaKey && !e.altKey) {
+                switch (e.key.toLowerCase()) {
+                    case 'p': selectTool('paint'); break;
+                    case 'a': selectTool('autotile'); break;
+                    case 'n': selectTool('animtile'); break;
+                    case 'm': selectTool('animtile'); break;
+                    case 'b': selectTool('bucket'); break;
+                    case 'l': selectTool('line'); break;
+                    case 'r': selectTool('rect'); break;
+                    case 'e': selectTool('erase'); break;
+                    case 'i': selectTool('picker'); break;
+                    case 't': selectTool('terrain'); break;
+                    case 'c': selectTool('cliff'); break;
+                    case 'o': selectTool('objectSelect'); break;
+                }
+            }
+
+            // Momentary Alt-key Lower modifier for 2.5D Cliff Sculpt Brush (always suppress browser menu-bar focus on Alt repeat)
+            if (state.currentTool === 'cliff' && e.key === 'Alt') {
+                e.preventDefault();
+            }
+            if ((e.altKey || e.key === 'Alt') && !state.isAltPressed) {
+                state.isAltPressed = true;
+                if (window.TileWeaver.cliffBrushHud && typeof window.TileWeaver.cliffBrushHud.syncCliffBrushHudUI === 'function') {
+                    window.TileWeaver.cliffBrushHud.syncCliffBrushHudUI();
+                }
+                drawMap();
             }
 
             // Delete / Backspace key to remove selected object
@@ -299,8 +364,9 @@
                 }
             }
 
-            // Spacebar Pan Mode Keydown (Guarded against OS auto-repeat)
+            // Spacebar Pan Mode Keydown (Prevent page scroll + guard against OS auto-repeat)
             if (e.code === 'Space') {
+                e.preventDefault();
                 if (e.repeat) return;
                 state.isSpacePressed = true;
                 document.getElementById('map-container')?.classList.add('cursor-grab');
@@ -325,6 +391,13 @@
                 }
             }
             if (!e.shiftKey) state.isShiftPressed = false;
+            if ((e.key === 'Alt' || !e.altKey) && state.isAltPressed) {
+                state.isAltPressed = false;
+                if (window.TileWeaver.cliffBrushHud && typeof window.TileWeaver.cliffBrushHud.syncCliffBrushHudUI === 'function') {
+                    window.TileWeaver.cliffBrushHud.syncCliffBrushHudUI();
+                }
+                drawMap();
+            }
             if (e.key === 'Control' || e.key === 'Meta' || (!e.ctrlKey && !e.metaKey)) {
                 state.isCtrlPressed = false;
                 if (state.isDrawing) {
@@ -334,6 +407,21 @@
                         state.strokeAnchorRow = state.hoverRow;
                     }
                 }
+            }
+        });
+
+        window.addEventListener('blur', () => {
+            state.isSpacePressed = false;
+            state.isPanning = false;
+            state.isShiftPressed = false;
+            state.isCtrlPressed = false;
+            state.isAltPressed = false;
+            if (window.TileWeaver.cliffBrushHud && typeof window.TileWeaver.cliffBrushHud.syncCliffBrushHudUI === 'function') {
+                window.TileWeaver.cliffBrushHud.syncCliffBrushHudUI();
+            }
+            const container = document.getElementById('map-container');
+            if (container) {
+                container.classList.remove('cursor-grab', 'cursor-grabbing');
             }
         });
 

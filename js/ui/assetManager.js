@@ -27,6 +27,18 @@
     let pendingDeleteAssetId = null;
     let searchDebounceTimer = null;
 
+    function escapeHtml(val) {
+        if (window.TileWeaver.dom && typeof window.TileWeaver.dom.escapeHtml === 'function') {
+            return window.TileWeaver.dom.escapeHtml(val);
+        }
+        return String(val ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
     /**
      * Cancels any pending search debounce timer to prevent asynchronous layout calculations.
      */
@@ -241,10 +253,21 @@
             card.appendChild(thumbContainer);
             card.appendChild(metaContainer);
 
-            // Click listener: Select asset and update inspector
+            // Click listener: Select asset in-place (preserving DOM node so dblclick Hot-Swap fires reliably!)
             card.addEventListener('click', () => {
                 state.activeAssetId = asset.id;
-                renderAssetGallery();
+                if (typeof grid.querySelectorAll === 'function') {
+                    grid.querySelectorAll('.asset-card').forEach(c => {
+                        const active = c.dataset && c.dataset.assetId === asset.id;
+                        c.className = `asset-card group relative flex flex-col p-2 rounded-lg border cursor-pointer transition-all duration-150 select-none ${
+                            active
+                                ? 'border-blue-500 bg-blue-950/40 shadow-lg ring-2 ring-blue-500/40'
+                                : 'border-slate-700 bg-slate-850 hover:border-slate-500 hover:bg-slate-800'
+                        }`;
+                    });
+                } else {
+                    renderAssetGallery();
+                }
                 renderAssetInspector(asset.id);
             });
 
@@ -343,7 +366,7 @@
                     usage.tilesets.forEach(ts => {
                         const row = document.createElement('div');
                         row.className = "text-xs bg-slate-900 border border-slate-750 px-2 py-1 rounded text-slate-300 flex items-center justify-between";
-                        row.innerHTML = `<span class="truncate">${ts.name}</span> <span class="text-[10px] text-blue-400 font-mono">${ts.isCollection ? 'Collection' : 'Spritesheet'}</span>`;
+                        row.innerHTML = `<span class="truncate">${escapeHtml(ts.name)}</span> <span class="text-[10px] text-blue-400 font-mono">${ts.isCollection ? 'Collection' : 'Spritesheet'}</span>`;
                         usageList.appendChild(row);
                     });
                 }
@@ -358,7 +381,7 @@
                     usage.autotiles.forEach(at => {
                         const row = document.createElement('div');
                         row.className = "text-xs bg-slate-900 border border-slate-750 px-2 py-1 rounded text-slate-300 flex items-center justify-between";
-                        row.innerHTML = `<span class="truncate">${at.name}</span> <span class="text-[10px] text-emerald-400 font-mono">${at.mode}</span>`;
+                        row.innerHTML = `<span class="truncate">${escapeHtml(at.name)}</span> <span class="text-[10px] text-emerald-400 font-mono">${escapeHtml(at.mode)}</span>`;
                         usageList.appendChild(row);
                     });
                 }
@@ -373,7 +396,7 @@
                     usage.layers.forEach(l => {
                         const row = document.createElement('div');
                         row.className = "text-xs bg-slate-900 border border-slate-750 px-2 py-1 rounded text-slate-300 flex items-center justify-between";
-                        row.innerHTML = `<span class="truncate">${l.name}</span> <span class="text-[10px] text-indigo-300 font-mono">${l.placedCount} instance${l.placedCount === 1 ? '' : 's'}</span>`;
+                        row.innerHTML = `<span class="truncate">${escapeHtml(l.name)}</span> <span class="text-[10px] text-indigo-300 font-mono">${l.placedCount} instance${l.placedCount === 1 ? '' : 's'}</span>`;
                         usageList.appendChild(row);
                     });
                 }
@@ -464,11 +487,14 @@
 
                         if (isReferenced && !ts.isCollection) {
                             ts.image = img;
+                            ts.isMissing = false;
                             ts.filename = file.name;
                             const tsTileW = ts.tilewidth || state.TILE_SIZE || 32;
                             const tsTileH = ts.tileheight || state.TILE_SIZE || 32;
-                            ts.columns = Math.max(1, Math.floor((newW - (ts.margin || 0)) / (tsTileW + (ts.spacing || 0))));
-                            ts.tilecount = ts.columns * Math.max(1, Math.floor((newH - (ts.margin || 0)) / (tsTileH + (ts.spacing || 0))));
+                            const m = ts.margin || 0;
+                            const s = ts.spacing || 0;
+                            ts.columns = Math.max(1, Math.floor((newW - 2 * m + s) / (tsTileW + s)));
+                            ts.tilecount = ts.columns * Math.max(1, Math.floor((newH - 2 * m + s) / (tsTileH + s)));
                         }
 
                         if (ts.isCollection && ts.images) {
@@ -509,6 +535,9 @@
                     }
                 }
 
+                if (window.TileWeaver.rendering && typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+                    window.TileWeaver.rendering.markAllChunksDirty();
+                }
                 drawTileset();
                 drawMap();
 
@@ -651,12 +680,44 @@
         // HISTORY INVARIANT: Snapshot state before deletion
         pushHistoryState();
 
+        // Unlink/mark-missing any tileset or collection item referencing this asset so syncAssetsFromExistingTilesets does not resurrect it
+        if (asset && Array.isArray(state.tilesets)) {
+            state.tilesets.forEach(ts => {
+                if (!ts) return;
+                if (!ts.isCollection && (ts.assetId === assetId || (ts.filename && asset.filename && ts.filename === asset.filename))) {
+                    ts.assetId = null;
+                    ts.image = null;
+                    ts.isMissing = true;
+                } else if (ts.isCollection && Array.isArray(ts.images)) {
+                    for (let i = ts.images.length - 1; i >= 0; i--) {
+                        const cImg = ts.images[i];
+                        if (cImg && (cImg.assetId === assetId || (cImg.filename && asset.filename && cImg.filename === asset.filename))) {
+                            if (window.TileWeaver.stateModule && typeof window.TileWeaver.stateModule.removeCollectionImage === 'function') {
+                                window.TileWeaver.stateModule.removeCollectionImage(ts, cImg.id);
+                            } else {
+                                ts.images.splice(i, 1);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
         removeAssetFromState(assetId);
         closeConfirmDeleteAssetModal();
 
+        if (!getAssetById(state.activeAssetId)) {
+            state.activeAssetId = (state.assets && state.assets.length > 0) ? state.assets[0].id : null;
+        }
+
+        if (window.TileWeaver.rendering && typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+            window.TileWeaver.rendering.markAllChunksDirty();
+        }
         updateAssetCountBadge();
         renderAssetGallery();
         renderAssetInspector(state.activeAssetId);
+        drawTileset();
+        drawMap();
 
         showMessage(`Deleted '${assetName}' from asset vault`, "info");
     }
@@ -683,7 +744,7 @@
             unusedAssets.forEach(a => {
                 const item = document.createElement('div');
                 item.className = "flex items-center justify-between py-1 px-2 bg-slate-900 border border-slate-750 rounded text-xs text-slate-300";
-                item.innerHTML = `<span class="truncate">${a.name} (${a.filename})</span> <span class="font-mono text-[10px] text-amber-400">${a.width}x${a.height}px</span>`;
+                item.innerHTML = `<span class="truncate">${escapeHtml(a.name)} (${escapeHtml(a.filename)})</span> <span class="font-mono text-[10px] text-amber-400">${a.width}x${a.height}px</span>`;
                 listEl.appendChild(item);
             });
         }
@@ -744,8 +805,12 @@
      * Initializes DOM event listeners for the Asset Manager.
      */
     function initAssetManagerUI() {
-        // Top Header button
-        document.getElementById('btn-open-asset-manager')?.addEventListener('click', openAssetManager);
+        // Top Header button (guarded against duplicate binding with header.js)
+        const btnOpen = document.getElementById('btn-open-asset-manager');
+        if (btnOpen && !btnOpen._twAssetBtnBound) {
+            btnOpen._twAssetBtnBound = true;
+            btnOpen.addEventListener('click', openAssetManager);
+        }
 
         // Modal Close buttons
         document.getElementById('btn-close-asset-manager')?.addEventListener('click', closeAssetManager);
@@ -762,14 +827,33 @@
                 input.multiple = true;
                 input.onchange = (e) => {
                     if (e.target.files && e.target.files.length > 0) {
-                        if (window.TileWeaver.uploadWizard && window.TileWeaver.uploadWizard.handleFiles) {
-                            window.TileWeaver.uploadWizard.handleFiles(e.target.files);
+                        if (window.TileWeaver.uploadWizard && window.TileWeaver.uploadWizard.openUploadWizard) {
+                            window.TileWeaver.uploadWizard.openUploadWizard(e.target.files);
                         }
                     }
                 };
                 input.click();
             }
         });
+
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+            window.addEventListener('keydown', (e) => {
+                if (!e || e.key !== 'Escape') return;
+                const delModal = document.getElementById('modal-confirm-delete-asset');
+                if (delModal && delModal.classList && !delModal.classList.contains('hidden')) {
+                    closeConfirmDeleteAssetModal();
+                    return;
+                }
+                const cleanModal = document.getElementById('modal-clean-unused-assets');
+                if (cleanModal && cleanModal.classList && !cleanModal.classList.contains('hidden')) {
+                    closeCleanUnusedModal();
+                    return;
+                }
+                if (state.isAssetManagerOpen) {
+                    closeAssetManager();
+                }
+            });
+        }
 
         // Filter category buttons
         const filterBtns = document.querySelectorAll('.asset-filter-btn');

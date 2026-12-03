@@ -1,6 +1,6 @@
 <!--
 ================================================================================
-TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
+TILEWEAVER v3.3.3 - RPG MAP & LEVEL EDITOR
 ================================================================================
 @fileoverview index.html - Primary Application Shell & Declarative DOM Layout
 @subsystem Core DOM & Application Shell
@@ -97,7 +97,7 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
             "price": "0",
             "priceCurrency": "USD"
           },
-          "softwareVersion": "3.3.2",
+          "softwareVersion": "3.3.3",
           "image": "https://www.tileweaver.net/assets/tileweaver-og.png",
           "screenshot": "https://www.tileweaver.net/assets/tileweaver-og.png",
           "featureList": [
@@ -115,13 +115,6 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
             "Animated Tile Engine (Frame timing, custom FPS, live in-editor playback)",
             "100% Client-Side Privacy (Zero server uploads, works completely offline, instant zero-latency editing)"
           ],
-          "aggregateRating": {
-            "@type": "AggregateRating",
-            "ratingValue": "4.9",
-            "reviewCount": "128",
-            "bestRating": "5",
-            "worstRating": "1"
-          },
           "author": {
             "@id": "https://www.tileweaver.net/#organization"
           },
@@ -268,18 +261,18 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
         <div class="flex items-center gap-3">
             <i class="ph-fill ph-map-trifold text-blue-500 text-2xl"></i>
             <h1 class="font-bold text-lg tracking-wide text-white flex items-center gap-2">
-                TileWeaver <span id="app-header-version" class="text-xs px-2 py-0.5 rounded bg-blue-600/30 text-blue-400 border border-blue-500/40 font-mono">v3.3.2</span>
+                TileWeaver <span id="app-header-version" class="text-xs px-2 py-0.5 rounded bg-blue-600/30 text-blue-400 border border-blue-500/40 font-mono">v3.3.3</span>
             </h1>
         </div>
         
-        <!-- Controls: Map Size, Undo/Redo, Zoom & Clear -->
-        <div class="flex items-center gap-3 text-sm">
+        <!-- Controls: Map Size, Undo/Redo, Zoom, Schema Profile & Export/Import -->
+        <div class="flex items-center gap-2.5 text-sm">
             <!-- Map Dimensions -->
-            <div class="flex items-center gap-2 bg-slate-800 p-1 rounded border border-slate-700">
-                <span class="px-2 text-slate-400 text-xs font-medium">Map Size:</span>
-                <input type="number" id="map-width-input" value="30" aria-label="Map Width in Tiles" class="w-14 bg-slate-900 border border-slate-600 rounded px-1 py-0.5 text-center text-xs focus:outline-none focus:border-blue-500" min="5" max="200" title="Width (Tiles)">
+            <div class="flex items-center gap-1.5 bg-slate-800 p-1 rounded border border-slate-700">
+                <span class="px-1.5 text-slate-400 text-xs font-medium hidden xl:inline">Map:</span>
+                <input type="number" id="map-width-input" value="30" aria-label="Map Width in Tiles" class="w-13 bg-slate-900 border border-slate-600 rounded px-1 py-0.5 text-center text-xs focus:outline-none focus:border-blue-500" min="1" max="500" title="Width (Tiles, 1–500)">
                 <span class="text-slate-500 text-xs" aria-hidden="true">x</span>
-                <input type="number" id="map-height-input" value="20" aria-label="Map Height in Tiles" class="w-14 bg-slate-900 border border-slate-600 rounded px-1 py-0.5 text-center text-xs focus:outline-none focus:border-blue-500" min="5" max="200" title="Height (Tiles)">
+                <input type="number" id="map-height-input" value="20" aria-label="Map Height in Tiles" class="w-13 bg-slate-900 border border-slate-600 rounded px-1 py-0.5 text-center text-xs focus:outline-none focus:border-blue-500" min="1" max="500" title="Height (Tiles, 1–500)">
                 <button type="button" id="btn-resize-map" aria-label="Resize Map Dimensions" class="px-2 py-1 bg-slate-700 hover:bg-slate-600 rounded transition-colors text-xs font-semibold">Resize</button>
             </div>
             
@@ -302,26 +295,35 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
                 <button type="button" id="btn-zoom-out" class="p-1 hover:bg-slate-700 rounded text-slate-300" title="Zoom Out (-)" aria-label="Zoom Out"><i class="ph ph-magnifying-glass-minus"></i></button>
                 <span id="zoom-label" class="px-1 text-slate-300 min-w-[3rem] text-center font-mono" aria-live="polite">100%</span>
                 <button type="button" id="btn-zoom-in" class="p-1 hover:bg-slate-700 rounded text-slate-300" title="Zoom In (+)" aria-label="Zoom In"><i class="ph ph-magnifying-glass-plus"></i></button>
-                <button type="button" id="btn-zoom-reset" class="px-1.5 py-0.5 bg-slate-700 hover:bg-slate-600 rounded text-[10px] text-slate-300" title="Reset Zoom & Pan" aria-label="Reset Viewport Zoom and Pan">Reset</button>
+                <button type="button" id="btn-zoom-reset" class="px-1.5 py-0.5 bg-slate-700 hover:bg-slate-600 rounded text-[10px] text-slate-300" title="Reset Zoom & Pan (Ctrl+0)" aria-label="Reset Viewport Zoom and Pan">Reset</button>
             </div>
 
             <div class="h-5 w-px bg-slate-700"></div>
 
+            <!-- Project Schema Profile Selector (Standard RPG vs Ecological AI) -->
+            <div class="flex items-center gap-1 bg-slate-800 px-2 py-1 rounded border border-slate-700 text-xs" title="Project Schema Profile: Standard RPG hides domain-specific NPC AI metadata; Ecological AI enables NPC AI Material tags">
+                <i class="ph ph-sliders-horizontal text-slate-400 text-xs"></i>
+                <select id="select-project-profile" aria-label="Project Schema Profile" class="bg-transparent text-slate-200 text-xs font-medium focus:outline-none cursor-pointer">
+                    <option value="standard" class="bg-slate-900 text-slate-200">Standard RPG</option>
+                    <option value="ecological" class="bg-slate-900 text-emerald-300">Ecological AI</option>
+                </select>
+            </div>
+
             <!-- Assets Manager Button -->
-            <button type="button" id="btn-open-asset-manager" class="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 hover:border-blue-500 text-slate-200 hover:text-white rounded text-xs font-semibold shadow transition-colors" title="Manage Project Assets (Ctrl+Shift+A)" aria-label="Open Project Digital Assets Vault">
-                <i class="ph ph-folder-star text-blue-400 text-sm"></i> Assets <span id="header-asset-count-badge" class="px-1.5 py-0.2 bg-blue-600/40 text-blue-300 border border-blue-500/40 rounded-full text-[10px] font-mono">0</span>
+            <button type="button" id="btn-open-asset-manager" class="flex items-center gap-1.5 px-2.5 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 hover:border-blue-500 text-slate-200 hover:text-white rounded text-xs font-semibold shadow transition-colors" title="Manage Project Assets (Ctrl+Shift+A)" aria-label="Open Project Digital Assets Vault">
+                <i class="ph ph-folder-star text-blue-400 text-sm"></i> Assets <span id="header-asset-count-badge" class="px-1.5 py-0.5 bg-blue-600/40 text-blue-300 border border-blue-500/40 rounded-full text-[10px] font-mono">0</span>
             </button>
 
             <div class="h-5 w-px bg-slate-700"></div>
 
             <!-- Export Menu Button -->
             <div class="relative">
-                <button id="btn-export-menu" class="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs font-semibold shadow transition-colors" title="Open Export & Download Menu">
+                <button type="button" id="btn-export-menu" class="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs font-semibold shadow transition-colors" title="Open Export & Download Menu">
                     <i class="ph ph-download-simple"></i> Export <i class="ph ph-caret-down text-[10px]"></i>
                 </button>
                 <div id="export-dropdown" class="hidden absolute right-0 mt-2 w-72 bg-slate-800 border border-slate-700 rounded-lg shadow-2xl py-1.5 z-50 text-xs">
                     <!-- Option 1: Native Project File -->
-                    <button id="btn-export-json" class="w-full text-left px-3 py-2 hover:bg-slate-700 flex items-start gap-2.5 group transition-colors" title="Complete lossless project backup with embedded textures, autotiles, layers, and settings. Best for saving your work to resume editing later in TileWeaver.">
+                    <button type="button" id="btn-export-json" class="w-full text-left px-3 py-2 hover:bg-slate-700 flex items-start gap-2.5 group transition-colors" title="Complete lossless project backup with embedded textures, autotiles, layers, and settings. Best for saving your work to resume editing later in TileWeaver.">
                         <i class="ph ph-file-code text-blue-400 text-base mt-0.5 shrink-0"></i>
                         <div class="flex flex-col">
                             <span class="font-semibold text-slate-100 group-hover:text-blue-300 transition-colors">TileWeaver Project File (.json)</span>
@@ -330,7 +332,7 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
                     </button>
                     
                     <!-- Option 2: General / Game Engine Export -->
-                    <button id="btn-export-tmj" class="w-full text-left px-3 py-2 hover:bg-slate-700 flex items-start gap-2.5 group transition-colors" title="Universal standardized level format (.json / .tmj) ready for Godot, Phaser, PixiJS, Unity, Defold, and custom 2D game engines.">
+                    <button type="button" id="btn-export-tmj" class="w-full text-left px-3 py-2 hover:bg-slate-700 flex items-start gap-2.5 group transition-colors" title="Universal standardized level format (.json / .tmj) ready for Godot, Phaser, PixiJS, Unity, Defold, and custom 2D game engines.">
                         <i class="ph ph-game-controller text-emerald-400 text-base mt-0.5 shrink-0"></i>
                         <div class="flex flex-col">
                             <span class="font-semibold text-slate-100 group-hover:text-emerald-300 transition-colors">Game Engine Export (.json)</span>
@@ -339,25 +341,34 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
                     </button>
                     
                     <!-- Option 2B: Phaser / Pre-Expanded Sub-Grid Export -->
-                    <button id="btn-export-preexpanded-tmj" class="w-full text-left px-3 py-2 hover:bg-slate-700 flex items-start gap-2.5 group transition-colors" title="Pre-decomposes dual-grid terrain into 16x16 sub-quadrant layers so Phaser and vanilla game engines can render multi-material transitions out of the box without plugins.">
+                    <button type="button" id="btn-export-preexpanded-tmj" class="w-full text-left px-3 py-2 hover:bg-slate-700 flex items-start gap-2.5 group transition-colors" title="Pre-decomposes dual-grid terrain into 16x16 sub-quadrant layers so Phaser and vanilla game engines can render multi-material transitions out of the box without plugins.">
                         <i class="ph ph-grid-four text-teal-400 text-base mt-0.5 shrink-0"></i>
                         <div class="flex flex-col">
                             <span class="font-semibold text-slate-100 group-hover:text-teal-300 transition-colors">Phaser Pre-Expanded TMJ (.json)</span>
                             <span class="text-[10px] text-slate-400 leading-tight mt-0.5">Pre-baked 16x16 sub-quadrants for vanilla game engines</span>
                         </div>
                     </button>
+
+                    <!-- Option 2C: Phaser 3 Runtime Plugin -->
+                    <button type="button" id="btn-export-phaser-plugin" class="w-full text-left px-3 py-2 hover:bg-slate-700 flex items-start gap-2.5 group transition-colors" title="Download the zero-dependency TileWeaverPhaser.js runtime helper for Phaser 3.60+ dual-grid layers, collisions, and object groups.">
+                        <i class="ph ph-plugs-connected text-cyan-400 text-base mt-0.5 shrink-0"></i>
+                        <div class="flex flex-col">
+                            <span class="font-semibold text-slate-100 group-hover:text-cyan-300 transition-colors">Download Phaser 3 Plugin (.js)</span>
+                            <span class="text-[10px] text-slate-400 leading-tight mt-0.5">Runtime helper for dual-grid terrain & extruded sheets</span>
+                        </div>
+                    </button>
                     
                     <!-- Option 3: Packed Atlas -->
-                    <button id="btn-export-atlas" class="w-full text-left px-3 py-2 hover:bg-slate-700 flex items-start gap-2.5 group transition-colors" title="Packs all individual images in the active collection tileset into a single consolidated spritesheet for GPU performance.">
+                    <button type="button" id="btn-export-atlas" class="w-full text-left px-3 py-2 hover:bg-slate-700 flex items-start gap-2.5 group transition-colors" title="Packs all individual images in the active collection tileset into a consolidated PNG spritesheet plus JSON Hash frame coordinates.">
                         <i class="ph ph-images-square text-indigo-400 text-base mt-0.5 shrink-0"></i>
                         <div class="flex flex-col">
-                            <span class="font-semibold text-slate-100 group-hover:text-indigo-300 transition-colors">Packed Atlas PNG (Collection)</span>
-                            <span class="text-[10px] text-slate-400 leading-tight mt-0.5">Combines collection images into a single spritesheet</span>
+                            <span class="font-semibold text-slate-100 group-hover:text-indigo-300 transition-colors">Packed Atlas PNG + JSON</span>
+                            <span class="text-[10px] text-slate-400 leading-tight mt-0.5">Combines collection images into PNG spritesheet + JSON frames</span>
                         </div>
                     </button>
                     
                     <!-- Option 4: Flat PNG Render -->
-                    <button id="btn-export-png" class="w-full text-left px-3 py-2 hover:bg-slate-700 flex items-start gap-2.5 group transition-colors" title="Renders all visible map layers into a high-resolution pixel-art image for visual previews, tabletop VTT maps, or design documents.">
+                    <button type="button" id="btn-export-png" class="w-full text-left px-3 py-2 hover:bg-slate-700 flex items-start gap-2.5 group transition-colors" title="Renders all visible map layers into a high-resolution pixel-art image for visual previews, tabletop VTT maps, or design documents.">
                         <i class="ph ph-image text-purple-400 text-base mt-0.5 shrink-0"></i>
                         <div class="flex flex-col">
                             <span class="font-semibold text-slate-100 group-hover:text-purple-300 transition-colors">Export PNG Render</span>
@@ -368,7 +379,7 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
                     <div class="h-px bg-slate-700 my-1"></div>
                     
                     <!-- Option 5: Extruder Tool -->
-                    <button id="btn-export-extrude-modal" class="w-full text-left px-3 py-2 hover:bg-slate-700 flex items-start gap-2.5 group transition-colors text-amber-300" title="Adds 1px border padding around tiles to prevent WebGL texture bleeding and seam lines during camera motion.">
+                    <button type="button" id="btn-export-extrude-modal" class="w-full text-left px-3 py-2 hover:bg-slate-700 flex items-start gap-2.5 group transition-colors text-amber-300" title="Adds 1px border padding around tiles to prevent WebGL texture bleeding and seam lines during camera motion.">
                         <i class="ph ph-corners-out text-amber-400 text-base mt-0.5 shrink-0"></i>
                         <div class="flex flex-col">
                             <span class="font-semibold group-hover:text-amber-200 transition-colors">Extrude Tileset Tool...</span>
@@ -379,7 +390,7 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
             </div>
 
             <!-- Import Button -->
-            <button id="btn-open-import-wizard" class="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 hover:border-blue-500 rounded text-xs font-semibold transition-colors cursor-pointer text-slate-200" title="Import Map JSON & Assets">
+            <button type="button" id="btn-open-import-wizard" class="flex items-center gap-1.5 px-3 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 hover:border-blue-500 rounded text-xs font-semibold transition-colors cursor-pointer text-slate-200" title="Import Map JSON & Assets">
                 <i class="ph ph-upload-simple"></i> Import (.json)
             </button>
         </div>
@@ -431,52 +442,55 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
 
                 <!-- Category 2: Shape & Fill Tools -->
                 <div id="tool-group-shape" class="hidden grid grid-cols-3 gap-1 text-xs">
-                    <button id="tool-bucket" class="flex flex-col items-center justify-center gap-1 bg-slate-700 hover:bg-slate-600 border border-slate-600 py-1.5 rounded transition-colors" title="Bucket Fill (B)">
-                        <i class="ph ph-paint-bucket"></i> Fill
+                    <button type="button" id="tool-bucket" class="flex flex-col items-center justify-center gap-1 bg-slate-700 hover:bg-slate-600 border border-slate-600 py-1.5 rounded transition-colors" title="Bucket Fill (B)">
+                        <i class="ph ph-paint-bucket"></i> <span class="hide-on-collapse">Fill</span>
                     </button>
-                    <button id="tool-line" class="flex flex-col items-center justify-center gap-1 bg-slate-700 hover:bg-slate-600 border border-slate-600 py-1.5 rounded transition-colors" title="Line Tool (L)">
-                        <i class="ph ph-line-segments"></i> Line
+                    <button type="button" id="tool-line" class="flex flex-col items-center justify-center gap-1 bg-slate-700 hover:bg-slate-600 border border-slate-600 py-1.5 rounded transition-colors" title="Line Tool (L)">
+                        <i class="ph ph-line-segments"></i> <span class="hide-on-collapse">Line</span>
                     </button>
-                    <button id="tool-rect" class="flex flex-col items-center justify-center gap-1 bg-slate-700 hover:bg-slate-600 border border-slate-600 py-1.5 rounded transition-colors" title="Rectangle Tool (R)">
-                        <i class="ph ph-rectangle"></i> Rect
+                    <button type="button" id="tool-rect" class="flex flex-col items-center justify-center gap-1 bg-slate-700 hover:bg-slate-600 border border-slate-600 py-1.5 rounded transition-colors" title="Rectangle Tool (R)">
+                        <i class="ph ph-rectangle"></i> <span class="hide-on-collapse">Rect</span>
                     </button>
                 </div>
 
                 <!-- Category 3: Object Layer & Vector Tools -->
                 <div id="tool-group-object" class="hidden grid grid-cols-4 gap-1 text-xs">
-                    <button id="tool-object-select" class="flex flex-col items-center justify-center gap-1 bg-slate-700 hover:bg-slate-600 border border-slate-600 py-1.5 rounded transition-colors" title="Object Select & Transform Tool (O)">
-                        <i class="ph ph-cursor text-blue-400"></i> Select
+                    <button type="button" id="tool-object-select" class="flex flex-col items-center justify-center gap-1 bg-slate-700 hover:bg-slate-600 border border-slate-600 py-1.5 rounded transition-colors" title="Object Select & Transform Tool (O)">
+                        <i class="ph ph-cursor text-blue-400"></i> <span class="hide-on-collapse">Select</span>
                     </button>
-                    <button id="tool-object-place" class="flex flex-col items-center justify-center gap-1 bg-slate-700 hover:bg-slate-600 border border-slate-600 py-1.5 rounded transition-colors" title="Stamp Tile Object">
-                        <i class="ph ph-cube text-amber-400"></i> Tile Obj
+                    <button type="button" id="tool-object-place" class="flex flex-col items-center justify-center gap-1 bg-slate-700 hover:bg-slate-600 border border-slate-600 py-1.5 rounded transition-colors" title="Stamp Tile Object">
+                        <i class="ph ph-cube text-amber-400"></i> <span class="hide-on-collapse">Tile Obj</span>
                     </button>
-                    <button id="tool-shape-rect" class="flex flex-col items-center justify-center gap-1 bg-slate-700 hover:bg-slate-600 border border-slate-600 py-1.5 rounded transition-colors" title="Rectangle Vector Shape">
-                        <i class="ph ph-rectangle text-sky-400"></i> Rect
+                    <button type="button" id="tool-shape-rect" class="flex flex-col items-center justify-center gap-1 bg-slate-700 hover:bg-slate-600 border border-slate-600 py-1.5 rounded transition-colors" title="Rectangle Vector Shape">
+                        <i class="ph ph-rectangle text-sky-400"></i> <span class="hide-on-collapse">Rect</span>
                     </button>
-                    <button id="tool-shape-ellipse" class="flex flex-col items-center justify-center gap-1 bg-slate-700 hover:bg-slate-600 border border-slate-600 py-1.5 rounded transition-colors" title="Ellipse Vector Shape">
-                        <i class="ph ph-circle text-emerald-400"></i> Ellipse
+                    <button type="button" id="tool-shape-ellipse" class="flex flex-col items-center justify-center gap-1 bg-slate-700 hover:bg-slate-600 border border-slate-600 py-1.5 rounded transition-colors" title="Ellipse Vector Shape">
+                        <i class="ph ph-circle text-emerald-400"></i> <span class="hide-on-collapse">Ellipse</span>
                     </button>
-                    <button id="tool-shape-point" class="flex flex-col items-center justify-center gap-1 bg-slate-700 hover:bg-slate-600 border border-slate-600 py-1.5 rounded transition-colors" title="Point Marker">
-                        <i class="ph ph-map-pin text-red-400"></i> Point
+                    <button type="button" id="tool-shape-point" class="flex flex-col items-center justify-center gap-1 bg-slate-700 hover:bg-slate-600 border border-slate-600 py-1.5 rounded transition-colors" title="Point Marker">
+                        <i class="ph ph-map-pin text-red-400"></i> <span class="hide-on-collapse">Point</span>
                     </button>
-                    <button id="tool-shape-text" class="flex flex-col items-center justify-center gap-1 bg-slate-700 hover:bg-slate-600 border border-slate-600 py-1.5 rounded transition-colors col-span-3" title="Text Label Object">
-                        <span class="flex items-center gap-1"><i class="ph ph-text-t text-purple-400"></i> Text Label</span>
+                    <button type="button" id="tool-shape-text" class="flex flex-col items-center justify-center gap-1 bg-slate-700 hover:bg-slate-600 border border-slate-600 py-1.5 rounded transition-colors col-span-3" title="Text Label Object">
+                        <span class="flex items-center gap-1"><i class="ph ph-text-t text-purple-400"></i> <span class="hide-on-collapse">Text Label</span></span>
                     </button>
                 </div>
 
                 <!-- Category 4: World / Terrain Brushes -->
                 <div id="tool-group-world" class="hidden grid grid-cols-2 gap-1 text-xs">
-                    <button id="tool-terrain" class="flex items-center justify-center gap-1 bg-slate-900 hover:bg-slate-700 border border-teal-500/50 text-teal-300 py-1.5 rounded transition-colors" title="Dual-Grid Terrain Brush (T)">
-                        <i class="ph ph-squares-four"></i> Terrain
+                    <button type="button" id="tool-terrain" class="flex items-center justify-center gap-1 bg-slate-900 hover:bg-slate-700 border border-teal-500/50 text-teal-300 py-1.5 rounded transition-colors" title="Dual-Grid Terrain Brush (T)">
+                        <i class="ph ph-squares-four"></i> <span class="hide-on-collapse">Terrain</span>
                     </button>
-                    <button id="tool-terrain-bucket" class="flex items-center justify-center gap-1 bg-slate-900 hover:bg-slate-700 border border-teal-500/50 text-teal-300 py-1.5 rounded transition-colors" title="Terrain Flood Fill Bucket">
-                        <i class="ph ph-paint-bucket"></i> Terrain Fill
+                    <button type="button" id="tool-terrain-bucket" class="flex items-center justify-center gap-1 bg-slate-900 hover:bg-slate-700 border border-teal-500/50 text-teal-300 py-1.5 rounded transition-colors" title="Terrain Flood Fill Bucket">
+                        <i class="ph ph-paint-bucket"></i> <span class="hide-on-collapse">Terrain Fill</span>
                     </button>
-                    <button id="tool-passability" class="flex items-center justify-center gap-1 bg-slate-900 hover:bg-slate-700 border border-amber-500/50 text-amber-300 py-1.5 rounded transition-colors" title="Edit Tile Collision & Passability">
-                        <i class="ph ph-shield-warning"></i> Passability
+                    <button type="button" id="tool-cliff" class="flex items-center justify-center gap-1 bg-slate-900 hover:bg-slate-700 border border-amber-500/60 text-amber-300 py-1.5 rounded transition-colors col-span-2" title="2.5D Cliff Elevation Sculpt Brush (C) · Hold Alt to Lower">
+                        <i class="ph ph-mountains"></i> <span class="hide-on-collapse">Cliff Sculpt</span>
                     </button>
-                    <button id="tool-region" class="flex items-center justify-center gap-1 bg-slate-900 hover:bg-slate-700 border border-cyan-500/50 text-cyan-300 py-1.5 rounded transition-colors" title="Paint Region IDs (1-255)">
-                        <i class="ph ph-selection"></i> Region IDs
+                    <button type="button" id="tool-passability" class="flex items-center justify-center gap-1 bg-slate-900 hover:bg-slate-700 border border-amber-500/50 text-amber-300 py-1.5 rounded transition-colors" title="Edit Tile Collision & Passability">
+                        <i class="ph ph-shield-warning"></i> <span class="hide-on-collapse">Passability</span>
+                    </button>
+                    <button type="button" id="tool-region" class="flex items-center justify-center gap-1 bg-slate-900 hover:bg-slate-700 border border-cyan-500/50 text-cyan-300 py-1.5 rounded transition-colors" title="Paint Region IDs (1-255)">
+                        <i class="ph ph-selection"></i> <span class="hide-on-collapse">Region IDs</span>
                     </button>
                 </div>
             </div>
@@ -489,13 +503,13 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
                         <h2 class="text-[11px] font-bold text-teal-300 uppercase tracking-wider flex items-center gap-1 shrink-0">
                             <i class="ph ph-paint-brush-broad"></i> Swatches
                         </h2>
-                        <span id="swatch-total-count-badge" class="px-1.5 py-0.2 rounded-full bg-teal-950/80 border border-teal-600/40 text-teal-300 font-mono font-bold text-[9px]">0</span>
+                        <span id="swatch-total-count-badge" class="px-1.5 py-0.5 rounded-full bg-teal-950/80 border border-teal-600/40 text-teal-300 font-mono font-bold text-[10px]">0</span>
                     </div>
                     <div class="flex items-center gap-1 shrink-0">
-                        <button id="btn-swatch-add-material" class="px-2 py-0.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded text-[10px] font-semibold flex items-center gap-1 transition-colors shadow-sm" title="Create a new standalone terrain material directly from active tile">
-                            <i class="ph ph-plus-bold"></i> + Mat
+                        <button type="button" id="btn-swatch-add-material" class="px-2 py-0.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded text-[10px] font-semibold flex items-center gap-1 transition-colors shadow-sm" title="Create a new standalone terrain material directly from active tile">
+                            <i class="ph-bold ph-plus"></i> Mat
                         </button>
-                        <button id="btn-swatch-add-terrain" class="px-2 py-0.5 bg-slate-700 hover:bg-slate-600 text-teal-300 hover:text-white rounded text-[10px] font-semibold flex items-center gap-1 transition-colors border border-slate-600" title="Open Terrain & Autotile Wizard">
+                        <button type="button" id="btn-swatch-add-terrain" class="px-2 py-0.5 bg-slate-700 hover:bg-slate-600 text-teal-300 hover:text-white rounded text-[10px] font-semibold flex items-center gap-1 transition-colors border border-slate-600" title="Open Terrain & Autotile Wizard">
                             <i class="ph ph-magic-wand"></i> Wizard
                         </button>
                     </div>
@@ -549,12 +563,12 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
                 </div>
 
                 <!-- Inline Quick Properties Drawer -->
-                <div id="swatch-quick-drawer" class="hidden border-t border-slate-700 bg-slate-900 p-2.5 flex flex-col gap-2 shrink-0 transition-all duration-200">
+                <div id="swatch-quick-drawer" class="hidden border-t border-slate-700 bg-slate-900 p-2.5 flex flex-col gap-2 shrink-0 max-h-52 overflow-y-auto custom-scrollbar transition-all duration-200">
                     <div class="flex items-center justify-between">
                         <span class="text-[10px] font-bold text-teal-300 uppercase tracking-wider flex items-center gap-1">
                             <i class="ph ph-sliders"></i> Quick Properties
                         </span>
-                        <button id="btn-close-quick-drawer" class="p-0.5 text-slate-400 hover:text-white text-xs rounded hover:bg-slate-800 transition-colors" title="Close Drawer">
+                        <button type="button" id="btn-close-quick-drawer" class="p-0.5 text-slate-400 hover:text-white text-xs rounded hover:bg-slate-800 transition-colors" title="Close Drawer">
                             <i class="ph ph-x"></i>
                         </button>
                     </div>
@@ -570,6 +584,23 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
                         <div class="flex flex-col gap-0.5">
                             <label class="text-[10px] text-slate-400 font-medium">Priority (Stack)</label>
                             <input type="number" id="quick-mat-priority" min="0" max="99" class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-0.5 text-xs text-white focus:outline-none focus:border-teal-500 font-mono">
+                        </div>
+                        <div data-profile-scope="ecological" class="hidden col-span-2 flex flex-col gap-0.5">
+                            <label for="quick-mat-ai-material" class="text-[10px] text-emerald-300 font-medium flex items-center gap-1"><i class="ph ph-brain"></i> NPC AI Material</label>
+                            <select id="quick-mat-ai-material" class="w-full bg-slate-950 border border-slate-700 rounded px-2 py-0.5 text-xs text-emerald-200 focus:outline-none focus:border-emerald-500">
+                                <option value="">Auto / None (Default)</option>
+                                <option value="ground">Ground (Walkable Base)</option>
+                                <option value="tall_grass">Tall Grass (Stealth Cover)</option>
+                                <option value="edible_vegetation">Edible Vegetation (Grazing)</option>
+                                <option value="water_source">Water Source (Hydration / Swim)</option>
+                                <option value="sunbathing_spot">Sunbathing Spot (Warmth / Basking)</option>
+                                <option value="elevated_terrain">Elevated Terrain (Plateau / Ramp)</option>
+                                <option value="cliff_wall">Cliff Wall (Impassable Drop)</option>
+                                <option value="tree">Tree (Canopy / Trunk Obstacle)</option>
+                                <option value="bush">Bush (Forage / Foliar Cover)</option>
+                                <option value="boulder">Boulder / Wall (Hard Obstacle)</option>
+                                <option value="indoor_sanctuary">Indoor Sanctuary (Safe Zone)</option>
+                            </select>
                         </div>
                     </div>
                     <div class="flex items-center justify-between pt-1 border-t border-slate-800">
@@ -603,18 +634,22 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
                 </div>
 
                 <!-- Global Overlay View Toggles -->
-                <div class="pt-2 border-t border-slate-700 flex flex-col gap-1 text-xs text-slate-300">
-                    <label class="flex items-center gap-2 cursor-pointer">
-                        <input type="checkbox" id="toggle-grid" checked class="w-3.5 h-3.5 rounded bg-slate-900 border-slate-600 text-blue-500">
-                        Show Map Grid
+                <div class="pt-2 border-t border-slate-700 grid grid-cols-2 gap-x-2 gap-y-1 text-[11px] text-slate-300">
+                    <label class="flex items-center gap-1.5 cursor-pointer truncate" title="Show or hide 2D tile grid lines">
+                        <input type="checkbox" id="toggle-grid" checked class="w-3.5 h-3.5 rounded bg-slate-900 border-slate-600 text-blue-500 shrink-0">
+                        <span class="truncate">Map Grid</span>
                     </label>
-                    <label class="flex items-center gap-2 cursor-pointer">
-                        <input type="checkbox" id="toggle-passability" checked class="w-3.5 h-3.5 rounded bg-slate-900 border-slate-600 text-amber-500">
-                        Show Passability Overlay (O/X)
+                    <label class="flex items-center gap-1.5 cursor-pointer truncate" title="Dim unselected layers to 50% opacity to highlight the active layer">
+                        <input type="checkbox" id="toggle-dim-inactive" class="w-3.5 h-3.5 rounded bg-slate-900 border-slate-600 text-indigo-500 shrink-0">
+                        <span class="truncate">Dim Inactive</span>
                     </label>
-                    <label class="flex items-center gap-2 cursor-pointer">
-                        <input type="checkbox" id="toggle-regions" checked class="w-3.5 h-3.5 rounded bg-slate-900 border-slate-600 text-cyan-500">
-                        Show Region IDs Overlay
+                    <label class="flex items-center gap-1.5 cursor-pointer truncate" title="Show collision passability flags (O/X/*)">
+                        <input type="checkbox" id="toggle-passability" checked class="w-3.5 h-3.5 rounded bg-slate-900 border-slate-600 text-amber-500 shrink-0">
+                        <span class="truncate">Passability</span>
+                    </label>
+                    <label class="flex items-center gap-1.5 cursor-pointer truncate" title="Show painted Region ID zones (1-255)">
+                        <input type="checkbox" id="toggle-regions" checked class="w-3.5 h-3.5 rounded bg-slate-900 border-slate-600 text-cyan-500 shrink-0">
+                        <span class="truncate">Region IDs</span>
                     </label>
                 </div>
             </div>
@@ -626,7 +661,7 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
         <!-- Main Map Interactive Viewport Area -->
         <section class="flex-1 overflow-hidden bg-slate-950 relative checkerboard flex justify-center items-center cursor-default" id="map-container">
             <!-- Transformed Wrapper for Smooth Pan & Zoom -->
-            <div id="canvas-wrapper" class="relative shadow-2xl bg-transparent origin-center">
+            <div id="canvas-wrapper" class="relative shrink-0 shadow-2xl bg-transparent origin-center">
                 <canvas id="map-canvas" role="img" aria-label="Interactive Tile Map Viewport Canvas"></canvas>
             </div>
 
@@ -636,14 +671,14 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
                 <div id="dock-resizer" class="dock-resizer" title="Drag to adjust bottom dock height"></div>
                 
                 <!-- Dock Header & Control Toolbar Bar -->
-                <div class="px-3 py-1.5 bg-slate-900 border-b border-slate-700 flex items-center justify-between text-xs shrink-0 select-none flex-wrap gap-2">
-                    <div class="flex items-center gap-2">
-                        <button id="btn-toggle-dock" class="p-1 hover:bg-slate-800 rounded text-slate-300 transition-colors" title="Collapse / Expand Bottom Dock">
+                <div class="px-3 py-1 bg-slate-900 border-b border-slate-700 flex items-center justify-between text-xs shrink-0 select-none flex-nowrap whitespace-nowrap overflow-x-auto custom-scrollbar gap-2">
+                    <div class="flex items-center gap-2 shrink-0">
+                        <button type="button" id="btn-toggle-dock" class="p-1 hover:bg-slate-800 rounded text-slate-300 transition-colors" title="Collapse / Expand Bottom Dock">
                             <i id="dock-toggle-icon" class="ph ph-caret-down"></i>
                         </button>
 
-                        <span class="font-bold text-blue-400 uppercase tracking-wider flex items-center gap-1.5 text-xs">
-                            <i class="ph ph-rows"></i> Widescreen Inspector
+                        <span class="font-bold text-blue-400 uppercase tracking-wider hidden 2xl:flex items-center gap-1.5 text-xs shrink-0">
+                            <i class="ph ph-rows"></i> Tileset Dock
                         </span>
                         
                         <!-- Dynamic Sync Select Dropdown -->
@@ -652,16 +687,16 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
                         </select>
 
                         <!-- Add Tileset Unified Action Button -->
-                        <button id="btn-add-tileset-dock" class="px-2.5 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded text-[11px] font-semibold transition-colors flex items-center gap-1.5 shadow-sm" title="Add a new Tileset (Normal Spritesheet or Collection of Images)">
+                        <button type="button" id="btn-add-tileset-dock" class="px-2.5 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded text-[11px] font-semibold transition-colors flex items-center gap-1.5 shadow-sm shrink-0" title="Add a new Tileset (Normal Spritesheet or Collection of Images)">
                             <i class="ph ph-plus-circle"></i> Add Tileset
                         </button>
-                        <button id="btn-delete-tileset-dock" class="p-1 bg-slate-800 hover:bg-red-900/80 text-slate-400 hover:text-red-200 border border-slate-700 rounded text-xs transition-colors" title="Delete Active Tileset">
+                        <button type="button" id="btn-delete-tileset-dock" class="p-1 bg-slate-800 hover:bg-red-900/80 text-slate-400 hover:text-red-200 border border-slate-700 rounded text-xs transition-colors shrink-0" title="Delete Active Tileset">
                             <i class="ph ph-trash"></i>
                         </button>
                     </div>
 
                     <!-- Middle Controls: Grid Config & Stamp Actions -->
-                    <div class="flex items-center gap-3">
+                    <div class="flex items-center gap-3 shrink-0">
                         <div id="dock-grid-config" class="flex items-center gap-2">
                             <!-- Grid Metrics: Margin, Spacing, Px (Visible only for standard spritesheet tilesets) -->
                             <div id="dock-grid-metrics-group" class="flex items-center gap-2">
@@ -723,7 +758,7 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
                     </div>
 
                     <!-- Right Controls: Palette Zoom & Pop-Out Button -->
-                    <div class="flex items-center gap-2">
+                    <div class="flex items-center gap-2 shrink-0">
                         <div class="flex items-center gap-1 bg-slate-950 px-2 py-0.5 rounded border border-slate-800">
                             <span class="text-[10px] text-slate-400 font-bold uppercase mr-1">Zoom:</span>
                             <button id="btn-dock-zoom-out" class="p-0.5 hover:bg-slate-800 rounded text-slate-300" title="Zoom Out (-)"><i class="ph ph-minus"></i></button>
@@ -752,22 +787,44 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
                     <div id="dock-collection-grid" class="hidden flex items-center gap-3 overflow-x-auto w-full h-full p-2">
                         <!-- Populated dynamically via JS for Collection Tilesets -->
                     </div>
+                    <!-- Cold-Start Onboarding Empty State -->
+                    <div id="dock-empty-onboarding" class="hidden absolute inset-0 bg-slate-950/90 backdrop-blur-[2px] flex items-center justify-center p-4">
+                        <div class="bg-slate-900/95 border border-slate-700/80 rounded-xl px-5 py-3.5 max-w-xl w-full flex flex-wrap sm:flex-nowrap items-center justify-between gap-4 shadow-xl">
+                            <div class="flex items-center gap-3 min-w-0">
+                                <div class="w-10 h-10 rounded-lg bg-blue-600/20 border border-blue-500/40 flex items-center justify-center text-blue-400 text-xl shrink-0">
+                                    <i class="ph-fill ph-sparkle"></i>
+                                </div>
+                                <div class="min-w-0">
+                                    <h4 class="text-xs font-bold text-white">No Tilesets Loaded Yet</h4>
+                                    <p class="text-[11px] text-slate-400 leading-snug mt-0.5">Drop any <code class="text-slate-300">.png</code> or <code class="text-slate-300">.json</code> file onto the window, upload your own art, or try the built-in RPG starter kit.</p>
+                                </div>
+                            </div>
+                            <div class="flex items-center gap-2 shrink-0">
+                                <button type="button" id="btn-load-starter-demo" class="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-xs font-bold shadow transition-colors flex items-center gap-1.5">
+                                    <i class="ph-fill ph-play"></i> Load Starter RPG Demo
+                                </button>
+                                <button type="button" id="btn-empty-upload-tileset" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5">
+                                    <i class="ph ph-upload-simple"></i> Upload Art...
+                                </button>
+                            </div>
+                        </div>
+                    </div>
                 </div>
             </div>
 
             <!-- Viewport Top Centered Floating HUD Stack -->
             <div id="viewport-hud-stack" class="viewport-hud-stack">
-                <!-- Smart Contextual Viewport HUD (Brush Size / Stamp Transforms / Passability) -->
+                <!-- Smart Contextual Viewport HUD (Stamp / Terrain / Autotile / Anim / Passability / Region IDs) -->
                 <div id="contextual-viewport-hud" class="hud-glass-panel px-3.5 py-1.5 rounded-full text-xs text-slate-200 flex items-center gap-3 transition-all shadow-2xl pointer-events-auto">
-                    <!-- HUD Sub-Panel 1: Stamp Transform Controls (Active when Paint Brush is selected) -->
+                    <!-- HUD Sub-Panel 1: Stamp Transform Controls (Active when Paint / Shape Brushes are selected) -->
                     <div id="hud-stamp-panel" class="flex items-center gap-1.5">
                         <span class="text-[10px] font-bold text-blue-400 uppercase tracking-wider flex items-center gap-1">
                             <i class="ph ph-sliders"></i> Stamp:
                         </span>
-                        <button id="btn-flip-h" class="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded text-xs transition-colors" title="Flip Horizontal"><i class="ph ph-flip-horizontal"></i> Flip H</button>
-                        <button id="btn-flip-v" class="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded text-xs transition-colors" title="Flip Vertical"><i class="ph ph-flip-vertical"></i> Flip V</button>
-                        <button id="btn-rotate" class="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded text-xs transition-colors" title="Rotate 90 Clockwise"><i class="ph ph-arrow-clockwise"></i> 0°</button>
-                        <button id="btn-reset-transform" class="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded text-xs transition-colors" title="Reset Transforms"><i class="ph ph-arrow-counter-clockwise"></i></button>
+                        <button type="button" id="btn-flip-h" class="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded text-xs transition-colors" title="Flip Horizontal"><i class="ph ph-flip-horizontal"></i> Flip H</button>
+                        <button type="button" id="btn-flip-v" class="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded text-xs transition-colors" title="Flip Vertical"><i class="ph ph-flip-vertical"></i> Flip V</button>
+                        <button type="button" id="btn-rotate" class="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded text-xs transition-colors" title="Rotate 90 Clockwise"><i class="ph ph-arrow-clockwise"></i> 0°</button>
+                        <button type="button" id="btn-reset-transform" class="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-600 rounded text-xs transition-colors" title="Reset Transforms"><i class="ph ph-arrow-counter-clockwise"></i></button>
                         <span class="text-[10px] text-slate-400 bg-slate-800/80 border border-slate-700/60 rounded px-1.5 py-0.5 ml-1 hidden sm:inline-flex items-center gap-1 font-medium" title="Hold Control key while drawing to lock straight to X/Y axis"><i class="ph ph-lock-key"></i> [Ctrl] Straight Line</span>
                     </div>
 
@@ -777,11 +834,38 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
                             <i class="ph ph-paint-brush"></i> Brush Size:
                         </span>
                         <div class="flex items-center gap-1">
-                            <button id="btn-radius-1" class="px-2 py-0.5 rounded bg-teal-600 text-white font-bold text-[11px] transition-colors">1x1</button>
-                            <button id="btn-radius-2" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition-colors">3x3</button>
-                            <button id="btn-radius-3" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition-colors">5x5</button>
+                            <button type="button" id="btn-radius-1" class="px-2 py-0.5 rounded bg-teal-600 text-white font-bold text-[11px] transition-colors">1x1</button>
+                            <button type="button" id="btn-radius-2" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition-colors">3x3</button>
+                            <button type="button" id="btn-radius-3" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition-colors">5x5</button>
                         </div>
                         <span class="text-[10px] text-teal-300/90 bg-teal-950/70 border border-teal-800/60 rounded px-1.5 py-0.5 ml-1 hidden sm:inline-flex items-center gap-1 font-medium" title="Hold Control key while drawing to lock straight to X/Y axis"><i class="ph ph-lock-key"></i> [Ctrl] Straight Line</span>
+                    </div>
+
+                    <!-- HUD Sub-Panel 2B: 2.5D Cliff Elevation Sculpt Controls (Active when Cliff Sculpt [C] is selected) -->
+                    <div id="hud-cliff-panel" class="hidden flex items-center gap-2 flex-wrap">
+                        <span class="text-[10px] font-bold text-amber-400 uppercase tracking-wider flex items-center gap-1">
+                            <i class="ph ph-mountains"></i> Cliff:
+                        </span>
+                        <div class="flex items-center gap-1">
+                            <button type="button" id="btn-cliff-mode-raise" class="px-2 py-0.5 rounded bg-amber-600 text-white font-bold text-[11px] transition-colors shadow" title="Raise Elevation (+1 Tier)">Raise ▲</button>
+                            <button type="button" id="btn-cliff-mode-lower" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition-colors" title="Lower / Carve Elevation (-1 Tier · or hold Alt)">Lower ▼</button>
+                            <button type="button" id="btn-cliff-mode-flatten" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition-colors" title="Flatten to Sampled Cell Elevation">Flatten ═</button>
+                        </div>
+                        <span class="text-slate-600">|</span>
+                        <div class="flex items-center gap-1" title="Sculpt Brush Footprint">
+                            <button type="button" id="btn-cliff-radius-1" class="px-2 py-0.5 rounded bg-amber-600 text-white font-bold text-[11px] transition-colors shadow">1x1</button>
+                            <button type="button" id="btn-cliff-radius-2" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition-colors">3x3</button>
+                            <button type="button" id="btn-cliff-radius-3" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition-colors">5x5</button>
+                        </div>
+                        <span class="text-slate-600">|</span>
+                        <div class="flex items-center gap-1" title="Cliff Wall Height per Tier (H)">
+                            <span class="text-[10px] font-bold text-slate-400 uppercase">Wall:</span>
+                            <button type="button" id="btn-cliff-h1" class="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition-colors">1x</button>
+                            <button type="button" id="btn-cliff-h2" class="px-1.5 py-0.5 rounded bg-amber-600 text-white font-bold text-[11px] transition-colors shadow">2x</button>
+                            <button type="button" id="btn-cliff-h3" class="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition-colors">3x</button>
+                        </div>
+                        <button type="button" id="btn-cliff-edge-mode" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-amber-500/50 text-amber-200 font-semibold text-[11px] transition-colors" title="Toggle Auto-Terrace vs Sheer Cliff Merge">Terrace</button>
+                        <span class="text-[10px] text-amber-300/90 bg-amber-950/70 border border-amber-800/60 rounded px-1.5 py-0.5 hidden md:inline-flex items-center gap-1 font-medium" title="Hold Alt while dragging to momentarily carve/lower cliffs; Right-Click picks tile/swatch"><i class="ph ph-arrows-down-up"></i> [Alt] Lower</span>
                     </div>
 
                     <!-- HUD Sub-Panel 3: Passability Quick Selector (Active when Passability Tool is selected) -->
@@ -791,6 +875,61 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
                         </span>
                         <span class="text-[11px] text-amber-300 font-medium">Click tile to cycle (0: Clear · 1: Passable O · 2: Solid X · 3: Overhang *)</span>
                     </div>
+
+                    <!-- HUD Sub-Panel 4: Single-Material Autotile Selector & Wizard (Active when Autotile Tool [A] is selected) -->
+                    <div id="hud-autotile-panel" class="hidden flex items-center gap-2">
+                        <span class="text-[10px] font-bold text-emerald-400 uppercase tracking-wider flex items-center gap-1">
+                            <i class="ph ph-magic-wand"></i> Autotile:
+                        </span>
+                        <select id="autotile-select" aria-label="Active Autotile Definition" class="bg-slate-900 border border-slate-700 rounded px-2 py-0.5 text-xs text-slate-200 focus:outline-none focus:border-emerald-500 max-w-[190px]">
+                            <option value="">No Autotiles Yet</option>
+                        </select>
+                        <button type="button" id="btn-open-autotile-wizard" class="px-2.5 py-0.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded text-[11px] font-semibold transition-colors flex items-center gap-1 shadow-sm" title="Open Single-Material Autotile Mapper (3x3, 4x4, 5x5, RPG Maker 47-tile)">
+                            <i class="ph-bold ph-plus"></i> Autotile Wizard
+                        </button>
+                        <button type="button" id="btn-open-terrain-wizard" class="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-600 text-teal-300 rounded text-[11px] font-medium transition-colors flex items-center gap-1" title="Open Dual-Grid Terrain & Cliffside Mapper">
+                            <i class="ph ph-squares-four"></i> Dual-Grid
+                        </button>
+                    </div>
+
+                    <!-- HUD Sub-Panel 5: Animated Tile Selector & Timing Controls (Active when Anim Tool [N/M] is selected) -->
+                    <div id="hud-anim-panel" class="hidden flex items-center gap-2">
+                        <span class="text-[10px] font-bold text-purple-400 uppercase tracking-wider flex items-center gap-1">
+                            <i class="ph ph-sparkle"></i> Anim:
+                        </span>
+                        <select id="anim-select" aria-label="Active Animated Tile" class="bg-slate-900 border border-slate-700 rounded px-2 py-0.5 text-xs text-slate-200 focus:outline-none focus:border-purple-500 max-w-[180px]">
+                            <option value="">Select multi-tile strip + Make Anim</option>
+                        </select>
+                        <label class="flex items-center gap-1 text-[10px] text-slate-400" title="Frame Duration in Milliseconds (e.g. 200ms = 5 FPS)">
+                            <span>Speed:</span>
+                            <input type="number" id="anim-fps-input" value="200" min="40" max="2000" step="20" class="w-14 bg-slate-900 border border-slate-700 rounded px-1 py-0.5 text-center text-xs text-purple-300 font-mono">
+                            <span>ms</span>
+                        </label>
+                        <button type="button" id="btn-make-anim" class="px-2 py-0.5 bg-purple-600 hover:bg-purple-500 text-white rounded text-[11px] font-semibold transition-colors flex items-center gap-1 shadow-sm" title="Create Animated Tile from current horizontal palette selection">
+                            <i class="ph ph-sparkle"></i> Make Anim
+                        </button>
+                        <button type="button" id="btn-delete-anim" class="p-1 bg-slate-800 hover:bg-red-900/80 border border-slate-700 text-slate-400 hover:text-red-200 rounded text-xs transition-colors" title="Delete Active Animated Tile">
+                            <i class="ph ph-trash"></i>
+                        </button>
+                    </div>
+
+                    <!-- HUD Sub-Panel 6: Region ID Zone Painter Controls (Active when Region IDs Tool is selected) -->
+                    <div id="hud-region-panel" class="hidden flex items-center gap-2">
+                        <span class="text-[10px] font-bold text-cyan-400 uppercase tracking-wider flex items-center gap-1">
+                            <i class="ph ph-selection"></i> Region ID:
+                        </span>
+                        <span id="region-color-swatch" class="w-3.5 h-3.5 rounded border shrink-0" style="background-color: hsla(137.5, 80%, 50%, 0.45); border-color: #22d3ee;"></span>
+                        <input type="number" id="region-id-input" value="1" min="0" max="255" aria-label="Active Region ID (0 to 255)" class="w-14 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-center text-xs text-cyan-300 font-mono font-bold focus:outline-none focus:border-cyan-500">
+                        <div class="hidden sm:flex items-center gap-1">
+                            <button type="button" data-region-preset="1" class="px-1.5 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded text-[10px] font-mono text-slate-300" title="Region 1">#1</button>
+                            <button type="button" data-region-preset="2" class="px-1.5 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded text-[10px] font-mono text-slate-300" title="Region 2">#2</button>
+                            <button type="button" data-region-preset="3" class="px-1.5 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded text-[10px] font-mono text-slate-300" title="Region 3">#3</button>
+                            <button type="button" data-region-preset="5" class="px-1.5 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded text-[10px] font-mono text-slate-300" title="Region 5">#5</button>
+                        </div>
+                        <button type="button" id="btn-region-erase" class="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-300 rounded text-[11px] font-medium transition-colors flex items-center gap-1" title="Set Region Brush to 0 (Erase Region Zone)">
+                            <i class="ph ph-eraser"></i> Clear (0)
+                        </button>
+                    </div>
                 </div>
 
                 <!-- Active Swatch Ribbon HUD (Hotkeys 1-5) -->
@@ -799,9 +938,9 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
                 </div>
             </div>
 
-            <!-- Floating Viewport Navigation Hint -->
-            <div class="absolute bottom-3 right-3 bg-slate-900/80 border border-slate-700/80 backdrop-blur px-3 py-1.5 rounded text-[11px] text-slate-400 flex items-center gap-3 shadow-lg pointer-events-none">
-                <span><kbd class="px-1 py-0.5 bg-slate-800 rounded border border-slate-700 text-slate-300">Shift</kbd> Autotile Override</span>
+            <!-- Floating Viewport Navigation Hint (Anchored dynamically above Bottom Dock) -->
+            <div id="viewport-nav-hint" style="bottom: 292px;" class="absolute right-3 bg-slate-900/85 border border-slate-700/80 backdrop-blur px-2.5 py-1 rounded text-[10px] text-slate-400 hidden md:flex items-center gap-2.5 shadow-lg pointer-events-none z-20 transition-all duration-150">
+                <span><kbd class="px-1 py-0.5 bg-slate-800 rounded border border-slate-700 text-slate-300">Shift</kbd> Override</span>
                 <span><kbd class="px-1 py-0.5 bg-slate-800 rounded border border-slate-700 text-slate-300">Space</kbd> Pan</span>
                 <span><kbd class="px-1 py-0.5 bg-slate-800 rounded border border-slate-700 text-slate-300">Wheel</kbd> Zoom</span>
             </div>
@@ -858,6 +997,29 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
                         <i class="ph ph-tag text-blue-400"></i> Class / Type:
                     </label>
                     <input type="text" id="live-prop-object-type" placeholder="e.g. Altar, NPC, Trigger..." class="flex-1 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-blue-300 font-medium focus:outline-none focus:border-blue-500">
+                </div>
+
+                <!-- Ecological AI Material Semantics (Shared by Grid Tiles, Collection Templates & Placed Objects) -->
+                <div id="prop-section-ai-material" data-profile-scope="ecological" class="hidden bg-slate-900/90 p-2.5 rounded-lg border border-slate-700/80 flex flex-col gap-1.5">
+                    <div class="flex items-center justify-between gap-2">
+                        <label for="live-prop-ai-material" class="text-[11px] font-bold text-emerald-300 flex items-center gap-1 shrink-0">
+                            <i class="ph ph-brain text-emerald-400"></i> AI Material:
+                        </label>
+                        <select id="live-prop-ai-material" class="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-emerald-200 focus:outline-none focus:border-emerald-500">
+                            <option value="">Auto / None (Default)</option>
+                            <option value="ground">Ground (Walkable Base)</option>
+                            <option value="tall_grass">Tall Grass (Stealth Cover)</option>
+                            <option value="edible_vegetation">Edible Vegetation (Grazing)</option>
+                            <option value="water_source">Water Source (Hydration / Swim)</option>
+                            <option value="sunbathing_spot">Sunbathing Spot (Warmth / Basking)</option>
+                            <option value="elevated_terrain">Elevated Terrain (Plateau / Ramp)</option>
+                            <option value="cliff_wall">Cliff Wall (Impassable Drop)</option>
+                            <option value="tree">Tree (Canopy / Trunk Obstacle)</option>
+                            <option value="bush">Bush (Forage / Foliar Cover)</option>
+                            <option value="boulder">Boulder / Wall (Hard Obstacle)</option>
+                            <option value="indoor_sanctuary">Indoor Sanctuary (Safe Zone)</option>
+                        </select>
+                    </div>
                 </div>
 
                 <!-- Terrain Category & Collision Passability (Visible for Standard Grid Tiles) -->
@@ -941,7 +1103,7 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
     </main>
 
     <!-- 1. Visual Autotile Mapper Wizard Modal (Single-Material Autotiles) -->
-    <div id="autotile-wizard-modal" class="hidden fixed inset-0 bg-slate-950/85 backdrop-blur-md z-50 flex items-center justify-center p-4">
+    <div id="autotile-wizard-modal" role="dialog" aria-modal="true" class="hidden fixed inset-0 bg-slate-950/85 backdrop-blur-md z-50 flex items-center justify-center p-4">
         <div class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-5xl max-h-[92vh] flex flex-col overflow-hidden text-slate-200">
             <!-- Modal Header -->
             <div class="px-6 py-3.5 border-b border-slate-800 flex justify-between items-center bg-slate-950">
@@ -1050,352 +1212,248 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
     </div>
 
     <!-- 2. Visual Terrain Mapper Wizard Modal (Dual-Material Transitions & Cliffside Sets) -->
-    <div id="terrain-wizard-modal" class="hidden fixed inset-0 bg-slate-950/85 backdrop-blur-md z-50 flex items-center justify-center p-4">
-        <div class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-5xl max-h-[92vh] flex flex-col overflow-hidden text-slate-200">
+    <div id="terrain-wizard-modal" role="dialog" aria-modal="true" class="hidden fixed inset-0 bg-slate-950/85 backdrop-blur-md z-50 flex items-center justify-center p-2 sm:p-4">
+        <div class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-[97vw] max-w-6xl h-[94vh] max-h-[94vh] flex flex-col overflow-hidden text-slate-200">
             <!-- Modal Header with Dual-Mode Tabs -->
-            <div class="px-6 py-3 border-b border-slate-800 flex justify-between items-center bg-slate-950">
-                <div class="flex items-center gap-4">
-                    <div class="flex items-center gap-2">
-                        <i class="ph ph-squares-four text-teal-400 text-2xl"></i>
-                        <div>
-                            <div class="flex items-center gap-2">
-                                <h3 class="font-bold text-base text-white">Visual Terrain & Cliffside Mapper Wizard</h3>
-                                <span id="terrain-wizard-edit-badge" class="hidden text-[10px] px-2 py-0.5 rounded bg-blue-900/80 text-blue-300 border border-blue-500/80 font-mono font-bold">EDITING</span>
-                            </div>
-                            <p class="text-xs text-slate-400">Map 2D dual-grid ground transitions or 3D vertical cliffside autotile sets.</p>
+            <div class="px-4 py-2.5 border-b border-slate-800 flex justify-between items-center gap-3 bg-slate-950 shrink-0">
+                <div class="flex items-center gap-2.5 min-w-0">
+                    <i class="ph ph-squares-four text-teal-400 text-xl shrink-0"></i>
+                    <div class="min-w-0">
+                        <div class="flex items-center gap-2 min-w-0">
+                            <h3 class="font-bold text-sm sm:text-base text-white whitespace-nowrap truncate">Visual Terrain &amp; Cliffside Mapper Wizard</h3>
+                            <span id="terrain-wizard-edit-badge" class="hidden text-[10px] px-2 py-0.5 rounded bg-blue-900/80 text-blue-300 border border-blue-500/80 font-mono font-bold whitespace-nowrap shrink-0">EDITING</span>
                         </div>
-                    </div>
-                    <!-- Mode Selection Tabs -->
-                    <div class="flex bg-slate-900 p-1 rounded-lg border border-slate-800 text-xs font-bold ml-4">
-                        <button id="tab-terrain-ground" class="px-3 py-1 rounded-md bg-teal-600 text-white shadow transition-colors flex items-center gap-1.5">
-                            <i class="ph ph-plant"></i> 🌿 Ground Terrain
-                        </button>
-                        <button id="tab-terrain-cliff" class="px-3 py-1 rounded-md text-slate-400 hover:text-white transition-colors flex items-center gap-1.5">
-                            <i class="ph ph-mountains"></i> 🏔️ Cliffside Set
-                        </button>
-                        <button id="tab-terrain-wall" class="px-3 py-1 rounded-md text-slate-400 hover:text-white transition-colors flex items-center gap-1.5">
-                            <i class="ph ph-wall"></i> 🧱 Wall / Fence Set
-                        </button>
+                        <p class="text-[11px] text-slate-400 truncate hidden md:block">Map 2D dual-grid ground transitions, 15-tile alpha overlays, or 3D cliffside sets.</p>
                     </div>
                 </div>
-                <button type="button" id="btn-close-terrain-wizard" aria-label="Close Terrain Wizard" class="p-1 hover:bg-slate-800 rounded text-slate-400 hover:text-white transition-colors"><i class="ph ph-x text-xl"></i></button>
+                <div class="flex items-center gap-2 shrink-0">
+                    <!-- Mode Selection Tabs -->
+                    <div class="flex bg-slate-900 p-1 rounded-lg border border-slate-800 text-xs font-bold whitespace-nowrap">
+                        <button id="tab-terrain-ground" class="px-2.5 py-1 rounded-md bg-teal-600 text-white shadow transition-colors flex items-center gap-1.5 whitespace-nowrap">
+                            <i class="ph ph-plant"></i> <span>Ground Terrain</span>
+                        </button>
+                        <button id="tab-terrain-cliff" class="px-2.5 py-1 rounded-md text-slate-400 hover:text-white transition-colors flex items-center gap-1.5 whitespace-nowrap">
+                            <i class="ph ph-mountains"></i> <span>Cliffside Set</span>
+                        </button>
+                        <button id="tab-terrain-wall" class="px-2.5 py-1 rounded-md text-slate-400 hover:text-white transition-colors flex items-center gap-1.5 whitespace-nowrap">
+                            <i class="ph ph-wall"></i> <span>Wall / Fence Set</span>
+                        </button>
+                    </div>
+                    <button type="button" id="btn-close-terrain-wizard" aria-label="Close Terrain Wizard" class="p-1 hover:bg-slate-800 rounded text-slate-400 hover:text-white transition-colors shrink-0"><i class="ph ph-x text-xl"></i></button>
+                </div>
             </div>
 
             <!-- Dual-Material Setup Banner & Swatch Selection Header -->
-            <div class="px-6 py-3.5 bg-slate-950 border-b border-slate-800 flex flex-col gap-3 text-xs">
+            <div class="px-4 py-2.5 bg-slate-950 border-b border-slate-800 flex flex-col gap-2 text-xs shrink-0">
+                <!-- Row 0: Full-Width Partner Transition Tabs Strip (Multi-Partner Carousel) -->
+                <div id="terrain-partner-tabs-container" class="flex items-center justify-between gap-2 bg-slate-900/80 border border-slate-800 rounded-lg px-2.5 py-1 min-w-0">
+                    <div class="flex items-center gap-2 min-w-0 flex-1">
+                        <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 whitespace-nowrap shrink-0 flex items-center gap-1">
+                            <i class="ph ph-arrows-split text-teal-400"></i> <span id="lbl-partner-strip-base">Transitions:</span>
+                        </span>
+                        <div class="flex items-center gap-1.5 min-w-0 overflow-x-auto custom-scrollbar pr-1 flex-1 py-0.5" id="terrain-partner-tabs">
+                            <!-- Partner Tab pills injected dynamically via JS -->
+                        </div>
+                    </div>
+                    <button id="btn-terrain-add-partner" type="button" class="px-2.5 py-1 bg-teal-950/80 hover:bg-teal-900 border border-teal-600/80 text-teal-200 rounded-lg text-[10px] font-bold transition-all flex items-center gap-1 shrink-0 shadow-sm whitespace-nowrap" title="Add another transition partner for Material 1 (e.g. Grass ↔ Water, Grass ↔ Sand)">
+                        <i class="ph ph-plus-circle text-xs"></i> <span>Add Partner</span>
+                    </button>
+                </div>
+
                 <!-- Row 1: Material Cards (Full Width Flex) -->
-                <div class="flex items-center gap-4 w-full" id="terrain-wizard-materials-header">
+                <div class="flex items-stretch gap-3 w-full" id="terrain-wizard-materials-header">
                     <!-- Material 1 (Base) Card & Swatch Preview -->
-                    <div id="material-card-base" class="flex-1 bg-slate-900 border border-emerald-500/50 p-2.5 rounded-xl flex items-center justify-between gap-3 text-emerald-300 transition-all shadow">
+                    <div id="material-card-base" class="flex-1 bg-slate-900 border border-slate-700 p-2 rounded-xl flex items-center justify-between gap-2.5 transition-all shadow min-w-0">
                         <div class="flex items-center gap-2.5 min-w-0 flex-1">
-                            <span class="w-3.5 h-3.5 rounded-full bg-emerald-500 shadow-sm shrink-0"></span>
+                            <label for="terrain-mat1-color-picker" class="relative cursor-pointer shrink-0 group" title="Material 1 Color (auto-sampled from Solid Base tile — click to customize)">
+                                <span id="terrain-mat1-color-dot" class="block w-4 h-4 rounded-full bg-emerald-500 shadow-sm ring-2 ring-white/15 group-hover:ring-white/50 transition-all"></span>
+                                <input type="color" id="terrain-mat1-color-picker" value="#10b981" class="sr-only">
+                            </label>
                             <div class="flex flex-col min-w-0 flex-1 gap-1">
-                                <div class="flex items-center justify-between">
-                                    <label class="text-[10px] text-emerald-400 font-bold uppercase tracking-wide" id="lbl-mat1-title">Material 1 (Base)</label>
-                                    <span class="text-[9px] text-emerald-400/80 font-mono">Priority: 0 (Base)</span>
+                                <div class="flex items-center justify-between gap-1">
+                                    <label class="text-[10px] text-emerald-400 font-bold uppercase tracking-wide truncate" id="lbl-mat1-title">Material 1 (Base)</label>
+                                    <span id="lbl-mat1-priority" class="text-[9px] text-slate-300 font-mono bg-slate-950 px-1.5 py-0.5 rounded border border-slate-800 whitespace-nowrap">Priority: 0 (Base)</span>
                                 </div>
-                                <select id="terrain-mat1-select" class="bg-slate-950 border border-emerald-800/80 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-emerald-500 w-full">
-                                    <option value="__new__">+ Add New Material...</option>
-                                </select>
-                                <input type="text" id="terrain-mat1-name" value="Grass (Base)" placeholder="Material Name" class="bg-slate-950 border border-emerald-800/80 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-emerald-500 w-full font-medium">
+                                <div class="grid grid-cols-2 gap-1.5">
+                                    <select id="terrain-mat1-select" class="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-teal-500 w-full min-w-0">
+                                        <option value="__new__">+ Add New Material...</option>
+                                    </select>
+                                    <input type="text" id="terrain-mat1-name" value="Grass" placeholder="Material 1 Name" class="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-teal-500 w-full font-medium min-w-0">
+                                </div>
                             </div>
                         </div>
-                        <button id="btn-terrain-swatch-mat1" class="flex items-center gap-2 bg-slate-950 hover:bg-slate-850 border border-emerald-600/80 px-2.5 py-1.5 rounded-lg text-left transition-all group shrink-0" title="Click to map Solid Base tile (grid_0)">
-                            <canvas id="terrain-canvas-mat1" width="32" height="32" class="w-8 h-8 rounded border border-emerald-700/80 bg-slate-900 checkerboard shrink-0"></canvas>
+                        <button id="btn-terrain-swatch-mat1" class="flex items-center gap-2 bg-slate-950 hover:bg-slate-850 border border-slate-700 px-2.5 py-1.5 rounded-lg text-left transition-all group shrink-0" title="Click to map Solid Base tile (grid_0)">
+                            <canvas id="terrain-canvas-mat1" width="32" height="32" class="w-8 h-8 rounded border border-slate-700 bg-slate-900 checkerboard shrink-0"></canvas>
                             <div class="flex flex-col">
-                                <span class="text-[11px] font-bold text-white group-hover:text-emerald-300">Solid Base</span>
-                                <span id="terrain-mat1-coords" class="text-[10px] font-mono text-emerald-400">Unmapped</span>
+                                <span class="text-[11px] font-bold text-white group-hover:text-teal-300 whitespace-nowrap">Solid Base</span>
+                                <span id="terrain-mat1-coords" class="text-[10px] font-mono text-emerald-400 whitespace-nowrap">Unmapped</span>
                             </div>
                         </button>
                     </div>
 
-                    <!-- Material 2 (Cliff Wall / Overlay / Partner Transition Deck) Card & Swatch Preview -->
-                    <div id="material-card-overlay" class="flex-1 bg-slate-900 border border-amber-500/50 p-2.5 rounded-xl flex flex-col gap-2 text-amber-300 transition-all shadow min-w-0">
-                        <!-- Partner Transition Tabs Strip (Multi-Partner Carousel) -->
-                        <div id="terrain-partner-tabs-container" class="flex items-center justify-between gap-2 border-b border-slate-800 pb-1.5 min-w-0">
-                            <div class="flex items-center gap-1.5 min-w-0 overflow-x-auto pr-1 flex-1 py-0.5" id="terrain-partner-tabs">
-                                <!-- Partner Tab pills injected dynamically via JS -->
-                            </div>
-                            <button id="btn-terrain-add-partner" type="button" class="px-2 py-1 bg-amber-950/80 hover:bg-amber-900 border border-amber-600/80 text-amber-200 rounded-lg text-[10px] font-bold transition-all flex items-center gap-1 shrink-0 shadow-sm" title="Add another transition partner for this terrain (e.g. Grass ↔ Water, Grass ↔ Sand)">
-                                <i class="ph ph-plus-circle text-xs"></i> <span>Add Partner</span>
-                            </button>
-                        </div>
-
-                        <!-- Active Partner Configuration Row -->
-                        <div class="flex items-center justify-between gap-3 min-w-0">
-                            <div class="flex items-center gap-2.5 min-w-0 flex-1">
-                                <span id="terrain-mat2-color-dot" class="w-3.5 h-3.5 rounded-full bg-amber-500 shadow-sm shrink-0"></span>
-                                <div class="flex flex-col min-w-0 flex-1 gap-1">
-                                    <div class="flex items-center justify-between">
-                                        <label class="text-[10px] text-amber-400 font-bold uppercase tracking-wide truncate" id="lbl-mat2-title">Material 2 (Overlay)</label>
-                                        <div class="flex items-center gap-1 shrink-0">
-                                            <span class="text-[9px] text-amber-300 font-bold uppercase">Priority:</span>
-                                            <input type="number" id="terrain-mat2-priority" value="1" min="0" max="99" class="w-10 bg-slate-950 border border-amber-700/80 rounded px-1 py-0.5 text-[10px] font-bold text-teal-300 text-center focus:outline-none focus:border-amber-400" title="Material Overlay Priority (Higher number renders over lower base terrain)">
-                                        </div>
+                    <!-- Material 2 (Cliff Wall / Overlay) Card & Swatch Preview -->
+                    <div id="material-card-overlay" class="flex-1 bg-slate-900 border border-slate-700 p-2 rounded-xl flex items-center justify-between gap-2.5 transition-all shadow min-w-0">
+                        <div class="flex items-center gap-2.5 min-w-0 flex-1">
+                            <label for="terrain-mat2-color-picker" class="relative cursor-pointer shrink-0 group" title="Material 2 Color (auto-sampled from Solid Overlay tile — click to customize)">
+                                <span id="terrain-mat2-color-dot" class="block w-4 h-4 rounded-full bg-amber-500 shadow-sm ring-2 ring-white/15 group-hover:ring-white/50 transition-all"></span>
+                                <input type="color" id="terrain-mat2-color-picker" value="#f59e0b" class="sr-only">
+                            </label>
+                            <div class="flex flex-col min-w-0 flex-1 gap-1">
+                                <div class="flex items-center justify-between gap-1">
+                                    <label class="text-[10px] text-amber-400 font-bold uppercase tracking-wide truncate" id="lbl-mat2-title">Material 2 (Overlay)</label>
+                                    <div class="flex items-center gap-1 shrink-0">
+                                        <span class="text-[9px] text-slate-400 font-bold uppercase">Priority:</span>
+                                        <input type="number" id="terrain-mat2-priority" value="1" min="0" max="99" class="w-10 bg-slate-950 border border-slate-700 rounded px-1 py-0.5 text-[10px] font-bold text-teal-300 text-center focus:outline-none focus:border-teal-400" title="Material Overlay Priority (Higher number renders over lower base terrain)">
                                     </div>
-                                    <select id="terrain-mat2-select" class="bg-slate-950 border border-amber-800/80 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-amber-500 w-full">
+                                </div>
+                                <div class="grid grid-cols-2 gap-1.5">
+                                    <select id="terrain-mat2-select" class="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-teal-500 w-full min-w-0">
                                         <option value="__new__">+ Add New Material...</option>
                                     </select>
-                                    <input type="text" id="terrain-mat2-name" value="Dirt (Overlay)" placeholder="Material Name" class="bg-slate-950 border border-amber-800/80 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-amber-500 w-full font-medium">
+                                    <input type="text" id="terrain-mat2-name" value="Dirt" placeholder="Material 2 Name" class="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-teal-500 w-full font-medium min-w-0">
                                 </div>
                             </div>
-                            <button id="btn-terrain-swatch-mat2" class="flex items-center gap-2 bg-slate-950 hover:bg-slate-850 border border-amber-600/80 px-2.5 py-1.5 rounded-lg text-left transition-all group shrink-0" title="Click to map Solid Overlay tile (grid_15)">
-                                <canvas id="terrain-canvas-mat2" width="32" height="32" class="w-8 h-8 rounded border border-amber-700/80 bg-slate-900 checkerboard shrink-0"></canvas>
-                                <div class="flex flex-col">
-                                    <span class="text-[11px] font-bold text-white group-hover:text-amber-300">Solid Overlay</span>
-                                    <span id="terrain-mat2-coords" class="text-[10px] font-mono text-amber-400">Unmapped</span>
-                                </div>
-                            </button>
                         </div>
-                    </div>
-
-                    <!-- Material 3 (Lower Ground Surface) Card & Swatch Preview (Visible in Cliff Mode) -->
-                    <div id="material-card-lowerground" class="hidden flex-1 bg-slate-900 border border-purple-500/50 p-2.5 rounded-xl flex items-center justify-between gap-3 text-purple-300 transition-all shadow">
-                        <div class="flex items-center gap-2.5 min-w-0 flex-1">
-                            <span class="w-3.5 h-3.5 rounded-full bg-purple-500 shadow-sm shrink-0"></span>
-                            <div class="flex flex-col min-w-0 flex-1 gap-1">
-                                <div class="flex items-center justify-between">
-                                    <label class="text-[10px] text-purple-400 font-bold uppercase tracking-wide" id="lbl-mat3-title">3. Lower Ground Surface</label>
-                                    <span class="text-[9px] text-purple-400/80 font-mono">Base Ground</span>
-                                </div>
-                                <select id="terrain-mat3-select" class="bg-slate-950 border border-purple-800/80 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-purple-500 w-full">
-                                    <option value="__new__">+ Add New Material...</option>
-                                </select>
-                                <input type="text" id="terrain-mat3-name" value="Lower Grass Ground" placeholder="Material Name" class="bg-slate-950 border border-purple-800/80 rounded px-2 py-1 text-xs text-white focus:outline-none focus:border-purple-500 w-full font-medium">
-                            </div>
-                        </div>
-                        <button id="btn-terrain-swatch-mat3" class="flex items-center gap-2 bg-slate-950 hover:bg-slate-850 border border-purple-600/80 px-2.5 py-1.5 rounded-lg text-left transition-all group shrink-0" title="Click to map Lower Ground Footing tile (cliff_base_shadow)">
-                            <canvas id="terrain-canvas-mat3" width="32" height="32" class="w-8 h-8 rounded border border-purple-700/80 bg-slate-900 checkerboard shrink-0"></canvas>
+                        <button id="btn-terrain-swatch-mat2" class="flex items-center gap-2 bg-slate-950 hover:bg-slate-850 border border-slate-700 px-2.5 py-1.5 rounded-lg text-left transition-all group shrink-0" title="Click to map Solid Overlay tile (grid_15)">
+                            <canvas id="terrain-canvas-mat2" width="32" height="32" class="w-8 h-8 rounded border border-slate-700 bg-slate-900 checkerboard shrink-0"></canvas>
                             <div class="flex flex-col">
-                                <span class="text-[11px] font-bold text-white group-hover:text-purple-300">Base Footing</span>
-                                <span id="terrain-mat3-coords" class="text-[10px] font-mono text-purple-400">Unmapped</span>
+                                <span class="text-[11px] font-bold text-white group-hover:text-teal-300 whitespace-nowrap">Solid Overlay</span>
+                                <span id="terrain-mat2-coords" class="text-[10px] font-mono text-amber-400 whitespace-nowrap">Unmapped</span>
                             </div>
                         </button>
                     </div>
                 </div>
 
                 <!-- Row 2: Preset Actions Bar -->
-                <div class="flex items-center justify-between bg-slate-900/70 px-3 py-1.5 rounded-lg border border-slate-800">
-                    <div class="flex items-center gap-2 text-slate-400 text-[11px]">
-                        <i class="ph ph-magic-wand text-teal-400 text-sm"></i>
-                        <span class="font-medium text-slate-300">Auto-Map Presets:</span>
-                        <span class="text-slate-400 text-[10px]" id="terrain-preset-help-text">Click a preset button below, then hover & CLICK your tileset region on the right!</span>
+                <div class="flex items-center justify-between gap-2 bg-slate-900/70 px-3 py-1 rounded-lg border border-slate-800">
+                    <div class="flex items-center gap-2 text-slate-400 text-[11px] min-w-0">
+                        <i class="ph ph-magic-wand text-teal-400 text-sm shrink-0"></i>
+                        <span class="font-medium text-slate-300 shrink-0">Auto-Map Presets:</span>
+                        <span class="text-slate-400 text-[10px] truncate" id="terrain-preset-help-text">Click a preset button, then hover &amp; CLICK the top-left tile of your 6x3 block on the right!</span>
                     </div>
-                    <div class="flex items-center gap-2.5">
-                        <button id="btn-terrain-auto-overlay" class="px-3 py-1.5 bg-amber-900/80 hover:bg-amber-800 border border-amber-600 text-amber-200 rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 shrink-0 shadow" title="Auto-map 15-tile transparent overlay set for Option B (46-tile systems)">
+                    <div class="flex items-center gap-2 shrink-0">
+                        <button id="btn-terrain-auto-overlay" class="px-3 py-1 bg-amber-900/80 hover:bg-amber-800 border border-amber-600 text-amber-200 rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 shrink-0 shadow whitespace-nowrap" title="Auto-map 15-tile transparent overlay set (preserves Solid Base or auto-fills if opaque)">
                             <i class="ph ph-paint-bucket text-sm"></i> Auto 15-Tile Overlay Preset
                         </button>
-                        <button id="btn-terrain-auto-dualgrid" class="px-3 py-1.5 bg-teal-900/80 hover:bg-teal-800 border border-teal-600 text-teal-200 rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 shrink-0 shadow">
+                        <button id="btn-terrain-auto-dualgrid" class="px-3 py-1 bg-teal-900/80 hover:bg-teal-800 border border-teal-600 text-teal-200 rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 shrink-0 shadow whitespace-nowrap">
                             <i class="ph ph-squares-four text-sm"></i> Auto 6x3 Dual-Grid Preset
                         </button>
-                        <button id="btn-terrain-auto-cliff7x6" class="hidden px-3 py-1.5 bg-amber-700 hover:bg-amber-600 border border-amber-500 text-white rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 shrink-0 shadow">
-                            <i class="ph ph-mountains text-sm"></i> Auto 7x6 Cliff Sheet Preset
+                        <button type="button" id="btn-terrain-auto-cliff6x5" class="hidden px-3 py-1 bg-amber-600 hover:bg-amber-500 border border-amber-400 text-white rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 shrink-0 shadow whitespace-nowrap" title="Auto-map 6x5 (30-cell) Standing Diorama Cliff Sheet">
+                            <i class="ph ph-mountains text-sm"></i> Auto 6x5 Diorama
                         </button>
-                        <button id="btn-terrain-auto-wall9x3" class="hidden px-3 py-1.5 bg-blue-700 hover:bg-blue-600 border border-blue-500 text-white rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 shrink-0 shadow">
+                        <button type="button" id="btn-terrain-download-cliff-template" class="hidden px-2.5 py-1 bg-slate-800 hover:bg-slate-700 border border-sky-500/60 text-sky-200 rounded-lg text-xs font-bold transition-colors flex items-center gap-1 shrink-0 shadow whitespace-nowrap" title="Download pixel-crisp 6x5 Standing Diorama PNG guide for Aseprite / Photoshop">
+                            <i class="ph ph-download-simple text-sm"></i> 6x5 Guide PNG
+                        </button>
+                        <button id="btn-terrain-auto-wall9x3" class="hidden px-3 py-1 bg-blue-700 hover:bg-blue-600 border border-blue-500 text-white rounded-lg text-xs font-bold transition-colors flex items-center gap-1.5 shrink-0 shadow whitespace-nowrap">
                             <i class="ph ph-wall text-sm"></i> Auto 9x3 Wall Preset
                         </button>
                     </div>
                 </div>
             </div>
 
-            <!-- Modal Content (Grid + Image) -->
-            <div class="flex-1 flex overflow-hidden p-6 gap-6">
-                <!-- Left: Slot Mapping Controls & Live Preview -->
-                <div class="w-[26rem] flex flex-col gap-3 shrink-0 overflow-y-auto pr-1">
-                    <div>
-                        <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Terrain Autotile Name</label>
-                        <input type="text" id="terrain-autotile-name" value="Custom Dual-Grid Terrain" class="w-full bg-slate-950 border border-slate-700 rounded px-3 py-1.5 text-xs text-white focus:outline-none focus:border-teal-500">
+            <!-- Modal Content (Single-Scroll Left Column + Zoomable Right Tileset Viewer) -->
+            <div class="flex-1 min-h-0 flex overflow-hidden p-3.5 gap-4">
+                <!-- Left: Slot Mapping Controls & Permanently Visible Live Preview (No Outer Scrollbar) -->
+                <div class="w-[24rem] flex flex-col gap-2 shrink-0 min-h-0 overflow-hidden">
+                    <!-- Compact Inline Autotile Name Row -->
+                    <div class="flex items-center gap-2 shrink-0">
+                        <label for="terrain-autotile-name" class="text-[10px] font-bold text-slate-400 uppercase whitespace-nowrap shrink-0">Set Name:</label>
+                        <input type="text" id="terrain-autotile-name" value="Custom Dual-Grid Terrain" class="flex-1 min-w-0 bg-slate-950 border border-slate-700 rounded px-2.5 py-1 text-xs text-white focus:outline-none focus:border-teal-500">
                     </div>
 
-                    <!-- Dynamic Interactive Slot Mapping Grid -->
-                    <div>
-                        <div class="flex items-center justify-between mb-1.5">
-                            <span class="block text-xs font-semibold text-slate-400 uppercase">14 Transition States (grid_1 to grid_14):</span>
-                            <span class="text-[10px] text-slate-500 font-mono">14 slots</span>
-                        </div>
-                        <div class="flex flex-col gap-1.5 bg-slate-950 p-2.5 rounded-lg border border-slate-800 max-h-64 overflow-y-auto" id="terrain-slots-grid">
-                            <!-- Slot Buttons injected dynamically via JS -->
-                        </div>
-                    </div>
-
-
-                    <!-- Helpful Active Slot Explanation Box -->
-                    <div id="terrain-slot-tooltip" class="bg-slate-950 p-2.5 rounded-lg border border-teal-500/40 flex items-start gap-2.5 text-xs text-slate-300 shadow">
-                        <i class="ph ph-info text-teal-400 text-lg mt-0.5 shrink-0"></i>
-                        <div>
-                            <span id="terrain-tooltip-title" class="font-bold text-white block">0000 · Solid Base (Grass)</span>
-                            <div id="terrain-tooltip-desc" class="text-[11px] text-slate-400 leading-tight block mt-0.5">All 4 corners are Base (Grass). Select a 100% solid Grass tile with no dirt.</div>
-                        </div>
-                    </div>
-
-                    <!-- Assembled Live Terrain & Cliff Preview -->
-                    <div class="bg-slate-950 p-2.5 rounded-lg border border-slate-800 flex flex-col items-center gap-2">
-                        <div class="flex items-center justify-between w-full">
-                            <span id="terrain-preview-title" class="text-[11px] font-bold text-slate-400 uppercase">Live 4x4 Assembled Preview:</span>
-                            <div id="cliff-preview-height-controls" class="hidden flex items-center gap-1 text-[10px]">
+                    <!-- Permanently Visible Interactive Live Preview (Above the Fold!) -->
+                    <div class="bg-slate-950 p-2 rounded-lg border border-slate-800 flex flex-col items-center gap-1.5 shrink-0">
+                        <div class="flex items-center justify-between w-full gap-2">
+                            <span id="terrain-preview-title" class="text-[10px] font-bold text-slate-300 uppercase tracking-wider truncate">Live Interactive Preview:</span>
+                            <div id="terrain-preview-mode-controls" class="flex items-center gap-1 text-[10px] shrink-0">
+                                <button type="button" id="btn-terrain-preview-scene" class="px-1.5 py-0.5 bg-teal-600 rounded text-white font-bold transition-colors shadow" title="Preview organic assembled terrain island &amp; corner crossings">Island Scene</button>
+                                <button type="button" id="btn-terrain-preview-sheet" class="px-1.5 py-0.5 bg-slate-800 hover:bg-slate-700 rounded text-slate-300 font-bold transition-colors" title="Preview 6x3 Dual-Grid slot matrix">6x3 Slots</button>
+                            </div>
+                            <div id="cliff-preview-height-controls" class="hidden flex items-center gap-1 text-[10px] shrink-0">
                                 <span class="text-amber-400 font-bold">Wall Height:</span>
                                 <button id="btn-preview-h1" class="px-1.5 py-0.5 bg-slate-800 hover:bg-slate-700 rounded text-slate-300 font-bold transition-colors">1x</button>
                                 <button id="btn-preview-h2" class="px-1.5 py-0.5 bg-amber-600 rounded text-white font-bold transition-colors shadow">2x</button>
                                 <button id="btn-preview-h3" class="px-1.5 py-0.5 bg-slate-800 hover:bg-slate-700 rounded text-slate-300 font-bold transition-colors">3x</button>
                             </div>
                         </div>
-                        <canvas id="terrain-preview-canvas" width="192" height="192" class="checkerboard rounded border border-slate-700 shadow-md"></canvas>
+                        <canvas id="terrain-preview-canvas" width="192" height="96" class="checkerboard rounded border border-slate-700 shadow-md cursor-pointer max-h-[128px] object-contain pixelated" title="Click or hover any preview tile to inspect its Material 1 / Material 2 corner split"></canvas>
+                    </div>
+
+                    <!-- Dynamic Interactive Slot Mapping Grid (Sole Scrollable List on Left) -->
+                    <div class="flex-1 min-h-0 flex flex-col">
+                        <div class="flex items-center justify-between mb-1 shrink-0">
+                            <span class="block text-[10px] font-bold text-slate-400 uppercase tracking-wider">14 Transition States (grid_1 to grid_14):</span>
+                            <span class="text-[10px] text-slate-500 font-mono">14 slots</span>
+                        </div>
+                        <div class="flex-1 min-h-0 flex flex-col gap-1 bg-slate-950 p-2 rounded-lg border border-slate-800 overflow-y-auto custom-scrollbar" id="terrain-slots-grid">
+                            <!-- Slot Buttons injected dynamically via JS -->
+                        </div>
+                    </div>
+
+                    <!-- Helpful Active Slot Explanation & Variations Box -->
+                    <div id="terrain-slot-tooltip" class="bg-slate-950 p-2 rounded-lg border border-teal-500/40 flex items-start gap-2 text-xs text-slate-300 shadow shrink-0 max-h-36 overflow-y-auto custom-scrollbar">
+                        <i class="ph ph-info text-teal-400 text-base mt-0.5 shrink-0"></i>
+                        <div class="min-w-0 flex-1">
+                            <span id="terrain-tooltip-title" class="font-bold text-white block text-[11px] truncate">0000 · Solid Base (Grass)</span>
+                            <div id="terrain-tooltip-desc" class="text-[11px] text-slate-400 leading-tight block mt-0.5">All 4 corners are Base (Grass). Select a 100% solid Grass tile.</div>
+                        </div>
                     </div>
                 </div>
 
-                <!-- Right: Interactive Clickable Tileset Viewer Canvas -->
-                <div class="flex-1 flex flex-col bg-slate-950 rounded-lg border border-slate-800 overflow-hidden">
-                    <div class="px-4 py-2 bg-slate-900 border-b border-slate-800 flex justify-between items-center text-xs">
-                        <span class="text-slate-400">Click any tile below to assign to <span id="terrain-active-slot-label" class="text-teal-400 font-bold">0000 · Solid Base (Grass)</span>:</span>
+                <!-- Right: Interactive Clickable & Zoomable Tileset Viewer Canvas -->
+                <div class="flex-1 min-w-0 flex flex-col bg-slate-950 rounded-lg border border-slate-800 overflow-hidden">
+                    <!-- Canvas Header: Active Slot Prompt + In-Wizard Tileset / Extrusion / Zoom Toolbar -->
+                    <div class="px-3 py-1.5 bg-slate-900 border-b border-slate-800 flex flex-wrap justify-between items-center gap-2 text-xs shrink-0">
+                        <span class="text-slate-400 truncate min-w-0">Assigning: <span id="terrain-active-slot-label" class="text-teal-400 font-bold">0000 · Solid Base (Grass)</span></span>
+                        <div class="flex items-center gap-2 shrink-0 flex-wrap">
+                            <!-- Active Tileset Selector -->
+                            <select id="terrain-wizard-tileset-select" class="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-[11px] text-slate-200 focus:outline-none focus:border-teal-500 max-w-[140px]" title="Switch active spritesheet tileset"></select>
+
+                            <!-- Inline Margin & Spacing + Quick Extruded Toggle -->
+                            <div class="flex items-center gap-1 bg-slate-950 px-1.5 py-0.5 rounded border border-slate-800 text-[10px]">
+                                <label for="terrain-wizard-margin" class="text-slate-400">M:</label>
+                                <input type="number" id="terrain-wizard-margin" value="0" min="0" max="64" class="w-8 bg-slate-900 border border-slate-700 rounded px-0.5 text-center text-[10px] font-mono text-white" title="Tileset Outer Margin (px)">
+                                <label for="terrain-wizard-spacing" class="text-slate-400 ml-0.5">S:</label>
+                                <input type="number" id="terrain-wizard-spacing" value="0" min="0" max="64" class="w-8 bg-slate-900 border border-slate-700 rounded px-0.5 text-center text-[10px] font-mono text-white" title="Inter-Tile Spacing (px)">
+                                <button type="button" id="btn-terrain-wizard-extruded" class="ml-0.5 px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 font-semibold transition-colors whitespace-nowrap" title="Toggle standard 1px Extruded grid settings (Margin: 1px, Spacing: 2px)">Extruded</button>
+                            </div>
+
+                            <!-- Sibling Partner Outlines Visibility Toggle -->
+                            <button type="button" id="btn-terrain-toggle-partner-outlines" class="px-1.5 py-0.5 rounded bg-teal-950/80 border border-teal-700/70 text-teal-300 text-[10px] font-semibold flex items-center gap-1 transition-colors whitespace-nowrap" title="Show or hide dashed outlines of other partner transitions on this tileset">
+                                <i class="ph ph-eye text-xs"></i> <span>Partners</span>
+                            </button>
+
+                            <!-- Canvas Zoom & Fit Controls -->
+                            <div class="flex items-center gap-1 bg-slate-950 px-1.5 py-0.5 rounded border border-slate-800 text-[10px]">
+                                <button type="button" id="btn-terrain-zoom-out" class="p-0.5 hover:bg-slate-800 rounded text-slate-300" title="Zoom Out (Ctrl + Wheel Down)"><i class="ph ph-minus"></i></button>
+                                <span id="terrain-zoom-label" class="px-1 text-teal-300 font-mono font-bold min-w-[2.4rem] text-center">100%</span>
+                                <button type="button" id="btn-terrain-zoom-in" class="p-0.5 hover:bg-slate-800 rounded text-slate-300" title="Zoom In (Ctrl + Wheel Up)"><i class="ph ph-plus"></i></button>
+                                <button type="button" id="btn-terrain-zoom-fit" class="px-1.5 py-0.2 bg-slate-800 hover:bg-slate-700 rounded text-slate-300 font-semibold ml-0.5" title="Fit entire tileset inside viewer">Fit</button>
+                            </div>
+                        </div>
                     </div>
-                    <div class="flex-1 overflow-auto p-4 checkerboard flex items-start justify-start relative" id="terrain-tileset-container">
-                        <canvas id="terrain-tileset-canvas" class="shadow-lg cursor-pointer"></canvas>
+                    <div class="flex-1 overflow-auto p-3 checkerboard flex items-start justify-start relative custom-scrollbar" id="terrain-tileset-container">
+                        <canvas id="terrain-tileset-canvas" class="shadow-lg cursor-pointer pixelated"></canvas>
                     </div>
                 </div>
             </div>
 
             <!-- Modal Footer -->
-            <div class="px-6 py-3 border-t border-slate-800 bg-slate-950 flex justify-between items-center">
-                <span class="text-xs text-slate-400">Click tiles on the right to map 16 terrain slots.</span>
-                <div class="flex items-center gap-3">
-                    <button id="btn-terrain-cancel" class="px-4 py-1.5 bg-slate-800 hover:bg-slate-700 rounded text-xs text-slate-300 font-medium transition-colors">Cancel</button>
-                    <button id="btn-terrain-save" class="px-5 py-1.5 bg-teal-600 hover:bg-teal-500 rounded text-xs text-white font-bold shadow transition-colors">Save Terrain Autotile</button>
+            <div class="px-4 py-2.5 border-t border-slate-800 bg-slate-950 flex justify-between items-center gap-3 shrink-0">
+                <span class="text-[11px] text-slate-400 truncate" id="terrain-wizard-footer-hint">Tip: Hold Space + Drag (or middle-click) to pan the tileset, Ctrl + Wheel to zoom.</span>
+                <div class="flex items-center gap-2.5 shrink-0">
+                    <button id="btn-terrain-cancel" class="px-3.5 py-1.5 bg-slate-800 hover:bg-slate-700 rounded text-xs text-slate-300 font-medium transition-colors">Cancel</button>
+                    <button type="button" id="btn-terrain-save-next" class="px-3.5 py-1.5 bg-slate-800 hover:bg-teal-900/70 border border-teal-600/80 rounded text-xs text-teal-200 font-bold shadow-sm transition-colors flex items-center gap-1.5 whitespace-nowrap" title="Save this terrain transition and immediately set up the next transition pair without closing the wizard">
+                        <i class="ph ph-plus-circle"></i> <span>Save &amp; + Next Transition</span>
+                    </button>
+                    <button id="btn-terrain-save" class="px-4 py-1.5 bg-teal-600 hover:bg-teal-500 rounded text-xs text-white font-bold shadow transition-colors whitespace-nowrap">Save Terrain Autotile</button>
                 </div>
-            </div>
-        </div>
-    </div>
-
-    <!-- Tileset Tile Properties Inspector Modal -->
-    <div id="tileset-properties-modal" class="hidden fixed inset-0 bg-slate-950/85 backdrop-blur-md z-50 flex items-center justify-center p-4">
-        <div class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden text-slate-200">
-            <!-- Modal Header -->
-            <div class="px-6 py-3.5 border-b border-slate-800 flex justify-between items-center bg-slate-950">
-                <div class="flex items-center gap-3">
-                    <i class="ph ph-gear text-blue-400 text-2xl"></i>
-                    <div>
-                        <h3 class="font-bold text-base text-white flex items-center gap-2">
-                            Tileset Tile Properties Inspector
-                            <span id="prop-tileset-name-badge" class="text-xs px-2 py-0.5 rounded bg-blue-900/60 text-blue-300 border border-blue-700/60 font-mono">Default Grass Meadow</span>
-                        </h3>
-                        <p class="text-xs text-slate-400">View and edit gameplay attributes, collision passability, and custom properties for individual tiles.</p>
-                    </div>
-                </div>
-                <button type="button" id="btn-close-tile-props" aria-label="Close Tile Properties Inspector" class="p-1 hover:bg-slate-800 rounded text-slate-400 hover:text-white transition-colors"><i class="ph ph-x text-xl"></i></button>
-            </div>
-
-            <!-- Modal Content (Left: Preview & Nav | Right: Properties Form) -->
-            <div class="flex-1 flex overflow-hidden p-6 gap-6">
-                <!-- Left Column: Selected Tile Preview Card & Nav -->
-                <div class="w-64 flex flex-col gap-4 shrink-0 bg-slate-950 p-4 rounded-lg border border-slate-800 items-center justify-between">
-                    <div class="flex flex-col items-center gap-2 w-full">
-                        <span class="text-[11px] font-bold text-slate-400 uppercase tracking-wider">Tile Preview</span>
-                        <div class="relative w-24 h-24 rounded border border-slate-700 bg-slate-900 checkerboard flex items-center justify-center shadow-inner">
-                            <canvas id="prop-tile-preview-canvas" width="64" height="64" class="image-pixelated rounded"></canvas>
-                        </div>
-                        <div class="text-center">
-                            <span id="prop-tile-coords-badge" class="text-xs font-mono font-bold text-emerald-400 block">Tile (1, 1)</span>
-                            <span id="prop-tile-pixel-badge" class="text-[10px] text-slate-500 font-mono block">Pixel: (32px, 32px)</span>
-                        </div>
-                    </div>
-
-                    <!-- Navigation Controls -->
-                    <div class="w-full flex flex-col gap-2">
-                        <div class="flex items-center gap-2">
-                            <button id="btn-prop-prev-tile" class="flex-1 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded text-xs text-slate-300 font-medium flex items-center justify-center gap-1 transition-colors">
-                                <i class="ph ph-caret-left"></i> Prev
-                            </button>
-                            <button id="btn-prop-next-tile" class="flex-1 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded text-xs text-slate-300 font-medium flex items-center justify-center gap-1 transition-colors">
-                                Next <i class="ph ph-caret-right"></i>
-                            </button>
-                        </div>
-                        <p class="text-[10px] text-slate-500 text-center leading-tight">Click any tile on the main tileset viewer or use buttons to navigate.</p>
-                    </div>
-                </div>
-
-                <!-- Right Column: Interactive Properties Form -->
-                <div class="flex-1 flex flex-col gap-4 overflow-y-auto pr-1">
-                    <!-- General Metadata -->
-                    <div class="grid grid-cols-2 gap-3 bg-slate-950 p-3.5 rounded-lg border border-slate-800">
-                        <div>
-                            <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Tile Name / Identifier</label>
-                            <input type="text" id="prop-tile-name" class="w-full bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-blue-500" placeholder="e.g. Grass Top-Left Corner">
-                        </div>
-                        <div>
-                            <label class="block text-xs font-semibold text-slate-400 uppercase mb-1">Terrain Category</label>
-                            <select id="prop-terrain-type" class="w-full bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-xs text-white focus:outline-none focus:border-blue-500">
-                                <option value="Meadow">Meadow / Grass</option>
-                                <option value="Dirt">Dirt / Earth</option>
-                                <option value="Stone">Stone / Rock</option>
-                                <option value="Water">Water / Ocean</option>
-                                <option value="Lava">Lava / Fire</option>
-                                <option value="Snow">Snow / Ice</option>
-                                <option value="Wood">Wood / Structure</option>
-                                <option value="General">General</option>
-                            </select>
-                        </div>
-                    </div>
-
-                    <!-- Passability & Gameplay Flags -->
-                    <div class="bg-slate-950 p-3.5 rounded-lg border border-slate-800 flex flex-col gap-3">
-                        <span class="text-xs font-bold text-slate-400 uppercase tracking-wider">Collision & Gameplay Flags</span>
-                        <div class="grid grid-cols-3 gap-2">
-                            <!-- Passability Mode -->
-                            <div>
-                                <label class="block text-[11px] text-slate-400 mb-1">Passability State:</label>
-                                <select id="prop-passable-select" class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-white focus:outline-none">
-                                    <option value="passable">🟢 Passable (Walkable)</option>
-                                    <option value="solid">🔴 Solid (Impassable)</option>
-                                    <option value="star">⭐ Star (Overhang Ceiling)</option>
-                                </select>
-                            </div>
-                            <!-- Movement Speed Multiplier -->
-                            <div>
-                                <label class="block text-[11px] text-slate-400 mb-1">Speed Multiplier:</label>
-                                <input type="number" id="prop-speed-mult" step="0.1" value="1.0" min="0.1" max="3.0" class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-white font-mono focus:outline-none">
-                            </div>
-                            <!-- Gameplay Checkboxes -->
-                            <div class="flex flex-col gap-1.5 justify-center">
-                                <label class="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-                                    <input type="checkbox" id="prop-chk-ladder" class="accent-blue-500 rounded">
-                                    <span>🧗 Is Ladder / Vine</span>
-                                </label>
-                                <label class="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-                                    <input type="checkbox" id="prop-chk-damage" class="accent-red-500 rounded">
-                                    <span>🔥 Is Damage Floor</span>
-                                </label>
-                                <label class="flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer">
-                                    <input type="checkbox" id="prop-chk-bush" class="accent-emerald-500 rounded">
-                                    <span>🌿 Is Bush / High Grass</span>
-                                </label>
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- Custom Attributes Table ({ key: value }) -->
-                    <div class="bg-slate-950 p-3.5 rounded-lg border border-slate-800 flex flex-col gap-2">
-                        <div class="flex justify-between items-center">
-                            <span class="text-xs font-bold text-slate-400 uppercase tracking-wider">Custom Key-Value Attributes</span>
-                            <button id="btn-add-custom-prop" class="px-2 py-0.5 bg-blue-600 hover:bg-blue-500 text-white rounded text-[11px] font-semibold transition-colors flex items-center gap-1">
-                                <i class="ph ph-plus"></i> Add Property
-                            </button>
-                        </div>
-                        <div id="custom-props-container" class="flex flex-col gap-1.5 max-h-36 overflow-y-auto pr-1">
-                            <!-- Custom prop rows injected dynamically via JS -->
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Modal Footer -->
-            <div class="px-6 py-3 border-t border-slate-800 bg-slate-950 flex justify-between items-center">
-                <span class="text-xs text-slate-400" id="prop-status-text">Properties auto-saved to active tileset.</span>
-                <button id="btn-save-tile-props" class="px-5 py-1.5 bg-blue-600 hover:bg-blue-500 rounded text-xs text-white font-bold shadow transition-colors">Done</button>
             </div>
         </div>
     </div>
 
     <!-- 4. Terrain Material Properties & Variation Manager Modal -->
-    <div id="terrain-material-properties-modal" class="hidden fixed inset-0 bg-slate-950/85 backdrop-blur-md z-50 flex items-center justify-center p-4">
+    <div id="terrain-material-properties-modal" role="dialog" aria-modal="true" class="hidden fixed inset-0 bg-slate-950/85 backdrop-blur-md z-50 flex items-center justify-center p-4">
         <div class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden text-slate-200">
             <!-- Modal Header -->
             <div class="px-6 py-3.5 border-b border-slate-800 flex justify-between items-center bg-slate-950">
@@ -1448,6 +1506,23 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
                                     <!-- Palette dots injected dynamically -->
                                 </div>
                             </div>
+                        </div>
+                        <div data-profile-scope="ecological" class="hidden">
+                            <label for="mat-prop-ai-material" class="block text-[11px] font-semibold text-emerald-300 uppercase mb-1 flex items-center gap-1"><i class="ph ph-brain"></i> NPC AI Material</label>
+                            <select id="mat-prop-ai-material" class="w-full bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5 text-xs text-emerald-200 focus:outline-none focus:border-emerald-500">
+                                <option value="">Auto / None (Default)</option>
+                                <option value="ground">Ground (Walkable Base)</option>
+                                <option value="tall_grass">Tall Grass (Stealth Cover)</option>
+                                <option value="edible_vegetation">Edible Vegetation (Grazing)</option>
+                                <option value="water_source">Water Source (Hydration / Swim)</option>
+                                <option value="sunbathing_spot">Sunbathing Spot (Warmth / Basking)</option>
+                                <option value="elevated_terrain">Elevated Terrain (Plateau / Ramp)</option>
+                                <option value="cliff_wall">Cliff Wall (Impassable Drop)</option>
+                                <option value="tree">Tree (Canopy / Trunk Obstacle)</option>
+                                <option value="bush">Bush (Forage / Foliar Cover)</option>
+                                <option value="boulder">Boulder / Wall (Hard Obstacle)</option>
+                                <option value="indoor_sanctuary">Indoor Sanctuary (Safe Zone)</option>
+                            </select>
                         </div>
                     </div>
 
@@ -1685,7 +1760,7 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
     </div>
 
     <!-- Standalone Material Creator Modal -->
-    <div id="modal-new-material" class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center hidden">
+    <div id="modal-new-material" role="dialog" aria-modal="true" class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center hidden">
         <div class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-[420px] max-w-[95vw] overflow-hidden flex flex-col">
             <div class="px-5 py-3.5 bg-slate-850 border-b border-slate-700 flex items-center justify-between">
                 <h3 class="text-sm font-bold text-emerald-400 flex items-center gap-2">
@@ -1714,6 +1789,24 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
                     </div>
                 </div>
 
+                <div data-profile-scope="ecological" class="hidden flex flex-col gap-1">
+                    <label for="new-mat-ai-material" class="font-bold text-emerald-300 flex items-center gap-1"><i class="ph ph-brain"></i> NPC AI Material:</label>
+                    <select id="new-mat-ai-material" class="bg-slate-950 border border-slate-700 rounded px-3 py-1.5 text-emerald-200 focus:outline-none focus:border-emerald-500">
+                        <option value="">Auto / None (Default)</option>
+                        <option value="ground">Ground (Walkable Base)</option>
+                        <option value="tall_grass">Tall Grass (Stealth Cover)</option>
+                        <option value="edible_vegetation">Edible Vegetation (Grazing)</option>
+                        <option value="water_source">Water Source (Hydration / Swim)</option>
+                        <option value="sunbathing_spot">Sunbathing Spot (Warmth / Basking)</option>
+                        <option value="elevated_terrain">Elevated Terrain (Plateau / Ramp)</option>
+                        <option value="cliff_wall">Cliff Wall (Impassable Drop)</option>
+                        <option value="tree">Tree (Canopy / Trunk Obstacle)</option>
+                        <option value="bush">Bush (Forage / Foliar Cover)</option>
+                        <option value="boulder">Boulder / Wall (Hard Obstacle)</option>
+                        <option value="indoor_sanctuary">Indoor Sanctuary (Safe Zone)</option>
+                    </select>
+                </div>
+
                 <div class="flex flex-col gap-1.5 bg-slate-950 p-3 rounded border border-slate-800">
                     <span class="font-bold text-slate-400 flex items-center justify-between">
                         <span>Base Tile Preview:</span>
@@ -1738,7 +1831,7 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
     </div>
 
     <!-- Global Material Swap Modal -->
-    <div id="modal-swap-material" class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center hidden">
+    <div id="modal-swap-material" role="dialog" aria-modal="true" class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center hidden">
         <div class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-[450px] max-w-[95vw] overflow-hidden flex flex-col">
             <div class="px-5 py-3.5 bg-slate-850 border-b border-slate-700 flex items-center justify-between">
                 <h3 class="text-sm font-bold text-amber-400 flex items-center gap-2">
@@ -1792,7 +1885,7 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
     </div>
 
     <!-- Dedicated Safe Terrain Material Deletion & Vertex Reassignment Modal -->
-    <div id="modal-safe-delete-material" class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center hidden">
+    <div id="modal-safe-delete-material" role="dialog" aria-modal="true" class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-[60] flex items-center justify-center hidden">
         <div class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-[520px] max-w-[95vw] overflow-hidden flex flex-col">
             <!-- Modal Header -->
             <div class="px-5 py-3.5 bg-slate-850 border-b border-slate-700 flex items-center justify-between">
@@ -1881,7 +1974,7 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
     </div>
 
     <!-- Dedicated Collection Image Deletion Confirmation Modal -->
-    <div id="modal-confirm-delete-collection-img" class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center hidden">
+    <div id="modal-confirm-delete-collection-img" role="dialog" aria-modal="true" class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-[60] flex items-center justify-center hidden">
         <div class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-[480px] max-w-[95vw] overflow-hidden flex flex-col">
             <!-- Modal Header -->
             <div class="px-5 py-3.5 bg-slate-850 border-b border-slate-700 flex items-center justify-between">
@@ -1930,7 +2023,7 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
     </div>
 
     <!-- Dedicated Extrude Tileset Modal -->
-    <div id="modal-tileset-extrude" class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center hidden">
+    <div id="modal-tileset-extrude" role="dialog" aria-modal="true" class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center hidden">
         <div class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-[640px] max-w-[95vw] max-h-[90vh] overflow-hidden flex flex-col">
             <!-- Modal Header -->
             <div class="px-5 py-3.5 bg-slate-850 border-b border-slate-700 flex items-center justify-between">
@@ -2043,8 +2136,8 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
 
                 <div class="flex items-center gap-2">
                     <button id="btn-cancel-extrude" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded font-semibold transition-colors">Cancel</button>
-                    <button id="btn-confirm-apply-extrude" class="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded font-bold transition-colors shadow flex items-center gap-1.5">
-                        <i class="ph ph-check-bold"></i> Apply to Current Tileset
+                    <button type="button" id="btn-confirm-apply-extrude" class="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded font-bold transition-colors shadow flex items-center gap-1.5">
+                        <i class="ph-bold ph-check"></i> Apply to Current Tileset
                     </button>
                 </div>
             </div>
@@ -2052,7 +2145,7 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
     </div>
 
     <!-- Add New Tileset Type Selection Modal -->
-    <div id="modal-add-tileset" class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center hidden">
+    <div id="modal-add-tileset" role="dialog" aria-modal="true" class="fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center hidden">
         <div class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-[640px] max-w-[95vw] overflow-hidden flex flex-col animate-in fade-in zoom-in-95 duration-150">
             <!-- Modal Header -->
             <div class="px-5 py-3.5 bg-slate-850 border-b border-slate-700 flex items-center justify-between">
@@ -2256,16 +2349,16 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
         </div>
     </div>
 
-    <!-- Floating Global Message Toast Box -->
-    <div id="message-box" class="fixed top-16 left-1/2 transform -translate-x-1/2 bg-slate-800 border border-slate-600 text-white px-5 py-2.5 rounded shadow-xl z-50 flex items-center gap-3">
-        <i id="message-icon" class="ph-fill ph-info text-blue-400 text-lg"></i>
-        <span id="message-text" class="text-xs font-medium">Notification</span>
+    <!-- Floating Global Message Toast Box (Bottom-Left to never occlude modal Save/Cancel actions) -->
+    <div id="message-box" role="status" aria-live="polite" class="fixed bottom-4 left-6 bg-slate-800 border border-slate-600 text-white px-4 py-2.5 rounded-lg shadow-2xl z-[80] flex items-center gap-3 max-w-md pointer-events-none">
+        <i id="message-icon" class="ph-fill ph-info text-blue-400 text-lg shrink-0"></i>
+        <span id="message-text" class="text-xs font-medium leading-snug">Notification</span>
     </div>
 
     <!-- ========================================================================= -->
     <!-- 📁 PROJECT ASSETS MANAGER HUB MODAL (Split-Pane Master/Detail Layout)       -->
     <!-- ========================================================================= -->
-    <div id="modal-asset-manager" class="hidden fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+    <div id="modal-asset-manager" role="dialog" aria-modal="true" class="hidden fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
         <div class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-6xl h-[88vh] flex flex-col overflow-hidden text-slate-200">
             
             <!-- Modal Header -->
@@ -2425,7 +2518,7 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
     <!-- ========================================================================= -->
     <!-- ✨ 4-WAY INTENT-DRIVEN ASSET UPLOAD WIZARD MODAL                           -->
     <!-- ========================================================================= -->
-    <div id="modal-upload-wizard" class="hidden fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+    <div id="modal-upload-wizard" role="dialog" aria-modal="true" class="hidden fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
         <div class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-2xl flex flex-col overflow-hidden text-slate-200">
             
             <!-- Header -->
@@ -2559,6 +2652,22 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
                                         <input type="number" id="upload-choice-1-tilesize" value="32" min="8" max="256" step="8" class="w-full bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-white focus:border-blue-500 focus:outline-none">
                                     </div>
                                 </div>
+                                <!-- Explicit Extruded Tileset Option (Opt-In, No Auto-Detect) -->
+                                <div class="bg-slate-900/90 border border-slate-700/80 rounded-lg px-2.5 py-2 flex items-center justify-between gap-2">
+                                    <label for="upload-choice-1-extruded" class="flex items-center gap-2 cursor-pointer select-none min-w-0">
+                                        <input type="checkbox" id="upload-choice-1-extruded" class="w-3.5 h-3.5 rounded bg-slate-950 border-slate-600 text-emerald-500 focus:ring-emerald-500 shrink-0">
+                                        <div class="flex flex-col min-w-0">
+                                            <span class="text-[11px] font-bold text-emerald-300 leading-tight">Tileset is already extruded</span>
+                                            <span class="text-[10px] text-slate-400 leading-tight">Applies outer border margin &amp; inter-tile spacing</span>
+                                        </div>
+                                    </label>
+                                    <select id="upload-choice-1-extrude-depth" class="bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-[10px] font-mono text-emerald-300 focus:outline-none focus:border-emerald-500 shrink-0" title="Extrusion border padding per tile edge">
+                                        <option value="1" selected>1px (M:1, S:2)</option>
+                                        <option value="2">2px (M:2, S:4)</option>
+                                        <option value="3">3px (M:3, S:6)</option>
+                                        <option value="4">4px (M:4, S:8)</option>
+                                    </select>
+                                </div>
                                 <div class="grid grid-cols-2 gap-2">
                                     <div>
                                         <label class="text-[10px] text-slate-300 block mb-0.5">Margin (px):</label>
@@ -2611,8 +2720,8 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
                 <button id="btn-cancel-upload-wizard" class="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 rounded text-xs font-semibold transition-colors">
                     Cancel
                 </button>
-                <button id="btn-confirm-upload-wizard" class="px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs font-bold shadow transition-colors flex items-center gap-1.5">
-                    <i class="ph ph-check-bold"></i> <span id="upload-wizard-confirm-btn-text">Process & Add Asset</span>
+                <button type="button" id="btn-confirm-upload-wizard" class="px-4 py-1.5 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs font-bold shadow transition-colors flex items-center gap-1.5">
+                    <i class="ph-bold ph-check"></i> <span id="upload-wizard-confirm-btn-text">Process & Add Asset</span>
                 </button>
             </div>
         </div>
@@ -2621,7 +2730,7 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
     <!-- ========================================================================= -->
     <!-- 🗑️ CONFIRM DELETE ASSET MODAL                                             -->
     <!-- ========================================================================= -->
-    <div id="modal-confirm-delete-asset" class="hidden fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+    <div id="modal-confirm-delete-asset" role="dialog" aria-modal="true" class="hidden fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-[60] flex items-center justify-center p-4">
         <div class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-md flex flex-col overflow-hidden text-slate-200">
             <div class="px-5 py-3 bg-slate-850 border-b border-slate-750 flex items-center justify-between shrink-0">
                 <h3 class="text-sm font-bold text-red-300 flex items-center gap-2">
@@ -2649,7 +2758,7 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
     <!-- ========================================================================= -->
     <!-- 🧹 CLEAN UNUSED / ORPHAN ASSETS MODAL                                     -->
     <!-- ========================================================================= -->
-    <div id="modal-clean-unused-assets" class="hidden fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+    <div id="modal-clean-unused-assets" role="dialog" aria-modal="true" class="hidden fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-[60] flex items-center justify-center p-4">
         <div class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-lg flex flex-col overflow-hidden text-slate-200">
             <div class="px-5 py-3 bg-slate-850 border-b border-slate-750 flex items-center justify-between shrink-0">
                 <h3 class="text-sm font-bold text-amber-300 flex items-center gap-2">
@@ -2677,7 +2786,7 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
     <!-- ========================================================================= -->
     <!-- 🗺️ INTERACTIVE MAP IMPORT WIZARD MODAL                                   -->
     <!-- ========================================================================= -->
-    <div id="modal-import-map" class="hidden fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+    <div id="modal-import-map" role="dialog" aria-modal="true" class="hidden fixed inset-0 bg-slate-950/80 backdrop-blur-sm z-50 flex items-center justify-center p-4">
         <div class="bg-slate-900 border border-slate-700 rounded-xl shadow-2xl w-full max-w-xl flex flex-col overflow-hidden text-slate-200">
             <!-- Header -->
             <div class="px-5 py-3.5 bg-slate-850 border-b border-slate-750 flex items-center justify-between shrink-0">
@@ -2783,13 +2892,13 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
     <!-- ========================================================================= -->
     <!-- 🌐 GLOBAL DRAG-AND-DROP CATCHMENT BACKDROP OVERLAY                        -->
     <!-- ========================================================================= -->
-    <div id="global-drag-drop-overlay" class="hidden fixed inset-0 bg-slate-950/85 backdrop-blur-md z-50 flex items-center justify-center p-8 pointer-events-none">
+    <div id="global-drag-drop-overlay" class="hidden fixed inset-0 bg-slate-950/85 backdrop-blur-md z-[70] flex items-center justify-center p-8 pointer-events-none">
         <div class="border-2 border-dashed border-blue-400 bg-blue-950/30 rounded-2xl w-full max-w-2xl h-80 flex flex-col items-center justify-center text-center p-6 gap-3 shadow-2xl animate-pulse">
             <div class="w-16 h-16 rounded-full bg-blue-600/30 border border-blue-400 flex items-center justify-center text-blue-300 text-3xl">
                 <i class="ph-fill ph-file-arrow-up"></i>
             </div>
-            <h3 class="text-xl font-bold text-white">Drop image file(s) here</h3>
-            <p class="text-xs text-blue-200 max-w-md">Release to open the 4-Way Ingestion Wizard and add images to your Project Assets Vault.</p>
+            <h3 class="text-xl font-bold text-white">Drop PNG texture(s) or Map JSON (.json / .tmj) here</h3>
+            <p class="text-xs text-blue-200 max-w-md">Release images to open the 4-Way Asset Ingestion Wizard, or release a map file to open the Import Map Wizard.</p>
         </div>
     </div>
 
@@ -2878,8 +2987,10 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
     <!-- Modular Application Scripts (Loaded in dependency order for file:// & http:// compatibility) -->
     <script src="js/constants.js"></script>
     <script src="js/state.js"></script>
+    <script src="js/utils/dom.js"></script>
     <script src="js/utils/toast.js"></script>
     <script src="js/utils/history.js"></script>
+    <script src="js/engine/cliffElevation.js"></script>
     <script src="js/engine/autotile.js"></script>
     <script src="js/engine/rendering.js"></script>
     <script src="js/engine/exportImport.js"></script>
@@ -2896,6 +3007,7 @@ TILEWEAVER v3.3.2 - RPG MAP & LEVEL EDITOR
     <script src="js/ui/tileProperties.js"></script>
     <script src="js/ui/objectInspector.js"></script>
     <script src="js/ui/materialProperties.js"></script>
+    <script src="js/ui/cliffBrushHud.js"></script>
     <script src="js/ui/viewport.js"></script>
     <script src="js/app.js"></script>
 </body>

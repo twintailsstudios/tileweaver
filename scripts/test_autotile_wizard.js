@@ -85,18 +85,18 @@ window.TileWeaver = {
                 { key: 'post', label: 'Standalone Post' },
                 { key: 'pipeH', label: 'Horizontal Wall' }
             ],
-            'cliff_vstretch': [
-                { key: 'cliff_face_mid', label: 'Cliff Wall Mid' },
-                { key: 'cliff_base_shadow', label: 'Cliff Base' }
+            'cliff_6x5': [
+                { key: 'grid_15', label: 'Plateau Top', tier: 'top' },
+                { key: 'wall_mid_c', label: 'Center Mid Wall', tier: 'mid' },
+                { key: 'wall_base_c', label: 'Center Base', tier: 'base' }
             ]
         },
-        CLIFF_7X6_MATRIX: [
-            ['grid_0', 'grid_0', 'grid_0', 'grid_0', 'grid_0', 'grid_0', 'grid_0'],
-            ['grid_1', 'grid_12', 'grid_12', 'grid_12', 'grid_12', 'grid_12', 'grid_2'],
-            ['cliff_face_l', 'cliff_face_mid', 'cliff_face_mid', 'cliff_face_mid', 'cliff_face_mid', 'cliff_face_mid', 'cliff_drop_side'],
-            ['cliff_face_l', 'cliff_face_mid', 'cliff_face_mid', 'cliff_face_mid', 'cliff_face_mid', 'cliff_face_mid', 'cliff_drop_side'],
-            ['cliff_base_bl', 'cliff_base_shadow', 'cliff_base_shadow', 'cliff_base_shadow', 'cliff_base_shadow', 'cliff_base_shadow', 'cliff_base_br'],
-            ['grid_0', 'grid_0', 'grid_0', 'grid_0', 'grid_0', 'grid_0', 'grid_0']
+        CLIFF_DIORAMA_6X5_MATRIX: [
+            ['grid_8', 'grid_12', 'grid_4', 'grid_7', 'grid_11', 'var_top_1'],
+            ['grid_10', 'grid_15', 'grid_5', 'grid_13', 'grid_14', 'var_lip_1'],
+            ['grid_2', 'grid_3', 'grid_1', 'grid_9', 'grid_6', 'grid_0'],
+            ['wall_mid_l', 'wall_mid_c', 'wall_mid_r', 'wall_mid_in_l', 'wall_mid_in_r', 'var_wall_1'],
+            ['wall_base_l', 'wall_base_c', 'wall_base_r', 'wall_base_in_l', 'wall_base_in_r', 'var_base_1']
         ],
         DUALGRID_6X3_MATRIX: [
             ['grid_0', 'grid_1', 'grid_2', 'grid_3', 'grid_4', 'grid_5'],
@@ -257,7 +257,7 @@ assert.strictEqual(typeof wizard.toggleTerrainPresetPlacement, 'function', 'togg
 
 const btnOverlay = document.getElementById('btn-terrain-auto-overlay');
 const btnDualGrid = document.getElementById('btn-terrain-auto-dualgrid');
-const btnCliff = document.getElementById('btn-terrain-auto-cliff7x6');
+const btnCliff = document.getElementById('btn-terrain-auto-cliff6x5');
 const btnWall = document.getElementById('btn-terrain-auto-wall9x3');
 
 // 5A. Ground Mode Initial Visibility
@@ -308,9 +308,9 @@ assert.strictEqual(btnOverlay.classList.contains('hidden'), true, 'Cliff mode: O
 assert.strictEqual(btnDualGrid.classList.contains('hidden'), true, 'Cliff mode: Dual-Grid button must be hidden');
 assert.strictEqual(btnWall.classList.contains('hidden'), true, 'Cliff mode: Wall button must be hidden');
 
-wizard.toggleTerrainPresetPlacement('cliff7x6'); // Click 1
+wizard.toggleTerrainPresetPlacement('cliff6x5'); // Click 1
 assert.strictEqual(state.terrainPresetPlacementActive, true);
-wizard.toggleTerrainPresetPlacement('cliff7x6'); // Click 2
+wizard.toggleTerrainPresetPlacement('cliff6x5'); // Click 2
 assert.strictEqual(state.terrainPresetPlacementActive, false);
 assert.strictEqual(btnCliff.classList.contains('hidden'), false, 'Cliff button must remain visible in Cliff mode');
 assert.strictEqual(btnOverlay.classList.contains('hidden'), true, 'Overlay button must remain hidden in Cliff mode after double click');

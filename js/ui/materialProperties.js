@@ -1,11 +1,17 @@
 /**
  * @fileoverview TileWeaver - Terrain Material Properties & Variation Manager Module
  * @subsystem Modals, Wizards & Material Studio
+ * @archetype Interactive-ModalStudioController
+ * @tickBudget <= 1.0ms per simulation/transition preview canvas repaint
+ * @spatialAOI Modal-scoped 8x8 preview grid (9x9 dual-grid vertex scratch matrix)
+ * @databaseResilience N/A (Client-side browser & headless Node editor state)
+ * @memoryGC Pre-allocated static 9x9 Int32Array mapped vertex buffer (`cachedMappedVertices`)
+ * @authors TastyTails & TileWeaver Engineering
  * @frameBudget Sub-millisecond execution (<1.0ms per simulation/transition canvas tick)
  * @coordinateSpace ScreenPX -> CanvasDPR -> ViewportPanZoom -> DualGridVertexXY
- * @stateInvariants Synchronizes state.materials, state.autotiles, and state.tilesets
+ * @stateInvariants Synchronizes state.materials (including ecological aiMaterial), state.autotiles, and state.tilesets
  * @historyTracked Coalesced snapshot recorded on modal close / pair deletion via history.pushHistoryState()
- * @exportCompatibility Native JSON v3.3 & Tiled TMJ 1.10+
+ * @exportCompatibility Native JSON v3.3, Tiled TMJ 1.10+, and NPC_Alpha WorldMap.fromTiledJSON
  */
 
 (function() {
@@ -15,7 +21,28 @@
     const { showMessage } = window.TileWeaver.toast;
     const { pushHistoryState } = window.TileWeaver.history;
 
+    function escapeHtml(val) {
+        if (window.TileWeaver.dom && typeof window.TileWeaver.dom.escapeHtml === 'function') {
+            return window.TileWeaver.dom.escapeHtml(val);
+        }
+        return String(val == null ? '' : val)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function escapeAttr(val) {
+        if (window.TileWeaver.dom && typeof window.TileWeaver.dom.escapeAttr === 'function') {
+            return window.TileWeaver.dom.escapeAttr(val);
+        }
+        return escapeHtml(val);
+    }
+
     let currentEditingMaterialId = null;
+    let editingOriginalMatName = '';
+    let modalOpenSnapshot = null;
     let isPickerPopoverOpen = false;
     let activeModalTab = 'variations'; // 'variations' | 'transitions'
 
@@ -84,6 +111,7 @@
 
         document.getElementById('mat-prop-priority')?.addEventListener('change', handlePriorityChange);
         document.getElementById('mat-prop-color')?.addEventListener('change', handleColorChange);
+        document.getElementById('mat-prop-ai-material')?.addEventListener('change', handleAiMaterialChange);
 
         // Smart-Anchor Toolbar Listeners
         document.getElementById('select-mat-dist-mode')?.addEventListener('change', (e) => {
@@ -166,6 +194,21 @@
 
         // Initialize 9x9 preview vertex grid
         initTransPreviewVerticesGrid();
+
+        // Escape key dismissal for Material Properties modal & picker popover
+        if (typeof window.addEventListener === 'function') {
+            window.addEventListener('keydown', (e) => {
+                if (e.key !== 'Escape') return;
+                const modal = document.getElementById('terrain-material-properties-modal');
+                if (!modal || modal.classList.contains('hidden')) return;
+                if (isPickerPopoverOpen) {
+                    e.stopPropagation();
+                    hideTilesetPickerPopover();
+                    return;
+                }
+                closeMaterialPropertiesModal();
+            });
+        }
     }
 
     /**
@@ -253,6 +296,11 @@
         if (!mat) return;
 
         currentEditingMaterialId = materialId;
+        editingOriginalMatName = mat.name || '';
+        modalOpenSnapshot = (window.TileWeaver.history && typeof window.TileWeaver.history.captureStateSnapshot === 'function')
+            ? window.TileWeaver.history.captureStateSnapshot()
+            : null;
+
         const modal = document.getElementById('terrain-material-properties-modal');
         if (!modal) return;
 
@@ -267,7 +315,7 @@
     }
 
     /**
-     * Closes the modal, commits pending edits, saves state to history, and refreshes UI & rendering.
+     * Closes the modal, commits pending edits, saves pre-modal state to history, and refreshes UI & rendering.
      */
     function closeMaterialPropertiesModal() {
         // Commit any active name change
@@ -277,18 +325,35 @@
         if (modal) modal.classList.add('hidden');
 
         currentEditingMaterialId = null;
+        editingOriginalMatName = '';
         hideTilesetPickerPopover();
+
+        state.terrainVerticesRevision = (state.terrainVerticesRevision || 0) + 1;
+        state.structureRevision = (state.structureRevision || 0) + 1;
 
         // Refresh swatch cards and map canvas
         if (window.TileWeaver.terrainSwatches) {
             window.TileWeaver.terrainSwatches.renderTerrainSwatchesUI();
+            if (typeof window.TileWeaver.terrainSwatches.renderSwatchRibbonHUD === 'function') {
+                window.TileWeaver.terrainSwatches.renderSwatchRibbonHUD();
+            }
         }
-        if (window.TileWeaver.rendering && window.TileWeaver.rendering.drawMap) {
-            window.TileWeaver.rendering.drawMap();
+        if (window.TileWeaver.rendering) {
+            if (typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+                window.TileWeaver.rendering.markAllChunksDirty();
+            }
+            if (typeof window.TileWeaver.rendering.drawMap === 'function') {
+                window.TileWeaver.rendering.drawMap();
+            }
         }
 
-        // Capture state snapshot for undo/redo
-        pushHistoryState();
+        // Push pre-modal state snapshot for lossless 1-step Undo
+        if (modalOpenSnapshot) {
+            pushHistoryState(modalOpenSnapshot);
+            modalOpenSnapshot = null;
+        } else {
+            pushHistoryState();
+        }
     }
 
     /**
@@ -410,6 +475,9 @@
         const inputColor = document.getElementById('mat-prop-color');
         if (inputColor) inputColor.value = mat.color || '#22c55e';
 
+        const selectAiMaterial = document.getElementById('mat-prop-ai-material');
+        if (selectAiMaterial) selectAiMaterial.value = mat.aiMaterial || '';
+
         const vertexBadge = document.getElementById('mat-prop-vertex-val');
         if (vertexBadge) vertexBadge.textContent = `Vertex: ${mat.vertexVal}`;
 
@@ -451,18 +519,21 @@
         const newName = (document.getElementById('mat-prop-name')?.value || '').trim();
         if (!newName) return;
 
+        const prevLower = (editingOriginalMatName || mat.name || '').toLowerCase();
         mat.name = newName;
-        const nameLower = newName.toLowerCase();
+        editingOriginalMatName = newName;
 
-        // Update autotiles mat1Name and mat2Name
-        state.autotiles.forEach(at => {
-            if (at.mat1Name && at.mat1Name.toLowerCase() === nameLower) {
-                at.mat1Name = newName;
-            }
-            if (at.mat2Name && at.mat2Name.toLowerCase() === nameLower) {
-                at.mat2Name = newName;
-            }
-        });
+        // Update autotiles mat1Name and mat2Name referencing the previous material name
+        if (prevLower) {
+            state.autotiles.forEach(at => {
+                if (at.mat1Name && at.mat1Name.toLowerCase() === prevLower) {
+                    at.mat1Name = newName;
+                }
+                if (at.mat2Name && at.mat2Name.toLowerCase() === prevLower) {
+                    at.mat2Name = newName;
+                }
+            });
+        }
 
         const titleBadge = document.getElementById('mat-prop-header-badge');
         if (titleBadge) titleBadge.textContent = newName;
@@ -502,6 +573,31 @@
         mat.color = document.getElementById('mat-prop-color')?.value || '#22c55e';
 
         if (window.TileWeaver.terrainSwatches) {
+            window.TileWeaver.terrainSwatches.renderTerrainSwatchesUI();
+        }
+    }
+
+    /**
+     * Commits ecological `aiMaterial` updates on the active terrain material and stamps its anchor tile.
+     * WHY: Ensures both dual-grid `materials` dictionary and per-GID tile metadata stay in lockstep.
+     */
+    function handleAiMaterialChange() {
+        if (!currentEditingMaterialId) return;
+        const mat = window.TileWeaver.terrainSwatches
+            ? window.TileWeaver.terrainSwatches.getMaterialById(currentEditingMaterialId)
+            : null;
+        if (!mat) return;
+
+        const selectEl = document.getElementById('mat-prop-ai-material');
+        mat.aiMaterial = selectEl ? (selectEl.value || '') : '';
+        if (mat.aiMaterial && window.TileWeaver.dom && typeof window.TileWeaver.dom.autoDetectEcologicalProfile === 'function') {
+            window.TileWeaver.dom.autoDetectEcologicalProfile();
+        }
+
+        if (window.TileWeaver.terrainSwatches) {
+            if (typeof window.TileWeaver.terrainSwatches.syncMaterialAnchorTileAiProperty === 'function') {
+                window.TileWeaver.terrainSwatches.syncMaterialAnchorTileAiProperty(mat);
+            }
             window.TileWeaver.terrainSwatches.renderTerrainSwatchesUI();
         }
     }
@@ -943,7 +1039,7 @@
 
         if (selectB) {
             selectB.innerHTML = otherMaterials.length > 0
-                ? otherMaterials.map(m => `<option value="${m.id}">${m.name}</option>`).join('')
+                ? otherMaterials.map(m => `<option value="${escapeAttr(m.id)}">${escapeHtml(m.name)}</option>`).join('')
                 : `<option value="">None Available</option>`;
 
             if (transMatB_Id && otherMaterials.some(m => m.id === transMatB_Id)) {
@@ -956,13 +1052,13 @@
 
         if (selectC) {
             selectC.innerHTML = `<option value="__none__">-- None --</option>` +
-                otherMaterials.map(m => `<option value="${m.id}">${m.name}</option>`).join('');
+                otherMaterials.map(m => `<option value="${escapeAttr(m.id)}">${escapeHtml(m.name)}</option>`).join('');
             if (transMatC_Id) selectC.value = transMatC_Id;
         }
 
         if (selectD) {
             selectD.innerHTML = `<option value="__none__">-- None --</option>` +
-                otherMaterials.map(m => `<option value="${m.id}">${m.name}</option>`).join('');
+                otherMaterials.map(m => `<option value="${escapeAttr(m.id)}">${escapeHtml(m.name)}</option>`).join('');
             if (transMatD_Id) selectD.value = transMatD_Id;
         }
 
@@ -1255,10 +1351,10 @@
                 <span class="bg-slate-900 px-2 py-0.5 rounded border border-slate-800">Bitmask: ${bitmask} (${bitmask.toString(2).padStart(4, '0')})</span>
             </div>
             <div class="grid grid-cols-2 gap-1.5 text-[10px] font-mono mt-1">
-                <div class="bg-slate-900 p-1.5 rounded border border-slate-800">TL: <span style="color:${matTL.color}">${matTL.name}</span></div>
-                <div class="bg-slate-900 p-1.5 rounded border border-slate-800">TR: <span style="color:${matTR.color}">${matTR.name}</span></div>
-                <div class="bg-slate-900 p-1.5 rounded border border-slate-800">BL: <span style="color:${matBL.color}">${matBL.name}</span></div>
-                <div class="bg-slate-900 p-1.5 rounded border border-slate-800">BR: <span style="color:${matBR.color}">${matBR.name}</span></div>
+                <div class="bg-slate-900 p-1.5 rounded border border-slate-800">TL: <span style="color:${escapeAttr(matTL.color)}">${escapeHtml(matTL.name)}</span></div>
+                <div class="bg-slate-900 p-1.5 rounded border border-slate-800">TR: <span style="color:${escapeAttr(matTR.color)}">${escapeHtml(matTR.name)}</span></div>
+                <div class="bg-slate-900 p-1.5 rounded border border-slate-800">BL: <span style="color:${escapeAttr(matBL.color)}">${escapeHtml(matBL.name)}</span></div>
+                <div class="bg-slate-900 p-1.5 rounded border border-slate-800">BR: <span style="color:${escapeAttr(matBR.color)}">${escapeHtml(matBR.name)}</span></div>
             </div>
             <div class="text-[10px] text-slate-400 mt-1 pt-1 border-t border-slate-800">
                 Overlay Governance: <span class="text-amber-300 font-bold">${bitmask === 0 || bitmask === 15 ? 'Solid Material Slot' : 'Transition Corner Cutout'}</span>
@@ -1285,7 +1381,7 @@
         );
 
         if (connectedAutotiles.length === 0) {
-            rulesBox.innerHTML = `<p class="text-slate-500 italic text-[10px]">No transition autotiles registered for ${matA.name} yet.</p>`;
+            rulesBox.innerHTML = `<p class="text-slate-500 italic text-[10px]">No transition autotiles registered for ${escapeHtml(matA.name)} yet.</p>`;
             return;
         }
 
@@ -1297,16 +1393,17 @@
             headerRow.className = "flex items-center justify-between gap-1.5";
             headerRow.innerHTML = `
                 <div class="flex flex-col min-w-0">
-                    <span class="font-bold text-white text-xs truncate">${at.name}</span>
-                    <span class="text-teal-400 font-mono text-[10px]">${at.mat1Name} ↔ ${at.mat2Name}</span>
+                    <span class="font-bold text-white text-xs truncate">${escapeHtml(at.name)}</span>
+                    <span class="text-teal-400 font-mono text-[10px]">${escapeHtml(at.mat1Name)} ↔ ${escapeHtml(at.mat2Name)}</span>
                 </div>
-                <span class="px-1.5 py-0.5 rounded bg-teal-950 text-teal-300 border border-teal-800 font-mono text-[9px] shrink-0">${at.mode}</span>
+                <span class="px-1.5 py-0.5 rounded bg-teal-950 text-teal-300 border border-teal-800 font-mono text-[9px] shrink-0">${escapeHtml(at.mode)}</span>
             `;
 
             const actionsRow = document.createElement('div');
             actionsRow.className = "flex items-center justify-end gap-1.5 pt-1 border-t border-slate-800/80";
 
             const btnEditWiz = document.createElement('button');
+            btnEditWiz.type = 'button';
             btnEditWiz.className = "px-2 py-1 bg-slate-800 hover:bg-teal-900/60 text-teal-300 hover:text-teal-100 border border-slate-700 hover:border-teal-500 rounded text-[10px] font-semibold flex items-center gap-1 transition-colors";
             btnEditWiz.innerHTML = `<i class="ph ph-pencil-simple"></i> Edit in Wizard`;
             btnEditWiz.addEventListener('click', () => {
@@ -1317,6 +1414,7 @@
             });
 
             const btnPrune = document.createElement('button');
+            btnPrune.type = 'button';
             btnPrune.className = "px-2 py-1 bg-slate-800 hover:bg-red-950/80 text-red-400 hover:text-red-200 border border-slate-700 hover:border-red-600 rounded text-[10px] font-semibold flex items-center gap-1 transition-colors";
             btnPrune.innerHTML = `<i class="ph ph-trash"></i> Prune Pair`;
             btnPrune.title = "Delete only this autotile transition pair without deleting either parent material";
@@ -1334,22 +1432,25 @@
     }
 
     /**
-     * Surgically deletes a single autotile transition pair without deleting either parent material.
-     * @param {string} autotileId - ID of transition autotile to delete.
+     * Executes transition pair deletion once confirmed.
+     * @param {string} autotileId
      */
-    function deleteTransitionPair(autotileId) {
+    function executeDeleteTransitionPair(autotileId) {
         const at = (state.autotiles || []).find(a => a.id === autotileId);
         if (!at) return;
 
-        const confirmPrune = typeof window.confirm === 'function'
-            ? window.confirm(`Are you sure you want to prune transition pair '${at.name}' (${at.mat1Name} ↔ ${at.mat2Name})?\n\nBoth materials will remain active in your project, but automatic dual-grid transitions between them will be removed.`)
-            : true;
-        if (!confirmPrune) return;
+        // Capture pre-mutation snapshot for lossless 1-step Undo
+        if (window.TileWeaver.history && window.TileWeaver.history.pushHistoryState) {
+            window.TileWeaver.history.pushHistoryState();
+        }
 
         const idx = state.autotiles.findIndex(a => a.id === autotileId);
         if (idx !== -1) {
             state.autotiles.splice(idx, 1);
         }
+
+        state.terrainVerticesRevision = (state.terrainVerticesRevision || 0) + 1;
+        state.structureRevision = (state.structureRevision || 0) + 1;
 
         // Resync and refresh UI
         if (window.TileWeaver.tilesetManager && typeof window.TileWeaver.tilesetManager.renderAutotileSelect === 'function') {
@@ -1363,14 +1464,50 @@
         renderTransitionRulesSummary();
         renderTransitionMatrixCanvas();
 
-        if (window.TileWeaver.rendering && window.TileWeaver.rendering.drawMap) {
-            window.TileWeaver.rendering.drawMap();
+        if (window.TileWeaver.rendering) {
+            if (typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+                window.TileWeaver.rendering.markAllChunksDirty();
+            }
+            if (typeof window.TileWeaver.rendering.drawMap === 'function') {
+                window.TileWeaver.rendering.drawMap();
+            }
         }
-        if (window.TileWeaver.history && window.TileWeaver.history.pushHistoryState) {
-            window.TileWeaver.history.pushHistoryState();
+
+        // Refresh open-modal snapshot baseline so subsequent modal close records post-prune edits cleanly
+        if (currentEditingMaterialId && window.TileWeaver.history && typeof window.TileWeaver.history.captureStateSnapshot === 'function') {
+            modalOpenSnapshot = window.TileWeaver.history.captureStateSnapshot();
         }
 
         showMessage(`Pruned transition pair '${at.name}'. Both materials remain active!`, "info");
+    }
+
+    /**
+     * Surgically deletes a single autotile transition pair without deleting either parent material.
+     * @param {string} autotileId - ID of transition autotile to delete.
+     */
+    function deleteTransitionPair(autotileId) {
+        const at = (state.autotiles || []).find(a => a.id === autotileId);
+        if (!at) return;
+
+        const message = `Are you sure you want to prune transition pair '${at.name}' (${at.mat1Name} ↔ ${at.mat2Name})?\n\nBoth materials will remain active in your project, but automatic dual-grid transitions between them will be removed.`;
+
+        if (typeof document !== 'undefined' && document.body && typeof window.getComputedStyle === 'function' && window.TileWeaver.dom && typeof window.TileWeaver.dom.confirmAction === 'function') {
+            return window.TileWeaver.dom.confirmAction({
+                title: 'Prune Transition Pair',
+                message,
+                confirmText: 'Prune Pair',
+                danger: true
+            }).then((confirmed) => {
+                if (confirmed) executeDeleteTransitionPair(autotileId);
+            });
+        }
+
+        const confirmPrune = typeof window.confirm === 'function'
+            ? window.confirm(message)
+            : true;
+        if (!confirmPrune) return;
+
+        executeDeleteTransitionPair(autotileId);
     }
 
     /** Multi-tile picker state */

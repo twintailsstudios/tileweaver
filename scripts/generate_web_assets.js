@@ -264,6 +264,30 @@ function generateOGBanner() {
 }
 
 /**
+ * Wraps a PNG buffer inside a valid single-entry Windows ICO container (ICONDIR + ICONDIRENTRY).
+ * @param {Buffer} pngBuf
+ * @param {number} size
+ * @returns {Buffer}
+ */
+function wrapPngInIco(pngBuf, size) {
+    const header = Buffer.alloc(22);
+    // ICONDIR (6 bytes): Reserved=0, Type=1 (ICO), Count=1
+    header.writeUInt16LE(0, 0);
+    header.writeUInt16LE(1, 2);
+    header.writeUInt16LE(1, 4);
+    // ICONDIRENTRY (16 bytes)
+    header.writeUInt8(size >= 256 ? 0 : size, 6);
+    header.writeUInt8(size >= 256 ? 0 : size, 7);
+    header.writeUInt8(0, 8);   // Color palette count
+    header.writeUInt8(0, 9);   // Reserved
+    header.writeUInt16LE(1, 10);  // Color planes
+    header.writeUInt16LE(32, 12); // Bits per pixel
+    header.writeUInt32LE(pngBuf.length, 14); // Resource byte length
+    header.writeUInt32LE(22, 18); // Offset to PNG payload
+    return Buffer.concat([header, pngBuf]);
+}
+
+/**
  * Main execution
  */
 function main() {
@@ -273,17 +297,18 @@ function main() {
         { name: 'apple-touch-icon.png', size: 180, targetDir: ASSETS_DIR },
         { name: 'android-chrome-192x192.png', size: 192, targetDir: ASSETS_DIR },
         { name: 'android-chrome-512x512.png', size: 512, targetDir: ASSETS_DIR },
-        { name: 'favicon.ico', size: 32, targetDir: ROOT_DIR }
+        { name: 'favicon.ico', size: 32, targetDir: ROOT_DIR, isIco: true }
     ];
 
     sizes.forEach(item => {
         const canvas = createCanvas(item.size, item.size);
         const ctx = canvas.getContext('2d');
         drawTileWeaverIcon(ctx, item.size);
-        const buf = canvas.toBuffer('image/png');
+        const pngBuf = canvas.toBuffer('image/png');
+        const outBuf = item.isIco ? wrapPngInIco(pngBuf, item.size) : pngBuf;
         const outPath = path.join(item.targetDir, item.name);
-        fs.writeFileSync(outPath, buf);
-        console.log(`✔ Generated: ${path.relative(ROOT_DIR, outPath)} (${item.size}x${item.size})`);
+        fs.writeFileSync(outPath, outBuf);
+        console.log(`✔ Generated: ${path.relative(ROOT_DIR, outPath)} (${item.size}x${item.size}${item.isIco ? ' ICO' : ''})`);
     });
 
     generateOGBanner();

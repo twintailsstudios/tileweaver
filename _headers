@@ -2,8 +2,10 @@
 /*
   X-Content-Type-Options: nosniff
   X-Frame-Options: SAMEORIGIN
+  Cross-Origin-Opener-Policy: same-origin
   Referrer-Policy: strict-origin-when-cross-origin
   Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' data: blob:; object-src 'none'; base-uri 'self'
   Access-Control-Allow-Origin: *
 
 # HTML Entry Points - Immediate revalidation on deployment
@@ -16,7 +18,7 @@
 /404.html
   Cache-Control: public, max-age=0, must-revalidate
 
-# Static Assets, CSS, JS, and Samples - Long-term caching
+# Static Assets, CSS, JS, and Runtime Plugins - Versioned long-term caching
 /assets/*
   Cache-Control: public, max-age=31536000, immutable
 
@@ -26,8 +28,11 @@
 /js/*
   Cache-Control: public, max-age=31536000, immutable
 
-/sample/*
+/plugins/*
   Cache-Control: public, max-age=31536000, immutable
+
+/favicon.ico
+  Cache-Control: public, max-age=86400
 
 /site.webmanifest
   Content-Type: application/manifest+json

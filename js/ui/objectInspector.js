@@ -1,11 +1,17 @@
 /**
  * @fileoverview objectInspector.js - TileWeaver Object Inspector & Vector Shape Manager Module
  * @subsystem Object Layer & Entity Inspector Subsystem
+ * @archetype Interactive-EntityTransformController
+ * @tickBudget <= 0.05ms UI event dispatch / <= 16.6ms 60 FPS RAF throttled repaints
+ * @spatialAOI Active Object Group layer entities (`state.selectedObjectId`)
+ * @databaseResilience N/A (Client-side browser & headless Node editor state)
+ * @memoryGC Recursive structural object clone (`deepClonePropertyObject`) avoids JSON string churn
+ * @authors TastyTails & TileWeaver Engineering
  * @frameBudget 0.05ms UI event dispatch / 16.6ms 60 FPS RAF throttled repaints
  * @coordinateSpace ScreenPX -> CanvasDPR -> ViewportPanZoom -> WorldPixelXY (px)
  * @stateInvariants state.mapLayers has objectgroup layer; state.selectedObjectId points to valid entity ID
  * @historyTracked Snapshots recorded via history.pushHistoryState()
- * @exportCompatibility Native JSON v3.3 / Tiled TMJ 1.10+
+ * @exportCompatibility Native JSON v3.3 / Tiled TMJ 1.10+ / NPC_Alpha WorldMap.fromTiledJSON
  * -------------------------------------------------------------------------------------------------
  * Manages live inspection, manipulation, vector shape geometry, and custom property editing for Object Layer entities:
  * 1. Entity Resolution: Resolves active object entity reference from `state.selectedObjectId`.
@@ -23,6 +29,17 @@
     const { showMessage } = window.TileWeaver.toast;
     const { pushHistoryState } = window.TileWeaver.history;
     const { drawMap } = window.TileWeaver.rendering;
+    const escapeHtml = (val) => {
+        if (window.TileWeaver.dom && typeof window.TileWeaver.dom.escapeHtml === 'function') {
+            return window.TileWeaver.dom.escapeHtml(val);
+        }
+        return String(val ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    };
 
     /**
      * Deep-clones plain objects and arrays without JSON stringify overhead.
@@ -213,6 +230,8 @@
     function createObjectOnActiveLayer(rawObj) {
         if (!rawObj || typeof rawObj !== 'object') return null;
 
+        pushHistoryState();
+
         let activeLayer = state.mapLayers[state.activeLayerIndex];
 
         // Auto-switch or auto-create an Object Layer if current active layer is a tile layer
@@ -242,6 +261,21 @@
         const propertiesArr = Array.isArray(rawObj.properties) 
             ? deepClonePropertyObject(rawObj.properties) 
             : [];
+
+        // WHY: `basking_rock` props must default to walkable sunlit basking zones (`blocked: false`,
+        // `sunlit: true`, `aiMaterial: 'sunbathing_spot'`) so ectothermic NPCs (cobra, crocodile) can
+        // step onto them to thermoregulate without getting blocked by static prop collision.
+        const lowerObjName = String(rawObj.name || '').trim().toLowerCase();
+        if (lowerObjName === 'basking_rock' || lowerObjName.includes('basking_rock')) {
+            if (customProps.blocked === undefined) customProps.blocked = false;
+            if (customProps.sunlit === undefined) customProps.sunlit = true;
+            if (customProps.aiMaterial === undefined) customProps.aiMaterial = 'sunbathing_spot';
+            if (window.TileWeaver.dom && typeof window.TileWeaver.dom.setProjectProfile === 'function') {
+                window.TileWeaver.dom.setProjectProfile('ecological', { silent: true });
+            } else {
+                state.projectProfile = 'ecological';
+            }
+        }
 
         const newObj = {
             id: nextId,
@@ -273,6 +307,7 @@
         syncObjectProperties(newObj);
         activeLayer.objects.push(newObj);
         state.selectedObjectId = newObj.id;
+        state.inspectorTargetMode = 'object';
 
         if (window.TileWeaver.tileProperties) {
             if (typeof window.TileWeaver.tileProperties.ensureInspectorOpen === 'function') {
@@ -313,10 +348,10 @@
                         <i class="ph ph-bounding-box"></i> Transform (${shapeKind})
                     </span>
                     <div class="flex items-center gap-1">
-                        <button id="btn-duplicate-object-sidebar" title="Duplicate Object" class="px-2 py-0.5 bg-blue-950/80 hover:bg-blue-900 border border-blue-600/50 text-blue-300 rounded text-[10px] font-bold transition-colors flex items-center gap-1">
+                        <button type="button" id="btn-duplicate-object-sidebar" title="Duplicate Object" class="px-2 py-0.5 bg-blue-950/80 hover:bg-blue-900 border border-blue-600/50 text-blue-300 rounded text-[10px] font-bold transition-colors flex items-center gap-1">
                             <i class="ph ph-copy"></i> Duplicate
                         </button>
-                        <button id="btn-delete-object-sidebar" title="Delete Object" class="px-2 py-0.5 bg-red-950/80 hover:bg-red-900 border border-red-600/50 text-red-300 rounded text-[10px] font-bold transition-colors flex items-center gap-1">
+                        <button type="button" id="btn-delete-object-sidebar" title="Delete Object" class="px-2 py-0.5 bg-red-950/80 hover:bg-red-900 border border-red-600/50 text-red-300 rounded text-[10px] font-bold transition-colors flex items-center gap-1">
                             <i class="ph ph-trash"></i> Delete
                         </button>
                     </div>
@@ -346,15 +381,15 @@
                     <div class="flex items-center justify-between bg-slate-950 px-2 py-1 rounded border border-slate-800 col-span-2">
                         <label for="obj-input-alignment" class="text-slate-400 font-bold text-[10px]">Origin Align:</label>
                         <select id="obj-input-alignment" class="bg-slate-900 border border-slate-700 text-amber-300 rounded px-1.5 py-0.5 text-xs focus:outline-none focus:border-amber-500">
-                            <option value="bottomleft" ${(!obj.alignment || obj.alignment === 'bottomleft') ? 'selected' : ''}>↘ Bottom-Left (Default)</option>
-                            <option value="bottom" ${obj.alignment === 'bottom' ? 'selected' : ''}>⬇ Bottom-Center</option>
-                            <option value="bottomright" ${obj.alignment === 'bottomright' ? 'selected' : ''}>↙ Bottom-Right</option>
-                            <option value="left" ${obj.alignment === 'left' ? 'selected' : ''}>⬅ Center-Left</option>
+                            <option value="bottomleft" ${(!obj.alignment || obj.alignment === 'bottomleft' || obj.alignment === 'bottom-left') ? 'selected' : ''}>↘ Bottom-Left (Default)</option>
+                            <option value="bottom" ${(obj.alignment === 'bottom' || obj.alignment === 'bottomcenter' || obj.alignment === 'bottom-center') ? 'selected' : ''}>⬇ Bottom-Center</option>
+                            <option value="bottomright" ${(obj.alignment === 'bottomright' || obj.alignment === 'bottom-right') ? 'selected' : ''}>↙ Bottom-Right</option>
+                            <option value="left" ${(obj.alignment === 'left' || obj.alignment === 'center-left') ? 'selected' : ''}>⬅ Center-Left</option>
                             <option value="center" ${obj.alignment === 'center' ? 'selected' : ''}>🎯 Center</option>
-                            <option value="right" ${obj.alignment === 'right' ? 'selected' : ''}>➡ Center-Right</option>
-                            <option value="topleft" ${obj.alignment === 'topleft' ? 'selected' : ''}>↖ Top-Left</option>
-                            <option value="top" ${obj.alignment === 'top' ? 'selected' : ''}>⬆ Top-Center</option>
-                            <option value="topright" ${obj.alignment === 'topright' ? 'selected' : ''}>↗ Top-Right</option>
+                            <option value="right" ${(obj.alignment === 'right' || obj.alignment === 'center-right') ? 'selected' : ''}>➡ Center-Right</option>
+                            <option value="topleft" ${(obj.alignment === 'topleft' || obj.alignment === 'top-left') ? 'selected' : ''}>↖ Top-Left</option>
+                            <option value="top" ${(obj.alignment === 'top' || obj.alignment === 'topcenter' || obj.alignment === 'top-center') ? 'selected' : ''}>⬆ Top-Center</option>
+                            <option value="topright" ${(obj.alignment === 'topright' || obj.alignment === 'top-right') ? 'selected' : ''}>↗ Top-Right</option>
                         </select>
                     </div>
                 </div>
@@ -362,15 +397,15 @@
                 ${obj.text ? `
                 <div class="flex flex-col gap-1.5 pt-2 border-t border-slate-800">
                     <label for="obj-input-text-val" class="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Text Content:</label>
-                    <input type="text" id="obj-input-text-val" value="${obj.text.text || ''}" placeholder="Text label..." class="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-white font-bold">
+                    <input type="text" id="obj-input-text-val" value="${escapeHtml(obj.text.text || '')}" placeholder="Text label..." class="bg-slate-950 border border-slate-700 rounded px-2 py-1 text-xs text-white font-bold">
                     <div class="grid grid-cols-2 gap-2 text-[11px]">
                         <div class="flex items-center justify-between bg-slate-950 px-2 py-1 rounded border border-slate-800">
                             <label for="obj-input-font-size" class="text-slate-400 font-mono">Size:</label>
-                            <input type="number" id="obj-input-font-size" value="${obj.text.pixelsize || 16}" min="6" max="120" class="w-12 bg-slate-900 border border-slate-700 rounded px-1 text-center text-xs text-purple-300 font-mono">
+                            <input type="number" id="obj-input-font-size" value="${Number(obj.text.pixelsize) || 16}" min="6" max="120" class="w-12 bg-slate-900 border border-slate-700 rounded px-1 text-center text-xs text-purple-300 font-mono">
                         </div>
                         <div class="flex items-center justify-between bg-slate-950 px-2 py-1 rounded border border-slate-800">
                             <label for="obj-input-text-color" class="text-slate-400 font-mono">Color:</label>
-                            <input type="color" id="obj-input-text-color" value="${obj.text.color || '#ffffff'}" class="w-8 h-6 bg-slate-900 border border-slate-700 rounded p-0 cursor-pointer">
+                            <input type="color" id="obj-input-text-color" value="${escapeHtml(obj.text.color || '#ffffff')}" class="w-8 h-6 bg-slate-900 border border-slate-700 rounded p-0 cursor-pointer">
                         </div>
                     </div>
                 </div>

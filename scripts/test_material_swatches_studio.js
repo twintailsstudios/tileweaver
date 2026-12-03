@@ -107,7 +107,7 @@ state.tilesets = [{ id: 'ts_test', name: 'Overworld RPG', image: {} }];
 state.autotiles = [
     { id: 'at_grass_dirt', name: 'Grass to Dirt', mode: 'dualgrid', mat1Name: 'Grass', mat2Name: 'Dirt Road', tilesetId: 'ts_test', mapping: { grid_0: { tx: 0, ty: 0 }, grid_15: { tx: 1, ty: 0 } } },
     { id: 'at_grass_water', name: 'Grass to Water', mode: 'dualgrid', mat1Name: 'Grass', mat2Name: 'Water Lake', tilesetId: 'ts_test', mapping: { grid_0: { tx: 0, ty: 0 }, grid_15: { tx: 2, ty: 0 } } },
-    { id: 'at_cliff_highland', name: 'Highland Cliff', isCliff: true, mode: 'cliff_vstretch', mat1Name: 'Highland Rock Cliff', mat2Name: 'Cliff Wall', tilesetId: 'ts_test', mapping: { grid_15: { tx: 3, ty: 0 }, cliff_face_mid: { tx: 3, ty: 1 } } },
+    { id: 'at_cliff_highland', name: 'Highland Cliff', isCliff: true, mode: 'cliff_6x5', mat1Name: 'Highland Rock Cliff', mat2Name: 'Cliff Wall', tilesetId: 'ts_test', mapping: { grid_15: { tx: 3, ty: 0 }, wall_mid_c: { tx: 3, ty: 1 } } },
     { id: 'at_wall_dungeon', name: 'Dungeon Brick Wall', isWall: true, mode: '16tile', mat1Name: 'Dungeon Brick Wall', tilesetId: 'ts_test', mapping: { post: { tx: 4, ty: 0 } } }
 ];
 

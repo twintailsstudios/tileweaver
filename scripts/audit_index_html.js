@@ -34,3 +34,8 @@ console.log('Duplicate IDs:', duplicates.length === 0 ? 'None (0 duplicates)' : 
 console.log('Total Canvases:', canvases.length);
 console.log('Total Script Tags:', scripts.length);
 console.log('Modular App Scripts:', scripts.filter(s => s.startsWith('js/')).length);
+
+if (duplicates.length > 0) {
+    console.error('❌ Duplicate DOM IDs detected in index.html!');
+    process.exit(1);
+}

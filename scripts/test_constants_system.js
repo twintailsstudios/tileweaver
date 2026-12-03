@@ -37,14 +37,13 @@ assert.strictEqual(constants.MAX_HISTORY, 50, 'MAX_HISTORY must equal 50');
 assert.strictEqual(constants.DEFAULT_TILE_SIZE, 32, 'DEFAULT_TILE_SIZE must equal 32');
 assert.strictEqual(constants.DEFAULT_MAP_WIDTH, 30, 'DEFAULT_MAP_WIDTH must equal 30');
 assert.strictEqual(constants.DEFAULT_MAP_HEIGHT, 20, 'DEFAULT_MAP_HEIGHT must equal 20');
-assert.strictEqual(constants.CLIFF_7X5_MATRIX, null, 'CLIFF_7X5_MATRIX must be null for backward compatibility');
 console.log(`  ✔ Engine invariants (APP_VERSION=${expectedPkgVersion}, MAX_HISTORY=50, DEFAULT_TILE_SIZE=32, DEFAULT_MAP=30x20) verified!\n`);
 
 // ▶ TEST 3: Deep Immutability (deepFreeze) Verification
 console.log('▶ TEST 3: Deep Immutability (deepFreeze) Verification');
 assert(Object.isFrozen(constants), 'Top-level constants dictionary must be frozen');
 assert(Object.isFrozen(constants.DUALGRID_6X3_MATRIX), 'DUALGRID_6X3_MATRIX must be frozen');
-assert(Object.isFrozen(constants.CLIFF_7X6_MATRIX), 'CLIFF_7X6_MATRIX must be frozen');
+assert(Object.isFrozen(constants.CLIFF_DIORAMA_6X5_MATRIX), 'CLIFF_DIORAMA_6X5_MATRIX must be frozen');
 assert(Object.isFrozen(constants.WALL_9X3_MATRIX), 'WALL_9X3_MATRIX must be frozen');
 assert(Object.isFrozen(constants.MODE_SLOTS), 'MODE_SLOTS dictionary must be frozen');
 assert(Object.isFrozen(constants.MODE_SLOTS.dualgrid), 'MODE_SLOTS.dualgrid array must be frozen');
@@ -71,14 +70,13 @@ constants.DUALGRID_6X3_MATRIX.forEach((row, rIdx) => {
 assert.strictEqual(constants.DUALGRID_6X3_MATRIX[1][5], null, 'DUALGRID (1,5) must be null reserved slot');
 assert.strictEqual(constants.DUALGRID_6X3_MATRIX[2][5], null, 'DUALGRID (2,5) must be null reserved slot');
 
-// CLIFF_7X6_MATRIX (6 rows, 7 cols)
-assert.strictEqual(constants.CLIFF_7X6_MATRIX.length, 6, 'CLIFF matrix must have 6 rows');
-constants.CLIFF_7X6_MATRIX.forEach((row, rIdx) => {
-    assert.strictEqual(row.length, 7, `CLIFF Row ${rIdx} must have 7 columns`);
+// CLIFF_DIORAMA_6X5_MATRIX (5 rows, 6 cols)
+assert.strictEqual(constants.CLIFF_DIORAMA_6X5_MATRIX.length, 5, 'CLIFF_DIORAMA_6X5_MATRIX must have 5 rows');
+constants.CLIFF_DIORAMA_6X5_MATRIX.forEach((row, rIdx) => {
+    assert.strictEqual(row.length, 6, `CLIFF Row ${rIdx} must have 6 columns`);
 });
-assert.strictEqual(constants.CLIFF_7X6_MATRIX[0][6], null, 'CLIFF (0,6) must be null');
-assert.strictEqual(constants.CLIFF_7X6_MATRIX[1][6], null, 'CLIFF (1,6) must be null');
-assert.strictEqual(constants.CLIFF_7X6_MATRIX[2][6], null, 'CLIFF (2,6) must be null');
+assert.strictEqual(constants.CLIFF_7X6_MATRIX, undefined, 'Legacy CLIFF_7X6_MATRIX must be removed');
+assert.strictEqual(constants.CLIFF_DUALGRID_6X5_MATRIX, undefined, 'CLIFF_DUALGRID_6X5_MATRIX must be removed');
 
 // WALL_9X3_MATRIX (3 rows, 9 cols)
 assert.strictEqual(constants.WALL_9X3_MATRIX.length, 3, 'WALL matrix must have 3 rows');
@@ -90,12 +88,12 @@ constants.WALL_9X3_MATRIX.forEach((row, rIdx) => {
     });
 });
 assert.strictEqual(wallNonNullSlots, 16, 'WALL matrix must contain exactly 16 bitmask slots');
-console.log('  ✔ 2D Sprite sheet layout matrices (6x3 Dual-Grid, 7x6 Cliff, 9x3 Wall) dimensions verified!\n');
+console.log('  ✔ 2D Sprite sheet layout matrices (6x3 Dual-Grid, 6x5 Diorama Cliff, 9x3 Wall) dimensions verified!\n');
 
 // ▶ TEST 5: Autotile Slot Schemas Coverage & Key Schema Integrity
 console.log('▶ TEST 5: Autotile Slot Schemas Coverage & Key Schema Integrity');
 const expectedModes = [
-    'cliff_vstretch',
+    'cliff_6x5',
     'overlay_dualgrid',
     'dualgrid',
     '9slice',
@@ -128,7 +126,7 @@ assert(Object.isFrozen(fallbackSlots), 'Fallback array must be frozen');
 // getMatrix
 assert.strictEqual(constants.getMatrix('dualgrid'), constants.DUALGRID_6X3_MATRIX, 'getMatrix(dualgrid) must return DUALGRID_6X3_MATRIX');
 assert.strictEqual(constants.getMatrix('overlay_dualgrid'), constants.DUALGRID_6X3_MATRIX, 'getMatrix(overlay_dualgrid) must return DUALGRID_6X3_MATRIX');
-assert.strictEqual(constants.getMatrix('cliff_vstretch'), constants.CLIFF_7X6_MATRIX, 'getMatrix(cliff_vstretch) must return CLIFF_7X6_MATRIX');
+assert.strictEqual(constants.getMatrix('cliff_6x5'), constants.CLIFF_DIORAMA_6X5_MATRIX, 'getMatrix(cliff_6x5) must return CLIFF_DIORAMA_6X5_MATRIX');
 assert.strictEqual(constants.getMatrix('wall_9x3'), constants.WALL_9X3_MATRIX, 'getMatrix(wall_9x3) must return WALL_9X3_MATRIX');
 assert.strictEqual(constants.getMatrix('invalid_mode'), null, 'getMatrix on unknown mode must return null');
 

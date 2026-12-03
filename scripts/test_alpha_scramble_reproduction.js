@@ -50,11 +50,10 @@ async function testAlpha() {
       this.readAsText = function() {
         setTimeout(async () => {
           await this.onload({ target: { result: alphaRaw } });
-          resolve();
         }, 10);
       };
     };
-    importMapJSON({ name: 'alpha_map.json' }, () => {});
+    importMapJSON({ name: 'alpha_map.json' }, resolve);
   });
 
   console.log('Imported tilesets count:', state.tilesets.length);
@@ -126,11 +125,10 @@ async function testAlpha() {
       this.readAsText = function() {
         setTimeout(async () => {
           await this.onload({ target: { result: exportedTMJ } });
-          resolve();
         }, 10);
       };
     };
-    importMapJSON({ name: 'test_fix.json' }, () => {});
+    importMapJSON({ name: 'test_fix.json' }, resolve);
   });
 
   console.log('\n--- Re-imported Objects of Interest ---');

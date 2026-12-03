@@ -32,6 +32,18 @@
     let pendingExistingAsset = null;
     let activeChoice = 4; // Default to 4 (Asset Pool) or 1
 
+    function escapeHtml(val) {
+        if (window.TileWeaver.dom && typeof window.TileWeaver.dom.escapeHtml === 'function') {
+            return window.TileWeaver.dom.escapeHtml(val);
+        }
+        return String(val ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
     /**
      * Reads and decodes a single File into memory asynchronously.
      * Scoped cleanup helper nulls event callbacks to prevent V8 closure retention.
@@ -99,8 +111,13 @@
             return;
         }
 
-        const fileList = Array.isArray(files) ? files : (files instanceof FileList ? Array.from(files) : [files]);
-        const validFiles = fileList.filter(f => f && (f.type ? f.type.startsWith('image/') : /\.(png|jpe?g|webp|svg)$/i.test(f.name || '')));
+        const fileList = Array.isArray(files)
+            ? files
+            : ((files && typeof files === 'object' && typeof files.length === 'number') ? Array.from(files) : [files]);
+        const validFiles = fileList.filter(f => f && (
+            (typeof f.type === 'string' && f.type.startsWith('image/')) ||
+            /\.(png|jpe?g|webp|svg|gif|bmp)$/i.test(f.name || '')
+        ));
 
         if (validFiles.length === 0) {
             showMessage("Please select valid image file(s) (.png, .jpg, .webp, .svg).", "error");
@@ -211,12 +228,13 @@
                 pendingLoadedBatch.forEach((item, idx) => {
                     const chip = document.createElement('div');
                     chip.className = "flex items-center gap-1.5 px-2 py-1 bg-slate-800 border border-slate-700 rounded text-slate-200 shrink-0 select-none";
+                    const safeFname = escapeHtml(item.filename);
                     chip.innerHTML = `
                         <div class="w-6 h-6 checkerboard rounded overflow-hidden flex items-center justify-center border border-slate-650 shrink-0">
-                            <img src="${item.dataUrl}" alt="${item.filename}" class="max-w-full max-h-full object-contain pixelated">
+                            <img src="${item.dataUrl}" alt="${safeFname}" class="max-w-full max-h-full object-contain pixelated">
                         </div>
                         <div class="flex flex-col min-w-0">
-                            <span class="text-[10px] font-bold text-white truncate max-w-[90px]">${item.filename}</span>
+                            <span class="text-[10px] font-bold text-white truncate max-w-[90px]">${safeFname}</span>
                             <span class="text-[9px] text-slate-400 font-mono">${item.width}x${item.height}</span>
                         </div>
                     `;
@@ -289,11 +307,18 @@
         const tileSizeInput = document.getElementById('upload-choice-1-tilesize');
         if (tileSizeInput) tileSizeInput.value = state.TILE_SIZE || 32;
 
+        const extrudedChk = document.getElementById('upload-choice-1-extruded');
+        const extrudeDepthSelect = document.getElementById('upload-choice-1-extrude-depth');
+        const initialExtruded = !!options.extruded;
+        const initialDepth = Math.max(1, Math.min(8, parseInt(options.extrudeDepth, 10) || 1));
+        if (extrudeDepthSelect) extrudeDepthSelect.value = String(initialDepth);
+        if (extrudedChk) extrudedChk.checked = initialExtruded;
+
         const marginInput = document.getElementById('upload-choice-1-margin');
-        if (marginInput) marginInput.value = 0;
+        if (marginInput) marginInput.value = initialExtruded ? initialDepth : 0;
 
         const spacingInput = document.getElementById('upload-choice-1-spacing');
-        if (spacingInput) spacingInput.value = 0;
+        if (spacingInput) spacingInput.value = initialExtruded ? (initialDepth * 2) : 0;
 
         // Choice 2: Target Tileset Select
         populateTargetTilesetSelect();
@@ -319,15 +344,23 @@
         if (!select) return;
 
         select.innerHTML = '';
-        if (!state.tilesets || state.tilesets.length === 0) {
-            select.innerHTML = '<option value="" disabled>No existing tilesets found in project</option>';
+        const standardTilesets = [];
+        if (Array.isArray(state.tilesets)) {
+            state.tilesets.forEach((ts, idx) => {
+                if (ts && !ts.isCollection) {
+                    standardTilesets.push({ ts, idx });
+                }
+            });
+        }
+        if (standardTilesets.length === 0) {
+            select.innerHTML = '<option value="" disabled>No standard spritesheet tilesets found in project</option>';
             return;
         }
 
-        state.tilesets.forEach((ts, idx) => {
+        standardTilesets.forEach(({ ts, idx }) => {
             const opt = document.createElement('option');
             opt.value = idx;
-            opt.textContent = `${ts.name} (${ts.isCollection ? 'Collection' : `${ts.columns || '?'} cols`})`;
+            opt.textContent = `${ts.name} (${ts.columns || '?'} cols)`;
             select.appendChild(opt);
         });
 
@@ -448,8 +481,8 @@
         const w = pendingImgElement ? (pendingImgElement.naturalWidth || pendingImgElement.width) : 32;
         const h = pendingImgElement ? (pendingImgElement.naturalHeight || pendingImgElement.height) : 32;
 
-        const cols = Math.max(1, Math.floor(Math.max(0, w - margin) / step));
-        const rows = Math.max(1, Math.floor(Math.max(0, h - margin) / step));
+        const cols = Math.max(1, Math.floor(Math.max(0, w - 2 * margin + spacing) / step));
+        const rows = Math.max(1, Math.floor(Math.max(0, h - 2 * margin + spacing) / step));
         const total = cols * rows;
 
         if (pendingLoadedBatch.length > 1) {
@@ -542,8 +575,8 @@
             const tsId = 'ts_' + (state.tilesetIdCounter++);
             const w = item.width || 32;
             const h = item.height || 32;
-            const cols = Math.max(1, Math.floor(Math.max(0, w - margin) / step));
-            const rows = Math.max(1, Math.floor(Math.max(0, h - margin) / step));
+            const cols = Math.max(1, Math.floor(Math.max(0, w - 2 * margin + spacing) / step));
+            const rows = Math.max(1, Math.floor(Math.max(0, h - 2 * margin + spacing) / step));
 
             const newTileset = {
                 id: tsId,
@@ -609,10 +642,15 @@
 
         // 1. Update target tileset image
         targetTs.image = img;
+        targetTs.isMissing = false;
         targetTs.filename = filename;
         if (!targetTs.isCollection) {
-            targetTs.columns = Math.max(1, Math.floor((newW - (targetTs.margin || 0)) / ((targetTs.tilewidth || state.TILE_SIZE) + (targetTs.spacing || 0))));
-            targetTs.tilecount = targetTs.columns * Math.max(1, Math.floor((newH - (targetTs.margin || 0)) / ((targetTs.tileheight || state.TILE_SIZE) + (targetTs.spacing || 0))));
+            const m = targetTs.margin || 0;
+            const s = targetTs.spacing || 0;
+            const tw = targetTs.tilewidth || state.TILE_SIZE || 32;
+            const th = targetTs.tileheight || state.TILE_SIZE || 32;
+            targetTs.columns = Math.max(1, Math.floor(Math.max(0, newW - 2 * m + s) / (tw + s)));
+            targetTs.tilecount = targetTs.columns * Math.max(1, Math.floor(Math.max(0, newH - 2 * m + s) / (th + s)));
         }
 
         // 2. Update or register corresponding AssetRecord
@@ -640,6 +678,9 @@
 
         if (window.TileWeaver.tilesetManager) {
             window.TileWeaver.tilesetManager.renderTilesetSelect();
+        }
+        if (window.TileWeaver.rendering && typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+            window.TileWeaver.rendering.markAllChunksDirty();
         }
         drawTileset();
         drawMap();
@@ -675,18 +716,27 @@
             const name = item.name;
             const fname = item.filename;
 
-            // Ingest AssetRecord
-            let asset = createNewAssetRecord(
-                name,
-                fname,
-                item.image,
-                item.dataUrl,
-                item.size,
-                item.type,
-                ['prop', 'collection'],
-                [targetColl.id]
-            );
-            addAssetToState(asset);
+            // Reuse existing staged AssetRecord when invoked from Asset Vault, otherwise create new
+            let asset = (pendingExistingAsset && pendingLoadedBatch.length === 1) ? pendingExistingAsset : null;
+            if (!asset) {
+                asset = createNewAssetRecord(
+                    name,
+                    fname,
+                    item.image,
+                    item.dataUrl,
+                    item.size,
+                    item.type,
+                    ['prop', 'collection'],
+                    [targetColl.id]
+                );
+                addAssetToState(asset);
+            } else {
+                if (!Array.isArray(asset.tags)) asset.tags = [];
+                if (!asset.tags.includes('prop')) asset.tags.push('prop');
+                if (!asset.tags.includes('collection')) asset.tags.push('collection');
+                if (!Array.isArray(asset.assignedTilesetIds)) asset.assignedTilesetIds = [];
+                if (!asset.assignedTilesetIds.includes(targetColl.id)) asset.assignedTilesetIds.push(targetColl.id);
+            }
 
             const addedImg = addCollectionImage(targetColl, name, fname, item.image, item.dataUrl, anchor);
             if (addedImg) {
@@ -787,7 +837,9 @@
         if (fileInput) {
             fileInput.addEventListener('change', (e) => {
                 if (e.target.files && e.target.files.length > 0) {
-                    openUploadWizard(e.target.files);
+                    const selectedFiles = Array.from(e.target.files);
+                    e.target.value = '';
+                    openUploadWizard(selectedFiles);
                 }
             });
         }
@@ -798,8 +850,11 @@
             const radio = document.getElementById(`upload-choice-${i}-radio`);
 
             if (card) {
-                card.addEventListener('click', () => {
+                card.addEventListener('click', (e) => {
                     if (pendingLoadedBatch.length > 1 && i === 2) return; // Hot-swap disabled for batch
+                    if (activeChoice === i && e && e.target && typeof e.target.closest === 'function' && e.target.closest('label, input:not([type="radio"]), select, option, textarea')) {
+                        return;
+                    }
                     selectUploadChoice(i);
                 });
             }
@@ -811,10 +866,51 @@
             }
         }
 
-        // Choice 1 dynamic calculation listeners
-        ['upload-choice-1-tilesize', 'upload-choice-1-margin', 'upload-choice-1-spacing'].forEach(id => {
-            document.getElementById(id)?.addEventListener('input', updateGridCalculations);
+        // Choice 1 explicit extruded checkbox & padding depth listeners
+        const applyExtrudedToggleToInputs = () => {
+            const extrudedChk = document.getElementById('upload-choice-1-extruded');
+            const depthSel = document.getElementById('upload-choice-1-extrude-depth');
+            const marginInput = document.getElementById('upload-choice-1-margin');
+            const spacingInput = document.getElementById('upload-choice-1-spacing');
+            const depth = Math.max(1, Math.min(8, parseInt(depthSel?.value, 10) || 1));
+            if (extrudedChk && extrudedChk.checked) {
+                if (marginInput) marginInput.value = depth;
+                if (spacingInput) spacingInput.value = depth * 2;
+            } else {
+                if (marginInput) marginInput.value = 0;
+                if (spacingInput) spacingInput.value = 0;
+            }
+            updateGridCalculations();
+        };
+
+        document.getElementById('upload-choice-1-extruded')?.addEventListener('change', applyExtrudedToggleToInputs);
+        document.getElementById('upload-choice-1-extrude-depth')?.addEventListener('change', () => {
+            const extrudedChk = document.getElementById('upload-choice-1-extruded');
+            if (extrudedChk && extrudedChk.checked) {
+                applyExtrudedToggleToInputs();
+            }
         });
+
+        // Choice 1 dynamic calculation listeners (keep checkbox synced with manual margin/spacing edits)
+        const syncExtrudedCheckboxFromManualInputs = () => {
+            const extrudedChk = document.getElementById('upload-choice-1-extruded');
+            const depthSel = document.getElementById('upload-choice-1-extrude-depth');
+            const mVal = parseInt(document.getElementById('upload-choice-1-margin')?.value, 10) || 0;
+            const sVal = parseInt(document.getElementById('upload-choice-1-spacing')?.value, 10) || 0;
+            if (extrudedChk) {
+                if (mVal >= 1 && mVal <= 4 && sVal === mVal * 2) {
+                    extrudedChk.checked = true;
+                    if (depthSel) depthSel.value = String(mVal);
+                } else {
+                    extrudedChk.checked = false;
+                }
+            }
+            updateGridCalculations();
+        };
+
+        document.getElementById('upload-choice-1-tilesize')?.addEventListener('input', updateGridCalculations);
+        document.getElementById('upload-choice-1-margin')?.addEventListener('input', syncExtrudedCheckboxFromManualInputs);
+        document.getElementById('upload-choice-1-spacing')?.addEventListener('input', syncExtrudedCheckboxFromManualInputs);
 
         // Backdrop click to close
         document.getElementById('modal-upload-wizard')?.addEventListener('click', (e) => {

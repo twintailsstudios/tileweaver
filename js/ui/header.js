@@ -26,13 +26,14 @@
     function initHeaderUI() {
         const { state } = window.TileWeaver.stateModule || {};
         const { pushHistoryState, undo, redo } = window.TileWeaver.history || {};
-        const { resizeCanvases, drawMap } = window.TileWeaver.rendering || {};
+        const { resizeCanvases, drawMap, markAllChunksDirty } = window.TileWeaver.rendering || {};
         const {
             exportNativeJSON,
             exportTiledTMJ,
             exportPreExpandedTMJ,
             exportPNG,
-            exportPackedAtlas
+            exportPackedAtlas,
+            exportPhaserPlugin
         } = window.TileWeaver.exportImport || {};
 
         if (!state) return;
@@ -41,6 +42,11 @@
         // 1. MAP DIMENSIONS RESIZE HANDLER & 2D MATRIX RESHAPING
         // =========================================================================
         const btnResize = document.getElementById('btn-resize-map');
+        if (btnResize && btnResize._twHeaderBound) {
+            updateHeaderVersion();
+            return;
+        }
+        if (btnResize) btnResize._twHeaderBound = true;
         const inputW = document.getElementById('map-width-input');
         const inputH = document.getElementById('map-height-input');
 
@@ -109,6 +115,24 @@
                             }
                         }
                         layer.terrainVertices = newVerts;
+
+                        // 2b. Reshape 2.5D Elevation corner vertices [(newH + 1)][(newW + 1)]
+                        const newElevVerts = new Array(newH + 1);
+                        for (let y = 0; y <= newH; y++) {
+                            if (y <= oldH && Array.isArray(layer.elevationVertices) && Array.isArray(layer.elevationVertices[y])) {
+                                const existingERow = layer.elevationVertices[y];
+                                if (newW <= oldW) {
+                                    newElevVerts[y] = existingERow.slice(0, newW + 1);
+                                } else {
+                                    const eRow = existingERow.slice(0, oldW + 1);
+                                    while (eRow.length <= newW) eRow.push(0);
+                                    newElevVerts[y] = eRow;
+                                }
+                            } else {
+                                newElevVerts[y] = new Array(newW + 1).fill(0);
+                            }
+                        }
+                        layer.elevationVertices = newElevVerts;
                     });
 
                     // 3. Reshape Passability and Region 2D grids [newH][newW]
@@ -144,15 +168,40 @@
                     state.passabilityGrid = newPass;
                     state.regionGrid = newReg;
 
-                    // Update master world bounds
+                    // Update master world bounds & revision counters
                     state.mapWidth = newW;
                     state.mapHeight = newH;
+                    state.terrainVerticesRevision = (state.terrainVerticesRevision || 0) + 1;
+                    state.elevationVerticesRevision = (state.elevationVerticesRevision || 0) + 1;
+                    state.structureRevision = (state.structureRevision || 0) + 1;
+                    state.isDirty = true;
+
+                    // Re-evaluate 2.5D cliff overlays across resized layers while preserving upper-layer `null` transparency
+                    const cliffElev = window.TileWeaver.cliffElevation;
+                    if (cliffElev && typeof cliffElev.refreshLayerElevationCells === 'function') {
+                        (state.mapLayers || []).forEach((layer, lIdx) => {
+                            if (!layer || layer.type === 'objectgroup') return;
+                            const hasElev = Boolean(cliffElev.layerHasElevationData && cliffElev.layerHasElevationData(layer));
+                            if (!hasElev) return;
+                            cliffElev.refreshLayerElevationCells(layer, lIdx);
+                        });
+                    }
 
                     // Re-adjust canvas pixel buffers and composite 60 FPS viewport
+                    if (markAllChunksDirty) markAllChunksDirty();
                     if (resizeCanvases) resizeCanvases();
                     if (drawMap) drawMap();
                 }
             });
+
+            const onDimKeydown = (e) => {
+                if (e && e.key === 'Enter') {
+                    e.preventDefault();
+                    btnResize.click();
+                }
+            };
+            if (inputW) inputW.addEventListener('keydown', onDimKeydown);
+            if (inputH) inputH.addEventListener('keydown', onDimKeydown);
         }
 
         // =========================================================================
@@ -185,7 +234,7 @@
         });
 
         // =========================================================================
-        // 4. EXPORT DROPDOWN MENU & ACTION ROUTING
+        // 4. EXPORT DROPDOWN MENU, PHASER PLUGIN & PROJECT PROFILE ROUTING
         // =========================================================================
         const exportBtn = document.getElementById('btn-export-menu');
         const exportDropdown = document.getElementById('export-dropdown');
@@ -195,6 +244,11 @@
                 exportDropdown.classList.toggle('hidden');
             });
             window.addEventListener('click', () => exportDropdown.classList.add('hidden'));
+            window.addEventListener('keydown', (e) => {
+                if (e && e.key === 'Escape') {
+                    exportDropdown.classList.add('hidden');
+                }
+            });
         }
 
         if (exportNativeJSON) {
@@ -205,6 +259,9 @@
         }
         if (exportPreExpandedTMJ) {
             document.getElementById('btn-export-preexpanded-tmj')?.addEventListener('click', () => exportPreExpandedTMJ("map_phaser_preexpanded.json"));
+        }
+        if (exportPhaserPlugin) {
+            document.getElementById('btn-export-phaser-plugin')?.addEventListener('click', () => exportPhaserPlugin());
         }
         if (exportPackedAtlas) {
             document.getElementById('btn-export-atlas')?.addEventListener('click', () => exportPackedAtlas());
@@ -218,11 +275,32 @@
             }
         });
 
+        const profileSelect = document.getElementById('select-project-profile');
+        if (profileSelect) {
+            profileSelect.addEventListener('change', (e) => {
+                const nextProfile = e && e.target ? e.target.value : 'standard';
+                if (window.TileWeaver.dom && typeof window.TileWeaver.dom.setProjectProfile === 'function') {
+                    window.TileWeaver.dom.setProjectProfile(nextProfile);
+                } else {
+                    state.projectProfile = nextProfile === 'ecological' ? 'ecological' : 'standard';
+                }
+                if (window.TileWeaver.toast && typeof window.TileWeaver.toast.showMessage === 'function') {
+                    window.TileWeaver.toast.showMessage(
+                        state.projectProfile === 'ecological'
+                            ? 'Project schema switched to Ecological AI (NPC AI Material metadata shown).'
+                            : 'Project schema switched to Standard RPG.',
+                        'info'
+                    );
+                }
+            });
+        }
+
         // =========================================================================
         // 5. ASSET MANAGER NAVIGATION & GLOBAL SHORTCUT (Ctrl+Shift+A)
         // =========================================================================
         const btnAssets = document.getElementById('btn-open-asset-manager');
-        if (btnAssets) {
+        if (btnAssets && !btnAssets._twAssetBtnBound) {
+            btnAssets._twAssetBtnBound = true;
             btnAssets.addEventListener('click', () => {
                 if (window.TileWeaver.assetManager && window.TileWeaver.assetManager.openAssetManager) {
                     window.TileWeaver.assetManager.openAssetManager();
@@ -246,12 +324,22 @@
         });
 
         // =========================================================================
-        // 6. GLOBAL DRAG-AND-DROP CATCHMENT FOR IMAGE INGESTION
+        // 6. GLOBAL DRAG-AND-DROP CATCHMENT FOR IMAGE & MAP JSON INGESTION
         // =========================================================================
         const dropOverlay = document.getElementById('global-drag-drop-overlay');
         let dragCounter = 0;
 
+        const isDedicatedDropModalOpen = () => {
+            const ids = ['modal-import-map', 'modal-add-tileset', 'modal-asset-manager'];
+            for (let i = 0; i < ids.length; i++) {
+                const el = document.getElementById(ids[i]);
+                if (el && el.classList && !el.classList.contains('hidden')) return true;
+            }
+            return false;
+        };
+
         window.addEventListener('dragenter', (e) => {
+            if (isDedicatedDropModalOpen()) return;
             if (e.dataTransfer && e.dataTransfer.types && Array.from(e.dataTransfer.types).includes('Files')) {
                 e.preventDefault();
                 dragCounter++;
@@ -260,6 +348,7 @@
         });
 
         window.addEventListener('dragover', (e) => {
+            if (isDedicatedDropModalOpen()) return;
             if (e.dataTransfer && e.dataTransfer.types && Array.from(e.dataTransfer.types).includes('Files')) {
                 e.preventDefault();
                 e.dataTransfer.dropEffect = 'copy';
@@ -267,6 +356,7 @@
         });
 
         window.addEventListener('dragleave', (e) => {
+            if (isDedicatedDropModalOpen()) return;
             e.preventDefault();
             dragCounter = Math.max(0, dragCounter - 1);
             if (dragCounter === 0 && dropOverlay) {
@@ -275,15 +365,29 @@
         });
 
         window.addEventListener('drop', (e) => {
-            e.preventDefault();
             dragCounter = 0;
             if (dropOverlay) dropOverlay.classList.add('hidden');
+            if (isDedicatedDropModalOpen()) return;
+            e.preventDefault();
 
             if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                const files = Array.from(e.dataTransfer.files).filter(f => f.type && f.type.startsWith('image/'));
-                if (files.length > 0) {
+                const allFiles = Array.from(e.dataTransfer.files);
+                const jsonFile = allFiles.find(f => {
+                    const name = (f.name || '').toLowerCase();
+                    return name.endsWith('.json') || name.endsWith('.tmj') || f.type === 'application/json';
+                });
+                if (jsonFile && window.TileWeaver.importWizard && typeof window.TileWeaver.importWizard.openImportWizard === 'function') {
+                    window.TileWeaver.importWizard.openImportWizard(jsonFile);
+                    return;
+                }
+
+                const imageFiles = allFiles.filter(f => f && (
+                    (typeof f.type === 'string' && f.type.startsWith('image/')) ||
+                    /\.(png|jpe?g|webp|svg|gif|bmp)$/i.test(f.name || '')
+                ));
+                if (imageFiles.length > 0) {
                     if (window.TileWeaver.uploadWizard && window.TileWeaver.uploadWizard.openUploadWizard) {
-                        window.TileWeaver.uploadWizard.openUploadWizard(files);
+                        window.TileWeaver.uploadWizard.openUploadWizard(imageFiles);
                     }
                 }
             }

@@ -1,11 +1,17 @@
 /**
  * @fileoverview TileWeaver - Live Contextual Tile & Object Properties Right Side Panel Module
  * @subsystem Modals, Wizards & Material Studio / Live Properties Inspector
+ * @archetype Polymorphic-InspectorController
+ * @tickBudget <= 0.2ms off-tick DOM & 64x64 preview canvas updates per inspection event
+ * @spatialAOI Active selected Grid Tile, Collection Template, or Object Group entity
+ * @databaseResilience N/A (Client-side browser & headless Node editor state)
+ * @memoryGC Frozen `COLLECTION_META_KEYS` and `TILE_KNOWN_KEYS` Sets eliminate per-inspection allocations
+ * @authors TastyTails & TileWeaver Engineering
  * @frameBudget Off-tick DOM & Canvas updates (< 0.2ms per inspection event)
  * @coordinateSpace ScreenPX -> GridCell(col, row) -> SourcePixel(srcX, srcY) -> MiniPreview(64x64px)
- * @stateInvariants Single-source-of-truth in window.TileWeaver.state; synchronous object & tileset properties sync
+ * @stateInvariants Single-source-of-truth in window.TileWeaver.state; synchronous object & tileset properties sync (including ecological aiMaterial)
  * @historyTracked UI state changes integrated with history snapshots; non-destructive custom properties CRUD
- * @exportCompatibility Native JSON v3.3 specification & Tiled TMJ 1.10+ typed property arrays
+ * @exportCompatibility Native JSON v3.3 specification, Tiled TMJ 1.10+ typed property arrays, and NPC_Alpha WorldMap.fromTiledJSON
  * ---------------------------------------------------------------------------------------------------------------
  * Provides a live, real-time, non-modal inspector side panel for tile & object attributes:
  * 1. Live 64x64 pixel-art tile preview (`#live-prop-preview-canvas`).
@@ -28,6 +34,31 @@
     let activePropCol = 0;
     let activePropRow = 0;
     let activeImageIndex = 0;
+    let lastInspectedObjectId = null;
+    let lastPropHistoryKey = null;
+    let lastPropHistoryTime = 0;
+
+    function escapeHtml(val) {
+        if (window.TileWeaver.dom && typeof window.TileWeaver.dom.escapeHtml === 'function') {
+            return window.TileWeaver.dom.escapeHtml(val);
+        }
+        return String(val ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function recordCoalescedPropertyHistory(refKey) {
+        if (!window.TileWeaver.history || typeof window.TileWeaver.history.pushHistoryState !== 'function') return;
+        const now = Date.now();
+        if (refKey !== lastPropHistoryKey || (now - lastPropHistoryTime) > 1200) {
+            window.TileWeaver.history.pushHistoryState();
+            lastPropHistoryKey = refKey;
+            lastPropHistoryTime = now;
+        }
+    }
 
     /**
      * Static Set of reserved collection item metadata keys excluded from custom attributes table.
@@ -35,7 +66,7 @@
      * @constant {Readonly<Set<string>>}
      */
     const COLLECTION_META_KEYS = Object.freeze(new Set([
-        'imageId', 'name', 'anchor', '__imageData', 'filename', 'imagePath', 'type', 'class', 'custom'
+        'imageId', 'name', 'anchor', '__imageData', 'filename', 'imagePath', 'type', 'class', 'aiMaterial', 'custom'
     ]));
 
     /**
@@ -44,12 +75,12 @@
      * @constant {Readonly<Set<string>>}
      */
     const TILE_KNOWN_KEYS = Object.freeze(new Set([
-        'name', 'terrainType', 'passable', 'speedMult', 'isLadder', 'isDamage', 'isBush', 'custom'
+        'name', 'terrainType', 'passable', 'speedMult', 'isLadder', 'isDamage', 'isBush', 'aiMaterial', 'custom'
     ]));
 
     /**
      * Returns a fresh default tile properties object.
-     * @returns {{name: string, terrainType: string, passable: string, speedMult: number, isLadder: boolean, isDamage: boolean, isBush: boolean, custom: Object}}
+     * @returns {{name: string, terrainType: string, passable: string, speedMult: number, isLadder: boolean, isDamage: boolean, isBush: boolean, aiMaterial: string, custom: Object}}
      */
     function getDefaultTileProperties() {
         return {
@@ -60,6 +91,7 @@
             isLadder: false,
             isDamage: false,
             isBush: false,
+            aiMaterial: '',
             custom: {}
         };
     }
@@ -72,9 +104,16 @@
      */
     function getActivePropRef() {
         const activeLayer = state.mapLayers[state.activeLayerIndex];
+
+        if (state.selectedObjectId && state.selectedObjectId !== lastInspectedObjectId) {
+            lastInspectedObjectId = state.selectedObjectId;
+            state.inspectorTargetMode = 'object';
+        } else if (!state.selectedObjectId) {
+            lastInspectedObjectId = null;
+        }
         
-        // 1. Placed Scene Object Target
-        if (activeLayer && activeLayer.type === 'objectgroup' && state.selectedObjectId && activeLayer.objects && activeLayer.objects.length > 0) {
+        // 1. Placed Scene Object Target (unless user explicitly clicked a palette tile to inspect)
+        if (state.inspectorTargetMode !== 'tile' && activeLayer && activeLayer.type === 'objectgroup' && state.selectedObjectId && activeLayer.objects && activeLayer.objects.length > 0) {
             const obj = activeLayer.objects.find(o => o.id === state.selectedObjectId);
             if (obj) {
                 if (!obj.custom) obj.custom = {};
@@ -92,6 +131,7 @@
                     props: {
                         name: obj.name || '',
                         type: obj.type || obj.class || '',
+                        aiMaterial: obj.aiMaterial || obj.custom.aiMaterial || '',
                         custom: obj.custom
                     },
                     key: 'obj_' + obj.id
@@ -126,6 +166,7 @@
                     name: imgObj.name || p.name || '',
                     type: imgObj.type || p.type || p.class || '',
                     anchor: imgObj.anchor || 'bottom-center',
+                    aiMaterial: imgObj.aiMaterial || p.aiMaterial || p.custom.aiMaterial || '',
                     custom: p.custom
                 },
                 key: imgObj.id
@@ -142,6 +183,9 @@
             }
 
             if (!p.custom) p.custom = {};
+            if (p.aiMaterial === undefined) {
+                p.aiMaterial = (p.custom && typeof p.custom.aiMaterial === 'string') ? p.custom.aiMaterial : '';
+            }
 
             // OPTIMIZATION: Use frozen TILE_KNOWN_KEYS constant instead of allocating a Set per call
             Object.keys(p).forEach(k => {
@@ -287,7 +331,7 @@
         });
 
         // Form change listeners
-        ['live-prop-name', 'live-prop-object-type', 'live-prop-terrain-type', 'live-prop-speed-mult', 'live-prop-chk-ladder', 'live-prop-chk-damage', 'live-prop-chk-bush'].forEach(id => {
+        ['live-prop-name', 'live-prop-object-type', 'live-prop-ai-material', 'live-prop-terrain-type', 'live-prop-speed-mult', 'live-prop-chk-ladder', 'live-prop-chk-damage', 'live-prop-chk-bush'].forEach(id => {
             document.getElementById(id)?.addEventListener('input', saveCurrentTileProperties);
             document.getElementById(id)?.addEventListener('change', saveCurrentTileProperties);
         });
@@ -308,12 +352,13 @@
             const ref = getActivePropRef();
             if (!ref) return;
 
+            recordCoalescedPropertyHistory('add_prop_' + ref.key + '_' + Date.now());
             if (!ref.props.custom) ref.props.custom = {};
             const custom = ref.props.custom;
             const propCount = Object.keys(custom).length + 1;
             custom[`property_${propCount}`] = 'value';
 
-            saveCurrentTileProperties();
+            saveCurrentTileProperties(true);
             renderCustomPropsRows(custom);
         });
     }
@@ -325,8 +370,9 @@
     function setPassableState(mode) {
         const ref = getActivePropRef();
         if (!ref || ref.isObject || ref.isObjectTemplate) return;
+        recordCoalescedPropertyHistory('pass_' + ref.key + '_' + Date.now());
         ref.props.passable = mode;
-        saveCurrentTileProperties();
+        saveCurrentTileProperties(true);
         updatePassabilityPills(mode);
     }
 
@@ -362,6 +408,9 @@
      * @param {number} [row] - Selected tile row
      */
     function updateLiveTilePropertiesPanel(col, row) {
+        if (col !== undefined || row !== undefined) {
+            state.inspectorTargetMode = 'tile';
+        }
         const ts = state.tilesets[state.activeTilesetIndex];
         if (ts && ts.isCollection && ts.images && ts.images.length > 0) {
             const idx = ts.images.findIndex(img => img.id === ts.activeImageId);
@@ -632,6 +681,7 @@
 
         setVal('live-prop-name', props.name || '');
         setVal('live-prop-object-type', props.type || '');
+        setVal('live-prop-ai-material', props.aiMaterial || '');
 
         if (!ref.isPlacedObject && !ref.isObjectTemplate) {
             setVal('live-prop-terrain-type', props.terrainType || 'Meadow');
@@ -649,20 +699,34 @@
      * Saves current form inputs into active tileset or object's property storage.
      * Synchronizes `obj.properties` array for Tiled TMJ export compatibility.
      */
-    function saveCurrentTileProperties() {
+    function saveCurrentTileProperties(skipHistory = false) {
         const ts = state.tilesets[state.activeTilesetIndex];
         const ref = getActivePropRef();
         if (!ref) return;
+
+        if (!skipHistory) {
+            recordCoalescedPropertyHistory('edit_' + ref.key);
+        }
 
         const getVal = (id) => document.getElementById(id)?.value;
         const getChk = (id) => document.getElementById(id)?.checked;
 
         const newName = getVal('live-prop-name') || '';
+        const aiMatEl = document.getElementById('live-prop-ai-material');
 
         if (ref.isPlacedObject && ref.obj) {
             ref.obj.name = newName;
             ref.obj.type = getVal('live-prop-object-type') || '';
             ref.obj.custom = ref.props.custom || {};
+            if (aiMatEl) {
+                const newAiMat = aiMatEl.value || '';
+                if (newAiMat) {
+                    ref.obj.custom.aiMaterial = newAiMat;
+                } else {
+                    delete ref.obj.custom.aiMaterial;
+                    delete ref.obj.aiMaterial;
+                }
+            }
             ref.obj.properties = Object.entries(ref.obj.custom).map(([name, value]) => ({
                 name,
                 type: typeof value === 'number' ? (Number.isInteger(value) ? 'int' : 'float') : typeof value === 'boolean' ? 'bool' : 'string',
@@ -676,6 +740,16 @@
             ref.imgObj.tileProperties.name = newName;
             ref.imgObj.tileProperties.type = ref.imgObj.type;
             ref.imgObj.tileProperties.custom = ref.props.custom || {};
+            if (aiMatEl) {
+                const newAiMat = aiMatEl.value || '';
+                if (newAiMat) {
+                    ref.imgObj.tileProperties.aiMaterial = newAiMat;
+                    delete ref.imgObj.tileProperties.custom.aiMaterial;
+                } else {
+                    delete ref.imgObj.tileProperties.aiMaterial;
+                    delete ref.imgObj.tileProperties.custom.aiMaterial;
+                }
+            }
             if (ts) {
                 if (!ts.tileProperties) ts.tileProperties = {};
                 ts.tileProperties[ref.key] = ref.imgObj.tileProperties;
@@ -691,6 +765,9 @@
             props.isLadder = !!getChk('live-prop-chk-ladder');
             props.isDamage = !!getChk('live-prop-chk-damage');
             props.isBush = !!getChk('live-prop-chk-bush');
+            if (aiMatEl) {
+                props.aiMaterial = aiMatEl.value || '';
+            }
 
             if (!ts.tileProperties) ts.tileProperties = {};
             ts.tileProperties[ref.key] = props;
@@ -716,11 +793,13 @@
         keys.forEach(k => {
             const row = document.createElement('div');
             row.className = "flex items-center gap-1.5 text-xs bg-slate-950 p-1 rounded border border-slate-800";
+            const safeKey = escapeHtml(k);
+            const safeVal = escapeHtml(customObj[k]);
             row.innerHTML = `
-                <input type="text" value="${k}" class="key-input flex-1 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-xs text-white font-mono focus:outline-none">
+                <input type="text" value="${safeKey}" class="key-input flex-1 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-xs text-white font-mono focus:outline-none">
                 <span class="text-slate-500">:</span>
-                <input type="text" value="${customObj[k]}" class="val-input flex-1 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-xs text-indigo-300 font-mono focus:outline-none">
-                <button class="btn-del-prop p-1 text-slate-400 hover:text-red-400 transition-colors"><i class="ph ph-x"></i></button>
+                <input type="text" value="${safeVal}" class="val-input flex-1 bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-xs text-indigo-300 font-mono focus:outline-none">
+                <button type="button" class="btn-del-prop p-1 text-slate-400 hover:text-red-400 transition-colors"><i class="ph ph-x"></i></button>
             `;
 
             const keyInput = row.querySelector('.key-input');
@@ -729,15 +808,17 @@
             keyInput.addEventListener('change', (e) => {
                 const newKey = e.target.value.trim();
                 if (newKey && newKey !== k) {
+                    recordCoalescedPropertyHistory('rename_prop_' + k + '_' + Date.now());
                     const val = customObj[k];
                     delete customObj[k];
                     customObj[newKey] = val;
-                    saveCurrentTileProperties();
+                    saveCurrentTileProperties(true);
                     renderCustomPropsRows(customObj);
                 }
             });
 
             valInput.addEventListener('change', (e) => {
+                recordCoalescedPropertyHistory('val_prop_' + k);
                 let val = e.target.value;
                 if (!isNaN(val) && val.trim() !== '') {
                     val = Number(val);
@@ -747,12 +828,13 @@
                     val = false;
                 }
                 customObj[k] = val;
-                saveCurrentTileProperties();
+                saveCurrentTileProperties(true);
             });
 
             row.querySelector('.btn-del-prop').addEventListener('click', () => {
+                recordCoalescedPropertyHistory('del_prop_' + k + '_' + Date.now());
                 delete customObj[k];
-                saveCurrentTileProperties();
+                saveCurrentTileProperties(true);
                 renderCustomPropsRows(customObj);
             });
 

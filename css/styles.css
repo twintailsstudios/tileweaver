@@ -60,6 +60,27 @@ body {
 canvas {
     display: block;
     image-rendering: pixelated; /* Essential for pixel-art level editors */
+    image-rendering: crisp-edges;
+}
+
+#canvas-wrapper {
+    flex-shrink: 0;
+}
+
+.pixelated,
+.image-pixelated {
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+}
+
+/* Keyboard Accessibility Focus Ring */
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+    outline: 2px solid #38bdf8;
+    outline-offset: 1px;
 }
 
 /* ==========================================================================
@@ -110,11 +131,11 @@ canvas {
 .cliff-anatomical-badge {
     padding: 2px 6px;
     border-radius: 4px;
-    font-size: 9px;
+    font-size: 10px;
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.05em;
-    shrink: 0;
+    flex-shrink: 0;
 }
 .tier-badge-top {
     background-color: rgba(217, 119, 6, 0.25);
@@ -149,10 +170,11 @@ canvas {
    6. Global Toast Notification Box Animations
    ========================================================================== */
 #message-box {
-    transition: opacity 0.25s ease, transform 0.25s ease;
-    transform: translateY(-20px);
+    transition: opacity 0.22s ease, transform 0.22s ease;
+    transform: translateY(12px);
     opacity: 0;
     pointer-events: none;
+    z-index: 80;
 }
 #message-box.show {
     transform: translateY(0);
@@ -442,14 +464,28 @@ canvas {
     color: #94a3b8;
 }
 
-/* Material Wizard Header Active Glow Rings */
+/* Material Wizard Header Dynamic Color Cards & Active Glow Rings */
+#material-card-base {
+    border-color: color-mix(in srgb, var(--mat1-color, #10b981) 60%, #1e293b);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mat1-color, #10b981) 20%, transparent);
+}
+#material-card-overlay {
+    border-color: color-mix(in srgb, var(--mat2-color, #f59e0b) 60%, #1e293b);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--mat2-color, #f59e0b) 20%, transparent);
+}
+#btn-terrain-swatch-mat1 {
+    border-color: color-mix(in srgb, var(--mat1-color, #10b981) 65%, #334155);
+}
+#btn-terrain-swatch-mat2 {
+    border-color: color-mix(in srgb, var(--mat2-color, #f59e0b) 65%, #334155);
+}
 .mat1-card-active {
     border-color: var(--mat1-color, #10b981) !important;
-    box-shadow: 0 0 0 2px var(--mat1-color, #10b981), 0 4px 14px var(--mat1-color, #10b981) !important;
+    box-shadow: 0 0 0 2px var(--mat1-color, #10b981), 0 4px 14px color-mix(in srgb, var(--mat1-color, #10b981) 45%, transparent) !important;
 }
 .mat2-card-active {
     border-color: var(--mat2-color, #f59e0b) !important;
-    box-shadow: 0 0 0 2px var(--mat2-color, #f59e0b), 0 4px 14px var(--mat2-color, #f59e0b) !important;
+    box-shadow: 0 0 0 2px var(--mat2-color, #f59e0b), 0 4px 14px color-mix(in srgb, var(--mat2-color, #f59e0b) 45%, transparent) !important;
 }
 .mat3-card-active {
     border-color: #a855f7 !important;
@@ -473,7 +509,7 @@ canvas {
     text-transform: uppercase;
     letter-spacing: 0.05em;
     display: flex;
-    items-center: center;
+    align-items: center;
     gap: 0.375rem;
 }
 .tier-header-mid {
@@ -483,7 +519,7 @@ canvas {
     text-transform: uppercase;
     letter-spacing: 0.05em;
     display: flex;
-    items-center: center;
+    align-items: center;
     gap: 0.375rem;
 }
 .tier-header-base {
@@ -493,7 +529,7 @@ canvas {
     text-transform: uppercase;
     letter-spacing: 0.05em;
     display: flex;
-    items-center: center;
+    align-items: center;
     gap: 0.375rem;
 }
 
@@ -544,9 +580,31 @@ canvas {
 .sidebar-collapsed {
     width: 3.5rem !important; /* 56px collapsed width */
     min-width: 3.5rem !important;
+    max-width: 3.5rem !important;
+    overflow-x: hidden !important;
+}
+.sidebar-collapsed > div {
+    padding-left: 0.375rem !important;
+    padding-right: 0.375rem !important;
 }
 .sidebar-collapsed .hide-on-collapse {
     display: none !important;
+}
+.sidebar-collapsed #tool-group-draw,
+.sidebar-collapsed #tool-group-shape,
+.sidebar-collapsed #tool-group-object,
+.sidebar-collapsed #tool-group-world {
+    grid-template-columns: minmax(0, 1fr) !important;
+    gap: 0.25rem !important;
+}
+.sidebar-collapsed #tool-group-draw > button,
+.sidebar-collapsed #tool-group-shape > button,
+.sidebar-collapsed #tool-group-object > button,
+.sidebar-collapsed #tool-group-world > button {
+    grid-column: span 1 / span 1 !important;
+    justify-content: center !important;
+    padding-left: 0.25rem !important;
+    padding-right: 0.25rem !important;
 }
 
 /* ==========================================================================
@@ -570,10 +628,11 @@ canvas {
 
 /* ==========================================================================
    12. Tileset Pop-Out Window & Bottom Dock Styles
+   Z-Index Stack: Bottom Dock (30) < Pop-Out (40) < Modals (50) < Confirm (60) < Drag Overlay (70) < Toast (80)
    ========================================================================== */
 .tileset-popout-window {
     position: fixed;
-    z-index: 50;
+    z-index: 40;
     background-color: rgba(15, 23, 42, 0.95);
     backdrop-filter: blur(12px);
     border: 1px solid rgba(51, 65, 85, 0.9);
@@ -605,6 +664,18 @@ canvas {
     display: flex;
     flex-direction: column;
     transition: height 0.15s ease-out;
+}
+
+.tileset-bottom-dock.dock-collapsed {
+    height: 38px !important;
+    min-height: 38px !important;
+    max-height: 38px !important;
+    overflow: hidden !important;
+}
+
+.tileset-bottom-dock.dock-collapsed #dock-resizer,
+.tileset-bottom-dock.dock-collapsed #dock-tileset-container {
+    display: none !important;
 }
 
 .dock-resizer {
@@ -708,6 +779,14 @@ canvas {
     transform: translateX(2px);
 }
 
+.bg-slate-650 {
+    background-color: #475569;
+}
+
+.border-slate-650 {
+    border-color: #475569;
+}
+
 .bg-slate-750 {
     background-color: #243248;
 }
@@ -738,5 +817,17 @@ canvas {
 
 .custom-scrollbar::-webkit-scrollbar-thumb:hover {
     background: rgba(100, 116, 139, 1);
+}
+
+/* Ensure .hidden overrides custom component display rules without suppressing Tailwind responsive sm:/md:/xl:/2xl: utilities */
+.tileset-popout-window.hidden,
+.tileset-bottom-dock.hidden,
+.right-inspector-panel.hidden,
+.viewport-hud-stack.hidden,
+.swatch-ribbon.hidden,
+.swatch-card-v2.hidden,
+.swatch-card-compact.hidden,
+.swatch-chip.hidden {
+    display: none !important;
 }
 

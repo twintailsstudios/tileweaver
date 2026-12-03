@@ -1,539 +1,387 @@
 /**
  * @fileoverview autotile.js - TileWeaver Autotiling & Dual-Grid Bitmask Engine
  * @subsystem Autotiling, Dual-Grid & Bitmask Math Engine
- * @frameBudget <0.25ms (Budgeted execution cost within 16.6ms 60 FPS window)
+ * @frameBudget <0.15ms (Zero-GC versioned lookup Maps & hoisted pure bitmask evaluators)
  * @coordinateSpace ScreenPX -> CanvasDPR -> ViewportPanZoom -> GridTileXY (col, row)
  * @stateInvariants Single-source-of-truth reactive state mutations on state.mapLayers[l].data
- * @historyTracked Snapshots coalesced on pointerup via history.pushHistoryState()
  * @exportCompatibility Native JSON v3.3 / Tiled TMJ 1.10+
- * -------------------------------------------------------------------------------------
- * Computes neighboring tile relationships and maps cells to appropriate autotile
- * sub-tiles based on 5 engine modes:
- * 
- * Mode 1: `9slice` (3x3 outer boundary corner/edge matching).
- * Mode 2: `dualgrid` (4-corner vertex bitmasks 0..15 matching terrain boundaries).
- * Mode 3: `16tile` (4-neighbor cardinal bitmask 0..15 for 1-tile wide paths & crossroads).
- * Mode 4: `25tile` (Extended 9-slice + 45° diagonal ramps & inner corners).
- * Mode 5: `47tile` (Full RPG Maker A2 format with concave corner cutouts).
  */
 
 (function() {
-    window.TileWeaver = window.TileWeaver || {};
+    'use strict';
 
-    const { MODE_SLOTS } = window.TileWeaver.constants;
-    const { state } = window.TileWeaver.stateModule;
+    const root = typeof window !== 'undefined' ? window : (typeof global !== 'undefined' ? global : (typeof globalThis !== 'undefined' ? globalThis : {}));
+    root.TileWeaver = root.TileWeaver || {};
+    if (!root.TileWeaver.cliffElevation && typeof require === 'function') {
+        try { require('./cliffElevation.js'); } catch (_) {}
+    }
+
+    const constants = root.TileWeaver.constants || {};
+    const DUALGRID_KEYS = constants.DUALGRID_KEYS || Object.freeze(Array.from({ length: 16 }, (_, i) => 'grid_' + i));
+    const { state } = root.TileWeaver.stateModule;
 
     /**
      * Immutable 16-Tile Cardinal Bitmask Key Table.
-     * Maps 4-bit cardinal neighbor bitmask (Bit 0: North, Bit 1: East, Bit 2: South, Bit 3: West) to slot names.
-     * OPTIMIZATION (60 FPS Hot Path): Hoisted to module scope and frozen to eliminate 16 string object allocations per wall cell.
+     * Bit 0: North (1), Bit 1: East (2), Bit 2: South (4), Bit 3: West (8).
      */
     const BITMASK_16_KEYS = Object.freeze([
-        'post',     // 0: 0000 (isolated post / pillar)
-        'capS',     // 1: 0001 (connected North -> Bottom cap on South side)
-        'capW',     // 2: 0010 (connected East -> Left cap on West side)
+        'post',     // 0: 0000
+        'capS',     // 1: 0001 (connected North -> Bottom cap)
+        'capW',     // 2: 0010 (connected East -> Left cap)
         'cornerBL', // 3: 0011 (connected North + East: └)
-        'capN',     // 4: 0100 (connected South -> Top cap on North side)
+        'capN',     // 4: 0100 (connected South -> Top cap)
         'pipeV',    // 5: 0101 (connected North + South: ┃)
         'cornerTL', // 6: 0110 (connected South + East: ┌)
         'tWest',    // 7: 0111 (connected North + South + East: ├)
-        'capE',     // 8: 1000 (connected West -> Right cap on East side)
+        'capE',     // 8: 1000 (connected West -> Right cap)
         'cornerBR', // 9: 1001 (connected North + West: ┘)
         'pipeH',    // 10: 1010 (connected East + West: ━)
         'tSouth',   // 11: 1011 (connected North + East + West: ┴)
         'cornerTR', // 12: 1100 (connected South + West: ┐)
         'tEast',    // 13: 1101 (connected North + South + West: ┤)
         'tNorth',   // 14: 1110 (connected South + East + West: ┬)
-        'cross'     // 15: 1111 (connected North + South + East + West: ┼)
+        'cross'     // 15: 1111 (connected all 4: ┼)
     ]);
+
+    // Reusable 4-element scratch buffer eliminating per-cell `new Set()` / `Array.from()` allocations
+    const _quadUniqueBuf = [0, 0, 0, 0];
+    const _materialsScratch = [];
+
+    // Versioned O(1) lookup caches invalidated automatically on state/array changes
+    let _cacheRev = -1;
+    let _cachedAutotilesRef = null;
+    let _cachedAutotilesLen = -1;
+    let _cachedMaterialsRef = null;
+    let _cachedMaterialsLen = -1;
+    let _cachedTilesetsRef = null;
+    let _cachedTilesetsLen = -1;
+
+    const _autotileById = new Map();
+    const _tilesetById = new Map();
+    const _materialByVertexVal = new Map();
+    const _overlayAlphaCutoutCache = new Map();
+    let _alphaProbeCanvas = null;
+    let _alphaProbeCtx = null;
+
+    function invalidateAutotileCaches() {
+        _cacheRev = -1;
+        _overlayAlphaCutoutCache.clear();
+        if (root.TileWeaver.cliffElevation && typeof root.TileWeaver.cliffElevation.invalidateElevationCaches === 'function') {
+            root.TileWeaver.cliffElevation.invalidateElevationCaches();
+        }
+    }
+
+    /**
+     * Inspects whether an `overlay_dualgrid` autotile's transition tiles genuinely contain transparent
+     * alpha cutouts (`alpha < 240` in >= 10% of pixels) vs 100% opaque Dual-Grid transition tiles
+     * (such as `alpha_ground_set.png`). Stacking an opaque `Grass ↔ Sand` tile in `Sub-case 2B`
+     * over `Water` or `Dirt` would overwrite non-Sand corners with opaque Grass pixels!
+     */
+    function autotileHasTransparentCutout(at) {
+        if (!at || !at.mapping) return false;
+        const m = at.mapping;
+        const probeRaw = m.grid_1 || m.grid_8 || m.grid_2 || m.grid_4 || m.grid_3 || m.grid_12;
+        const probe = Array.isArray(probeRaw) ? probeRaw[0] : probeRaw;
+        if (!probe || typeof probe.tx !== 'number' || typeof probe.ty !== 'number') return true;
+
+        const ts = (at.tilesetId ? _tilesetById.get(at.tilesetId) : null) ||
+            (state.tilesets || []).find(t => t && t.id === at.tilesetId);
+        if (!ts || !ts.image) return true;
+
+        const tileSize = Math.max(1, state.TILE_SIZE || 32);
+        const margin = ts.margin || 0;
+        const spacing = ts.spacing || 0;
+        const cacheKey = `${at.id}_${ts.id || ''}_${margin}_${spacing}_${tileSize}_${probe.tx}_${probe.ty}`;
+        if (_overlayAlphaCutoutCache.has(cacheKey)) {
+            return _overlayAlphaCutoutCache.get(cacheKey);
+        }
+
+        const imgW = ts.image.naturalWidth || ts.image.width || 0;
+        const imgH = ts.image.naturalHeight || ts.image.height || 0;
+        const sx = margin + probe.tx * (tileSize + spacing);
+        const sy = margin + probe.ty * (tileSize + spacing);
+        if (imgW <= 0 || imgH <= 0 || sx < 0 || sy < 0 || sx + tileSize > imgW || sy + tileSize > imgH) {
+            return true;
+        }
+
+        try {
+            if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+                return true;
+            }
+            if (!_alphaProbeCanvas) {
+                _alphaProbeCanvas = document.createElement('canvas');
+                _alphaProbeCanvas.width = tileSize;
+                _alphaProbeCanvas.height = tileSize;
+                _alphaProbeCtx = _alphaProbeCanvas.getContext ? _alphaProbeCanvas.getContext('2d', { willReadFrequently: true }) : null;
+            } else if (_alphaProbeCanvas.width !== tileSize || _alphaProbeCanvas.height !== tileSize) {
+                _alphaProbeCanvas.width = tileSize;
+                _alphaProbeCanvas.height = tileSize;
+            }
+            if (!_alphaProbeCtx || typeof _alphaProbeCtx.getImageData !== 'function' || typeof _alphaProbeCtx.drawImage !== 'function') {
+                return true;
+            }
+            _alphaProbeCtx.clearRect(0, 0, tileSize, tileSize);
+            _alphaProbeCtx.drawImage(ts.image, sx, sy, tileSize, tileSize, 0, 0, tileSize, tileSize);
+            const imgData = _alphaProbeCtx.getImageData(0, 0, tileSize, tileSize);
+            const data = imgData && imgData.data;
+            if (!data || data.length === 0) return true;
+            let transparentPixels = 0;
+            const threshold = Math.max(1, Math.floor((data.length / 4) * 0.10));
+            for (let i = 3; i < data.length; i += 4) {
+                if (data[i] < 240) {
+                    transparentPixels++;
+                    if (transparentPixels >= threshold) {
+                        _overlayAlphaCutoutCache.set(cacheKey, true);
+                        return true;
+                    }
+                }
+            }
+            _overlayAlphaCutoutCache.set(cacheKey, false);
+            return false;
+        } catch (_) {
+            return true;
+        }
+    }
+
+    function ensureCaches() {
+        const atArr = state.autotiles || [];
+        const matArr = state.materials || [];
+        const tsArr = state.tilesets || [];
+        const rev = state.structureRevision || 0;
+
+        if (
+            _cacheRev === rev &&
+            _cachedAutotilesRef === atArr &&
+            _cachedAutotilesLen === atArr.length &&
+            _cachedMaterialsRef === matArr &&
+            _cachedMaterialsLen === matArr.length &&
+            _cachedTilesetsRef === tsArr &&
+            _cachedTilesetsLen === tsArr.length
+        ) {
+            return;
+        }
+
+        _cacheRev = rev;
+        _cachedAutotilesRef = atArr;
+        _cachedAutotilesLen = atArr.length;
+        _cachedMaterialsRef = matArr;
+        _cachedMaterialsLen = matArr.length;
+        _cachedTilesetsRef = tsArr;
+        _cachedTilesetsLen = tsArr.length;
+
+        _autotileById.clear();
+        for (let i = 0; i < atArr.length; i++) {
+            const a = atArr[i];
+            if (!a) continue;
+            if (a.id) _autotileById.set(a.id, a);
+        }
+
+        _tilesetById.clear();
+        for (let i = 0; i < tsArr.length; i++) {
+            const t = tsArr[i];
+            if (t && t.id) _tilesetById.set(t.id, t);
+        }
+
+        _materialByVertexVal.clear();
+        for (let i = 0; i < matArr.length; i++) {
+            const m = matArr[i];
+            if (m && typeof m.vertexVal === 'number') {
+                _materialByVertexVal.set(m.vertexVal, m);
+            }
+        }
+    }
+
+    function getMaterialByValFast(val) {
+        const swatches = root.TileWeaver.terrainSwatches;
+        if (swatches && typeof swatches.getMaterialByVertexValue === 'function') {
+            const res = swatches.getMaterialByVertexValue(val);
+            if (res) return res;
+        }
+        ensureCaches();
+        return _materialByVertexVal.get(val) || null;
+    }
+
+    /** Zero-allocation fallback replacing `Object.values(m)[0]` */
+    function firstMappingEntry(m) {
+        if (!m) return null;
+        if (m.grid_0) return m.grid_0;
+        if (m.center) return m.center;
+        if (m.post) return m.post;
+        if (m.grid_15) return m.grid_15;
+        for (const k in m) {
+            if (Object.prototype.hasOwnProperty.call(m, k) && m[k]) return m[k];
+        }
+        return null;
+    }
+
+    /** Populates `outBuf` with distinct values among (v0, v1, v2, v3) and returns count (1..4). */
+    function fillUniqueQuad(v0, v1, v2, v3, outBuf) {
+        outBuf[0] = v0;
+        let count = 1;
+        if (v1 !== v0) outBuf[count++] = v1;
+        if (v2 !== v0 && v2 !== v1) outBuf[count++] = v2;
+        if (v3 !== v0 && v3 !== v1 && v3 !== v2) outBuf[count++] = v3;
+        return count;
+    }
 
     /**
      * Evaluates neighboring cells around (col, row) and resolves the appropriate autotile slot.
-     * 
-     * @param {number} layerIndex - Target layer index.
-     * @param {number} col - Cell column coordinate.
-     * @param {number} row - Cell row coordinate.
-     * @param {string} autotileId - ID of autotile definition to evaluate.
-     * @returns {Object|null} Object containing `{ tx, ty }` tile coordinates on tileset.
      */
     function getAutotileTileForCell(layerIndex, col, row, autotileId) {
-        const at = state.autotiles.find(a => a.id === autotileId);
-        if (!at) return null;
+        ensureCaches();
+        const at = _autotileById.get(autotileId) || (state.autotiles || []).find(a => a && a.id === autotileId);
+        if (!at || !at.mapping) return null;
         const m = at.mapping;
         const mode = at.mode || '9slice';
         const isWall = mode === '16tile' || mode === 'wall_9x3' || mode === 'wall' || at.isWall;
+        const layer = state.mapLayers[layerIndex];
+        if (!layer || !layer.data) return null;
 
-        /** Helper: Checks if cell at (c, r) shares the same autotile ID */
         function sameAT(c, r) {
             if (c < 0 || c >= state.mapWidth || r < 0 || r >= state.mapHeight) {
-                return isWall ? false : true; // Out-of-bounds cells do NOT connect to isolated walls
+                return isWall ? false : true;
             }
-            const cell = state.mapLayers[layerIndex].data[r][c];
-            return cell && cell.autotileId === autotileId;
+            const rRow = layer.data[r];
+            const cell = rRow ? rRow[c] : null;
+            return !!(cell && cell.autotileId === autotileId);
         }
 
-        // Cardinal Neighbor Matches (North, South, West, East)
         const n = sameAT(col, row - 1);
         const s = sameAT(col, row + 1);
         const w = sameAT(col - 1, row);
         const e = sameAT(col + 1, row);
 
-        // --- Mode: Cliffside Vertical Wall Projection (cliff_vstretch) ---
-        if (mode === 'cliff_vstretch' || at.isCliff) {
-            return getCliffAutotileTileForCell(layerIndex, col, row, autotileId);
-        }
-
-        // --- Mode: 16-Tile Cardinal Wall, Corridor & Path Resolution (Cardinal Bitmask 0..15) ---
+        // 16-Tile Cardinal Wall / Corridor
         if (isWall) {
             const bitmask = (n ? 1 : 0) | (e ? 2 : 0) | (s ? 4 : 0) | (w ? 8 : 0);
             const slotKey = BITMASK_16_KEYS[bitmask];
             let res = m[slotKey];
             if (!res) {
-                if (slotKey === 'post') res = m['iso'];
-                else if (slotKey === 'pipeV') res = m['vertPipe'];
-                else if (slotKey === 'cross') res = m['horizPipe'] || m['solid'];
+                if (slotKey === 'post') res = m.iso;
+                else if (slotKey === 'pipeV') res = m.vertPipe;
+                else if (slotKey === 'cross') res = m.horizPipe || m.solid;
             }
-            return (Array.isArray(res) && res.length > 0) ? res[0] : (res || m['post'] || m['iso'] || m['pipeH'] || m['solid']);
+            const fallback = res || m.post || m.iso || m.pipeH || m.solid || firstMappingEntry(m);
+            return resolveSlotEntry(fallback, col, row);
         }
 
-        // --- Mode: 25-Tile Diagonal Slopes & Ramp Resolution ---
+        // 25-Tile Diagonal Slopes & Inner Corners
         if (mode === '25tile') {
             const nw = sameAT(col - 1, row - 1);
             const ne = sameAT(col + 1, row - 1);
             const sw = sameAT(col - 1, row + 1);
             const se = sameAT(col + 1, row + 1);
 
-            // Check 45° Diagonal Slopes
-            if (e && s && !se && !n && !w) return m['slopeSE'] || m['topLeft'];
-            if (w && s && !sw && !n && !e) return m['slopeSW'] || m['topRight'];
-            if (e && n && !ne && !s && !w) return m['slopeNE'] || m['bottomLeft'];
-            if (w && n && !nw && !s && !e) return m['slopeNW'] || m['bottomRight'];
+            let raw = null;
+            if (!n && !s && !w && !e && m.iso) raw = m.iso;
+            else if (e && s && !se && !n && !w) raw = m.slopeSE || m.topLeft;
+            else if (w && s && !sw && !n && !e) raw = m.slopeSW || m.topRight;
+            else if (e && n && !ne && !s && !w) raw = m.slopeNE || m.bottomLeft;
+            else if (w && n && !nw && !s && !e) raw = m.slopeNW || m.bottomRight;
+            else if (n && s && w && e) {
+                if (!ne && m.innerTR) raw = m.innerTR;
+                else if (!nw && m.innerTL) raw = m.innerTL;
+                else if (!se && m.innerBR) raw = m.innerBR;
+                else if (!sw && m.innerBL) raw = m.innerBL;
+                else raw = m.center;
+            }
+            else if (!n && s && w && e) raw = m.top;
+            else if (n && !s && w && e) raw = m.bottom;
+            else if (n && s && !w && e) raw = m.left;
+            else if (n && s && w && !e) raw = m.right;
+            else if (!n && s && !w && e) raw = m.topLeft;
+            else if (!n && s && w && !e) raw = m.topRight;
+            else if (n && !s && !w && e) raw = m.bottomLeft;
+            else if (n && !s && w && !e) raw = m.bottomRight;
+            else raw = m.center || firstMappingEntry(m);
 
-            // 9-Slice Boundary Matching
-            if (n && s && w && e) return m['center'];
-            if (!n && s && w && e) return m['top'];
-            if (n && !s && w && e) return m['bottom'];
-            if (n && s && !w && e) return m['left'];
-            if (n && s && w && !e) return m['right'];
-            if (!n && s && !w && e) return m['topLeft'];
-            if (!n && s && w && !e) return m['topRight'];
-            if (n && !s && !w && e) return m['bottomLeft'];
-            if (n && !s && w && !e) return m['bottomRight'];
-            return m['center'];
+            return resolveSlotEntry(raw, col, row);
         }
 
-        // --- Mode: 47-Tile Full RPG Maker Inner-Corner Cutouts ---
+        // 47-Tile RPG Maker Inner-Corner Cutouts
         if (mode === '47tile') {
             const nw = sameAT(col - 1, row - 1);
             const ne = sameAT(col + 1, row - 1);
             const sw = sameAT(col - 1, row + 1);
             const se = sameAT(col + 1, row + 1);
 
-            // Check Inner Concave Corner Cutouts
-            if (n && e && !ne) return m['innerTR'] || m['center'];
-            if (n && w && !nw) return m['innerTL'] || m['center'];
-            if (s && e && !se) return m['innerBR'] || m['center'];
-            if (s && w && !sw) return m['innerBL'] || m['center'];
+            let raw = null;
+            if (n && e && !ne) raw = m.innerTR || m.center;
+            else if (n && w && !nw) raw = m.innerTL || m.center;
+            else if (s && e && !se) raw = m.innerBR || m.center;
+            else if (s && w && !sw) raw = m.innerBL || m.center;
+            else if (n && s && w && e) raw = m.center;
+            else if (!n && s && w && e) raw = m.top;
+            else if (n && !s && w && e) raw = m.bottom;
+            else if (n && s && !w && e) raw = m.left;
+            else if (n && s && w && !e) raw = m.right;
+            else if (!n && s && !w && e) raw = m.topLeft;
+            else if (!n && s && w && !e) raw = m.topRight;
+            else if (n && !s && !w && e) raw = m.bottomLeft;
+            else if (n && !s && w && !e) raw = m.bottomRight;
+            else raw = m.center || firstMappingEntry(m);
 
-            if (n && s && w && e) return m['center'];
-            if (!n && s && w && e) return m['top'];
-            if (n && !s && w && e) return m['bottom'];
-            if (n && s && !w && e) return m['left'];
-            if (n && s && w && !e) return m['right'];
-            if (!n && s && !w && e) return m['topLeft'];
-            if (!n && s && w && !e) return m['topRight'];
-            if (n && !s && !w && e) return m['bottomLeft'];
-            if (n && !s && w && !e) return m['bottomRight'];
-            return m['center'];
+            return resolveSlotEntry(raw, col, row);
         }
 
-        // --- Default Mode: 9-Slice Outer Block ---
-        if (n && s && w && e) return m.center;
-        if (!n && s && w && e) return m.top;
-        if (n && !s && w && e) return m.bottom;
-        if (n && s && !w && e) return m.left;
-        if (n && s && w && !e) return m.right;
-        if (!n && s && !w && e) return m.topLeft;
-        if (!n && s && w && !e) return m.topRight;
-        if (n && !s && !w && e) return m.bottomLeft;
-        if (n && !s && w && !e) return m.bottomRight;
-        return m.center;
+        // Default 9-Slice Outer Block
+        let raw9 = null;
+        if (n && s && w && e) raw9 = m.center;
+        else if (!n && s && w && e) raw9 = m.top;
+        else if (n && !s && w && e) raw9 = m.bottom;
+        else if (n && s && !w && e) raw9 = m.left;
+        else if (n && s && w && !e) raw9 = m.right;
+        else if (!n && s && !w && e) raw9 = m.topLeft;
+        else if (!n && s && w && !e) raw9 = m.topRight;
+        else if (n && !s && !w && e) raw9 = m.bottomLeft;
+        else if (n && !s && w && !e) raw9 = m.bottomRight;
+        else raw9 = m.center || firstMappingEntry(m);
+
+        return resolveSlotEntry(raw9, col, row);
     }
 
     /**
-     * Resolves Dual-Grid 4-corner vertex state for cell at (col, row).
-     * Calculates 4-bit binary mask based on top-left, top-right, bottom-left, and bottom-right vertex states.
-     * Supports multi-material integer vertex values (0, 1, 2, ...).
-     * 
-     * @param {number|Object} layerIndex - Target layer index or layer object.
-     * @param {number} col - Cell column coordinate.
-     * @param {number} row - Cell row coordinate.
-     * @param {string} autotileId - Target autotile ID.
-     * @returns {Object|null} Mapped `{ tx, ty }` tile coordinates or composite descriptor.
+     * Resolves flat Dual-Grid 4-corner `terrainVertices` state for cell at `(col, row)`
+     * before 2.5D `elevationVertices` cliff overlays are composited.
      */
-    function getDualGridTileForCell(layerIndex, col, row, autotileId) {
-        let at = state.autotiles.find(a => a.id === autotileId);
-        const layer = (typeof layerIndex === 'object' && layerIndex !== null) ? layerIndex : state.mapLayers[layerIndex];
+    function resolveFlatDualGridTile(layer, col, row, at) {
         if (!layer || !layer.terrainVertices) {
-            if (!at) return null;
-            const m = at.mapping;
-            return m['grid_0'] || Object.values(m)[0];
+            if (!at || !at.mapping) return null;
+            const fb = resolveSlotEntry(firstMappingEntry(at.mapping), col, row);
+            return fb ? { tx: fb.tx, ty: fb.ty, tilesetId: at.tilesetId, autotileId: at.id } : null;
         }
         const verts = layer.terrainVertices;
 
-        // Fetch 4 vertex values surrounding cell (col, row)
-        const vTL = (row < verts.length && col < verts[row].length) ? verts[row][col] : 0;
-        const vTR = (row < verts.length && col + 1 < verts[row].length) ? verts[row][col + 1] : 0;
-        const vBL = (row + 1 < verts.length && col < verts[row + 1].length) ? verts[row + 1][col] : 0;
-        const vBR = (row + 1 < verts.length && col + 1 < verts[row + 1].length) ? verts[row + 1][col + 1] : 0;
+        const r0 = verts[row];
+        const r1 = verts[row + 1];
+        const vTL = (r0 && col < r0.length) ? r0[col] : 0;
+        const vTR = (r0 && col + 1 < r0.length) ? r0[col + 1] : 0;
+        const vBL = (r1 && col < r1.length) ? r1[col] : 0;
+        const vBR = (r1 && col + 1 < r1.length) ? r1[col + 1] : 0;
 
-        const quad = [vTL, vTR, vBL, vBR];
-        const uniqueVals = Array.from(new Set(quad));
+        const uniqueCount = fillUniqueQuad(vTL, vTR, vBL, vBR, _quadUniqueBuf);
 
-        // --- Cliff Autotile Set Evaluation (Cliff Top Surface & Auto Wall Spawning) ---
-        function isCliffMaterial(mat) {
-            if (!mat) return false;
-            if (mat.isCliff) return true;
-            const nameLower = mat.name ? mat.name.toLowerCase() : '';
-            return state.autotiles.some(a => (a.isCliff || a.mode === 'cliff_vstretch') && a.mat1Name && a.mat1Name.toLowerCase() === nameLower);
-        }
-
-        // OPTIMIZATION (60 FPS Hot Path): Zero-allocation direct index loop replacing state.autotiles.filter
-        for (let i = 0; i < state.autotiles.length; i++) {
-            const cliffAT = state.autotiles[i];
-            if (!cliffAT.isCliff && cliffAT.mode !== 'cliff_vstretch') continue;
-            const mat1Name = cliffAT.mat1Name ? cliffAT.mat1Name.toLowerCase() : '';
-            const mat1Obj = (state.materials || []).find(m => m.name.toLowerCase() === mat1Name);
-            if (!mat1Obj || !isCliffMaterial(mat1Obj)) continue;
-
-            const cliffVal = mat1Obj.vertexVal;
-
-            const cellHasCliffVerts = (c, r) => {
-                if (c < 0 || c >= state.mapWidth || r < 0 || r >= state.mapHeight) return false;
-                const v0 = verts[r] ? verts[r][c] : 0;
-                const v1 = verts[r] ? verts[r][c + 1] : 0;
-                const v2 = verts[r + 1] ? verts[r + 1][c] : 0;
-                const v3 = verts[r + 1] ? verts[r + 1][c + 1] : 0;
-                return (v0 === cliffVal || v1 === cliffVal || v2 === cliffVal || v3 === cliffVal);
-            };
-
-            const isWallFaceAtCell = (c, r) => {
-                if (c < 0 || c >= state.mapWidth || r < 0 || r >= state.mapHeight) return false;
-                const v0 = verts[r] ? verts[r][c] : 0;
-                const v1 = verts[r] ? verts[r][c + 1] : 0;
-                const v2 = verts[r + 1] ? verts[r + 1][c] : 0;
-                const v3 = verts[r + 1] ? verts[r + 1][c + 1] : 0;
-                const bm = (v0 === cliffVal ? 1 : 0) | (v1 === cliffVal ? 2 : 0) | (v2 === cliffVal ? 4 : 0) | (v3 === cliffVal ? 8 : 0);
-                if (bm > 0) return false;
-                if (r - 1 >= 0) {
-                    const vTL_a = verts[r - 1][c];
-                    const vTR_a = verts[r - 1][c + 1];
-                    const maskA = (vTL_a === cliffVal ? 1 : 0) | (vTR_a === cliffVal ? 2 : 0);
-                    return maskA > 0;
-                }
-                return false;
-            };
-
-            const isBaseFootingAtCell = (c, r) => {
-                if (c < 0 || c >= state.mapWidth || r < 0 || r >= state.mapHeight) return false;
-                const v0 = verts[r] ? verts[r][c] : 0;
-                const v1 = verts[r] ? verts[r][c + 1] : 0;
-                const v2 = verts[r + 1] ? verts[r + 1][c] : 0;
-                const v3 = verts[r + 1] ? verts[r + 1][c + 1] : 0;
-                const bm = (v0 === cliffVal ? 1 : 0) | (v1 === cliffVal ? 2 : 0) | (v2 === cliffVal ? 4 : 0) | (v3 === cliffVal ? 8 : 0);
-                if (bm > 0) return false;
-                if (r - 2 >= 0) {
-                    const vTL_a2 = verts[r - 2][c];
-                    const vTR_a2 = verts[r - 2][c + 1];
-                    const maskA2 = (vTL_a2 === cliffVal ? 1 : 0) | (vTR_a2 === cliffVal ? 2 : 0);
-                    return maskA2 > 0;
-                }
-                return false;
-            };
-
-            const cellHasRightWallFace = (c, r) => {
-                return cellHasCliffVerts(c + 1, r - 1) && !cellHasCliffVerts(c + 1, r);
-            };
-
-            const cellHasLeftWallFace = (c, r) => {
-                return cellHasCliffVerts(c - 1, r - 1) && !cellHasCliffVerts(c - 1, r);
-            };
-
-            const hasLeftCliffWallFace = (c, r) => {
-                const ulWall = cellHasCliffVerts(c - 1, r - 1) && !cellHasCliffVerts(c - 1, r);
-                const lWall = cellHasCliffVerts(c - 1, r) && !cellHasCliffVerts(c - 1, r + 1);
-                const llWall = cellHasCliffVerts(c - 1, r + 1) && !cellHasCliffVerts(c - 1, r + 2);
-                return ulWall || lWall || llWall;
-            };
-
-            const hasRightCliffWallFace = (c, r) => {
-                const urWall = cellHasCliffVerts(c + 1, r - 1) && !cellHasCliffVerts(c + 1, r);
-                const rWall = cellHasCliffVerts(c + 1, r) && !cellHasCliffVerts(c + 1, r + 1);
-                const lrWall = cellHasCliffVerts(c + 1, r + 1) && !cellHasCliffVerts(c + 1, r + 2);
-                return urWall || rWall || lrWall;
-            };
-
-            const hasWallAbove = (c, r) => {
-                if (r - 1 < 0) return false;
-                return cellHasCliffVerts(c, r - 1) || isWallFaceAtCell(c, r - 1) || isBaseFootingAtCell(c, r - 1);
-            };
-
-            const hasWallTopRight = (c, r) => {
-                const trCol = c + 1;
-                const trRow = r - 1;
-                if (trRow < 0 || trCol >= state.mapWidth) return false;
-                const vTL_tr = verts[trRow] ? verts[trRow][trCol] === cliffVal : false;
-                const vTR_tr = verts[trRow] ? verts[trRow][trCol + 1] === cliffVal : false;
-                return (vTL_tr || vTR_tr) || isWallFaceAtCell(trCol, trRow) || isBaseFootingAtCell(trCol, trRow) || isWallFaceAtCell(trCol, r);
-            };
-
-            const hasWallTopLeft = (c, r) => {
-                const tlCol = c - 1;
-                const tlRow = r - 1;
-                if (tlRow < 0 || tlCol < 0) return false;
-                const vTL_tl = verts[tlRow] ? verts[tlRow][tlCol] === cliffVal : false;
-                const vTR_tl = verts[tlRow] ? verts[tlRow][tlCol + 1] === cliffVal : false;
-                return (vTL_tl || vTR_tl) || isWallFaceAtCell(tlCol, tlRow) || isBaseFootingAtCell(tlCol, tlRow) || isWallFaceAtCell(tlCol, r);
-            };
-
-            // 1. Check if cell (col, row) itself contains cliff top vertices
-            const hasCliffVert = (vTL === cliffVal || vTR === cliffVal || vBL === cliffVal || vBR === cliffVal);
-            if (hasCliffVert) {
-                const bitmask = (vTL === cliffVal ? 1 : 0) | (vTR === cliffVal ? 2 : 0) | (vBL === cliffVal ? 4 : 0) | (vBR === cliffVal ? 8 : 0);
-                if (bitmask > 0) {
-                    const m = cliffAT.mapping;
-                    let slotKey = `grid_${bitmask}`;
-
-                    // Check for Row 5 Alternative Wall-Top Edge Tiles (swapped when Cliff Wall exists directly above)
-                    const wallAbove = hasWallAbove(col, row);
-
-                    if (bitmask === 8) {
-                        // Outer TL Corner: (0,0) -> (5,0) Alt Outer TL Corner if wall above
-                        if (wallAbove) slotKey = 'cliff_top_alt_tl';
-                    } else if (bitmask === 12) {
-                        // Top Straight Edge: (0,1) -> (5,1) Alt Top Edge if wall above
-                        if (wallAbove) slotKey = 'cliff_top_alt_top';
-                    } else if (bitmask === 4) {
-                        // Outer TR Corner: (0,2) -> (5,2) Alt Outer TR Corner if wall above
-                        if (wallAbove) slotKey = 'cliff_top_alt_tr';
-                    } else if (bitmask === 13) {
-                        // Inner TR Cutout (cutout at Top-Right): (1,3) -> (5,3) Alt Inner TR Cutout if cliff wall at top-right
-                        if (hasWallTopRight(col, row)) slotKey = 'cliff_top_alt_inner_br';
-                    } else if (bitmask === 14) {
-                        // Inner TL Cutout (cutout at Top-Left): (1,4) -> (5,4) Alt Inner TL Cutout if cliff wall at top-left
-                        if (hasWallTopLeft(col, row)) slotKey = 'cliff_top_alt_inner_bl';
-                    } else if (bitmask === 3) {
-                        // Specialized exposed side drop profile check for Lip Rim overhangs & Outer corners
-                        const leftCellHasCliff = cellHasCliffVerts(col - 1, row);
-                        const rightCellHasCliff = cellHasCliffVerts(col + 1, row);
-                        const rightWallFace = cellHasRightWallFace(col, row);
-                        const leftWallFace = cellHasLeftWallFace(col, row);
-
-                        if ((!leftCellHasCliff && rightCellHasCliff) || leftWallFace) {
-                            slotKey = 'cliff_drop_side'; // Tile (1,5) - Left Wall Side Drop Profile
-                        } else if ((!rightCellHasCliff && leftCellHasCliff) || rightWallFace) {
-                            slotKey = 'cliff_top_cap';  // Tile (2,5) - Right Wall Side Drop Profile
-                        } else {
-                            slotKey = 'grid_3';         // Tile (2,1) - Standard Plateau Lip Rim Edge
-                        }
-                    } else if (bitmask === 1) {
-                        // Outer BR corner: (2,2) -> (5,6) Alt Outer BR Corner if wall above AND wall to the right
-                        const wallRight = cellHasCliffVerts(col + 1, row) || isWallFaceAtCell(col + 1, row) || isBaseFootingAtCell(col + 1, row);
-                        if (cellHasRightWallFace(col, row) || hasRightCliffWallFace(col, row)) {
-                            slotKey = 'cliff_top_cap';  // Tile (2,5) - Right Wall Side Drop Profile
-                        } else if (wallAbove && wallRight) {
-                            slotKey = 'cliff_top_alt_br'; // Tile (5,6) - Alt Outer BR Corner
-                        } else {
-                            slotKey = 'grid_1';         // Tile (2,2) - Normal Outer BR Corner (grass to the right)
-                        }
-                    } else if (bitmask === 2) {
-                        // Outer BL corner: (2,0) -> (5,5) Alt Outer BL Corner if wall above AND wall to the left
-                        const wallLeft = cellHasCliffVerts(col - 1, row) || isWallFaceAtCell(col - 1, row) || isBaseFootingAtCell(col - 1, row);
-                        if (cellHasLeftWallFace(col, row) || hasLeftCliffWallFace(col, row)) {
-                            slotKey = 'cliff_drop_side'; // Tile (1,5) - Left Wall Side Drop Profile
-                        } else if (wallAbove && wallLeft) {
-                            slotKey = 'cliff_top_alt_bl'; // Tile (5,5) - Alt Outer BL Corner
-                        } else {
-                            slotKey = 'grid_2';         // Tile (2,0) - Normal Outer BL Corner (grass to the left)
-                        }
-                    } else if (bitmask === 10) {
-                        // Left edge of cliff top (grid_10 / Tile 1,0):
-                        const leftIsWallFace = isWallFaceAtCell(col - 1, row);
-                        const leftIsBaseFooting = isBaseFootingAtCell(col - 1, row);
-
-                        if (leftIsWallFace) {
-                            slotKey = 'cliff_side_l';    // Tile (3,5) - Upper Left Cliff Wall Join
-                        } else if (leftIsBaseFooting || (row - 1 >= 0 && cellHasCliffVerts(col - 1, row - 1))) {
-                            slotKey = 'cliff_side_l2';   // Tile (4,5) - Lower Left Cliff Wall Join (Tile 3,5 directly above)
-                        }
-                    } else if (bitmask === 5) {
-                        // Right edge of cliff top (grid_5 / Tile 1,2):
-                        const rightIsWallFace = isWallFaceAtCell(col + 1, row);
-                        const rightIsBaseFooting = isBaseFootingAtCell(col + 1, row);
-
-                        if (rightIsWallFace) {
-                            slotKey = 'cliff_side_r';    // Tile (3,6) - Upper Right Cliff Wall Join
-                        } else if (rightIsBaseFooting || (row - 1 >= 0 && cellHasCliffVerts(col + 1, row - 1))) {
-                            slotKey = 'cliff_side_r2';   // Tile (4,6) - Lower Right Cliff Wall Join (Tile 3,6 directly above)
-                        }
-                    }
-
-                    const rawEntry = m[slotKey] || m[`grid_${bitmask}`] || m['grid_15'] || Object.values(m)[0];
-                    const entry = resolveSlotEntry(rawEntry, col, row);
-                    if (entry) {
-                        return {
-                            tx: entry.tx,
-                            ty: entry.ty,
-                            tilesetId: cliffAT.tilesetId,
-                            autotileId: cliffAT.id
-                        };
-                    }
-                }
-            } else {
-                // 2. Cell (col, row) has no cliff top vertices (bitmask === 0). Check if 1 row directly below a cliff top bottom edge!
-                if (row - 1 >= 0) {
-                    const vTL_a = verts[row - 1][col];
-                    const vTR_a = verts[row - 1][col + 1];
-                    const vBL_a = verts[row][col];
-                    const vBR_a = verts[row][col + 1];
-                    const maskAbove = (vTL_a === cliffVal ? 1 : 0) | (vTR_a === cliffVal ? 2 : 0) | (vBL_a === cliffVal ? 4 : 0) | (vBR_a === cliffVal ? 8 : 0);
-
-                    if (maskAbove === 3 || maskAbove === 2 || maskAbove === 1 || maskAbove === 10 || maskAbove === 5 || maskAbove === 14 || maskAbove === 13) {
-                        const m = cliffAT.mapping;
-                        let slotKey = 'cliff_face_mid';
-
-                        if (maskAbove === 3) {
-                            const leftCellHasCliffAbove = cellHasCliffVerts(col - 1, row - 1);
-                            const rightCellHasCliffAbove = cellHasCliffVerts(col + 1, row - 1);
-                            const rightWallFaceAbove = cellHasRightWallFace(col, row - 1);
-                            const leftWallFaceAbove = cellHasLeftWallFace(col, row - 1);
-
-                            if ((!leftCellHasCliffAbove && rightCellHasCliffAbove) || leftWallFaceAbove) {
-                                slotKey = leftWallFaceAbove ? 'cliff_face_v1' : 'cliff_face_l'; // Tile (3,3) or Outer Left (3,0)
-                            } else if ((!rightCellHasCliffAbove && leftCellHasCliffAbove) || rightWallFaceAbove) {
-                                slotKey = rightWallFaceAbove ? 'cliff_face_v2' : 'cliff_face_r'; // Tile (3,4) or Outer Right (3,2)
-                            } else {
-                                slotKey = 'cliff_face_mid'; // Tile (3,1) - Spawns 1 row below Tile (2,1)
-                            }
-                        } else if (maskAbove === 2) {
-                            if (cellHasLeftWallFace(col, row - 1) || hasLeftCliffWallFace(col, row - 1)) {
-                                slotKey = 'cliff_face_v1'; // Tile (3,3) - Spawns 1 row below Tile (1,5)
-                            } else {
-                                slotKey = 'cliff_face_l';  // Tile (3,0) - Spawns 1 row below Outer BL Tile (2,0)
-                            }
-                        } else if (maskAbove === 1) {
-                            if (cellHasRightWallFace(col, row - 1) || hasRightCliffWallFace(col, row - 1)) {
-                                slotKey = 'cliff_face_v2'; // Tile (3,4) - Spawns 1 row below Tile (2,5)
-                            } else {
-                                slotKey = 'cliff_face_r';  // Tile (3,2) - Spawns 1 row below Outer BR Tile (2,2)
-                            }
-                        } else if (maskAbove === 10) {
-                            if (hasLeftCliffWallFace(col, row - 1)) {
-                                slotKey = 'cliff_face_v2'; // Tile (3,4) - Spawns 1 row directly below Tile (3,5)
-                            }
-                        } else if (maskAbove === 5) {
-                            if (hasRightCliffWallFace(col, row - 1)) {
-                                slotKey = 'cliff_face_v1'; // Tile (3,3) - Spawns 1 row directly below Tile (4,5)
-                            }
-                        }
-
-                        const rawEntry = m[slotKey] || m['cliff_face_mid'] || Object.values(m)[0];
-                        const entry = resolveSlotEntry(rawEntry, col, row);
-                        if (entry) {
-                            return {
-                                tx: entry.tx,
-                                ty: entry.ty,
-                                tilesetId: cliffAT.tilesetId,
-                                autotileId: cliffAT.id
-                            };
-                        }
-                    }
-                }
-
-                // 3. Check if 2 rows directly below a cliff top bottom edge!
-                if (row - 2 >= 0) {
-                    const vTL_a2 = verts[row - 2][col];
-                    const vTR_a2 = verts[row - 2][col + 1];
-                    const vBL_a2 = verts[row - 1][col];
-                    const vBR_a2 = verts[row - 1][col + 1];
-                    const mask2Above = (vTL_a2 === cliffVal ? 1 : 0) | (vTR_a2 === cliffVal ? 2 : 0) | (vBL_a2 === cliffVal ? 4 : 0) | (vBR_a2 === cliffVal ? 8 : 0);
-
-                    if (mask2Above === 3 || mask2Above === 2 || mask2Above === 1 || mask2Above === 10 || mask2Above === 5 || mask2Above === 14 || mask2Above === 13) {
-                        const m = cliffAT.mapping;
-                        let slotKey = 'cliff_base_shadow';
-
-                        // Evaluate corresponding Tier 2 wall face key at (col, row - 1)
-                        let wallFaceKey = 'cliff_face_mid';
-                        if (mask2Above === 3) {
-                            const leftCellHasCliff2Above = cellHasCliffVerts(col - 1, row - 2);
-                            const rightCellHasCliff2Above = cellHasCliffVerts(col + 1, row - 2);
-                            const rightWallFace2Above = cellHasRightWallFace(col, row - 2);
-                            const leftWallFace2Above = cellHasLeftWallFace(col, row - 2);
-
-                            if ((!leftCellHasCliff2Above && rightCellHasCliff2Above) || leftWallFace2Above) {
-                                wallFaceKey = leftWallFace2Above ? 'cliff_face_v1' : 'cliff_face_l';
-                            } else if ((!rightCellHasCliff2Above && leftCellHasCliff2Above) || rightWallFace2Above) {
-                                wallFaceKey = rightWallFace2Above ? 'cliff_face_v2' : 'cliff_face_r';
-                            } else {
-                                wallFaceKey = 'cliff_face_mid';
-                            }
-                        } else if (mask2Above === 2) {
-                            if (cellHasLeftWallFace(col, row - 2) || hasLeftCliffWallFace(col, row - 2)) {
-                                wallFaceKey = 'cliff_face_v1';
-                            } else {
-                                wallFaceKey = 'cliff_face_l';
-                            }
-                        } else if (mask2Above === 1) {
-                            if (cellHasRightWallFace(col, row - 2) || hasRightCliffWallFace(col, row - 2)) {
-                                wallFaceKey = 'cliff_face_v2';
-                            } else {
-                                wallFaceKey = 'cliff_face_r';
-                            }
-                        } else if (mask2Above === 10) {
-                            if (hasLeftCliffWallFace(col, row - 2)) {
-                                wallFaceKey = 'cliff_face_v2';
-                            }
-                        } else if (mask2Above === 5) {
-                            if (hasRightCliffWallFace(col, row - 2)) {
-                                wallFaceKey = 'cliff_face_v1';
-                            }
-                        }
-
-                        // Map Tier 2 Wall Face to Tier 3 Base Footing 1-to-1
-                        if (wallFaceKey === 'cliff_face_l') slotKey = 'cliff_base_bl';
-                        else if (wallFaceKey === 'cliff_face_r') slotKey = 'cliff_base_br';
-                        else if (wallFaceKey === 'cliff_face_v1') slotKey = 'cliff_blend_l';
-                        else if (wallFaceKey === 'cliff_face_v2') slotKey = 'cliff_blend_r';
-                        else slotKey = 'cliff_base_shadow';
-
-                        const rawEntry = m[slotKey] || m['cliff_base_shadow'] || Object.values(m)[0];
-                        const entry = resolveSlotEntry(rawEntry, col, row);
-                        if (entry) {
-                            return {
-                                tx: entry.tx,
-                                ty: entry.ty,
-                                tilesetId: cliffAT.tilesetId,
-                                autotileId: cliffAT.id
-                            };
-                        }
-                    }
-                }
-            }
-        }
-
-        // Case 1: Pure single-material tile (all 4 vertices are equal)
-        if (uniqueVals.length === 1) {
-            const val = uniqueVals[0];
-            const mat = window.TileWeaver.terrainSwatches
-                ? window.TileWeaver.terrainSwatches.getMaterialByVertexValue(val)
-                : null;
+        // Case 1: Pure single-material quad
+        if (uniqueCount === 1) {
+            const val = _quadUniqueBuf[0];
+            const mat = getMaterialByValFast(val);
             if (mat) {
                 let slotEntry = null;
+                let resolvedAtId = at ? at.id : undefined;
                 if (mat.autotileIds && mat.autotileIds.length > 0) {
-                    const matAT = state.autotiles.find(a => mat.autotileIds.includes(a.id) && !a.isCliff && a.mode !== 'cliff_vstretch')
-                        || state.autotiles.find(a => a.id === mat.autotileIds[0]);
+                    let matAT = null;
+                    for (let i = 0; i < mat.autotileIds.length; i++) {
+                        const cand = _autotileById.get(mat.autotileIds[i]);
+                        if (cand && !cand.isCliff && cand.mode !== 'cliff_6x5') {
+                            matAT = cand;
+                            break;
+                        }
+                    }
+                    if (!matAT) matAT = _autotileById.get(mat.autotileIds[0]);
                     if (matAT && matAT.mapping) {
-                        const isMat1 = matAT.mat1Name && matAT.mat1Name.toLowerCase() === mat.name.toLowerCase();
+                        resolvedAtId = matAT.id;
+                        const matNameLower = String(mat.name || '').toLowerCase();
+                        const isMat1 = matAT.mat1Name && String(matAT.mat1Name).toLowerCase() === matNameLower;
                         const slotKey = isMat1 ? (matAT.isCliff ? 'grid_15' : 'grid_0') : 'grid_15';
                         const rawEntry = matAT.mapping[slotKey];
                         if (rawEntry) {
@@ -546,120 +394,156 @@
                 return {
                     tx: slotEntry ? slotEntry.tx : (mat.tx || 0),
                     ty: slotEntry ? slotEntry.ty : (mat.ty || 0),
-                    tilesetId: tsId
+                    tilesetId: tsId,
+                    autotileId: resolvedAtId
                 };
             }
         }
 
-        // Case 2: Multi-material cell (2 or more distinct vertex values in quad)
-        if (uniqueVals.length >= 2) {
-            // Map vertex values to material definitions
-            const valMaterialMap = new Map();
-            uniqueVals.forEach(v => {
-                const mat = window.TileWeaver.terrainSwatches
-                    ? window.TileWeaver.terrainSwatches.getMaterialByVertexValue(v)
-                    : null;
-                if (mat) valMaterialMap.set(v, mat);
-            });
+        // Case 2: Multi-material quad (2, 3, or 4 distinct materials)
+        if (uniqueCount >= 2) {
+            _materialsScratch.length = 0;
+            for (let i = 0; i < uniqueCount; i++) {
+                const mat = getMaterialByValFast(_quadUniqueBuf[i]);
+                if (mat) _materialsScratch.push(mat);
+            }
+            _materialsScratch.sort((a, b) => (a.priority || 0) - (b.priority || 0));
 
-            // Collect materials present and sort by priority ascending (0 = lowest base, higher = overlay)
-            const materialsPresent = uniqueVals
-                .map(v => valMaterialMap.get(v))
-                .filter(Boolean)
-                .sort((a, b) => (a.priority || 0) - (b.priority || 0));
+            // Sub-case 2A: Exactly 2 materials with direct pairwise Dual-Grid autotile
+            if (uniqueCount === 2 && _materialsScratch.length === 2) {
+                const mat1 = _materialsScratch[0];
+                const mat2 = _materialsScratch[1];
+                const pairwiseAT = findPairwiseAutotile(mat1, mat2);
+                if (pairwiseAT && pairwiseAT.mapping) {
+                    const name1 = String(mat1.name || '').toLowerCase();
+                    let overlayVal = mat2.vertexVal;
+                    if (pairwiseAT.mat2Name) {
+                        overlayVal = (name1 === String(pairwiseAT.mat2Name).toLowerCase()) ? mat1.vertexVal : mat2.vertexVal;
+                    } else if (pairwiseAT.mat1Name) {
+                        overlayVal = (name1 === String(pairwiseAT.mat1Name).toLowerCase()) ? mat2.vertexVal : mat1.vertexVal;
+                    }
 
-            // Sub-case 2A: Exactly 2 Materials Present - Check Direct Pairwise Autotile
-            if (uniqueVals.length === 2 && materialsPresent.length === 2) {
-                const val1 = uniqueVals[0];
-                const val2 = uniqueVals[1];
-                const mat1 = valMaterialMap.get(val1);
-                const mat2 = valMaterialMap.get(val2);
-
-                if (mat1 && mat2) {
-                    const pairwiseAT = findPairwiseAutotile(mat1, mat2);
-                    if (pairwiseAT) {
-                        const name1 = mat1.name.toLowerCase();
-                        let overlayVal = val2;
-                        if (pairwiseAT.mat2Name) {
-                            const targetOverlayName = pairwiseAT.mat2Name.toLowerCase();
-                            overlayVal = (name1 === targetOverlayName) ? val1 : val2;
-                        } else if (pairwiseAT.mat1Name) {
-                            const targetBaseName = pairwiseAT.mat1Name.toLowerCase();
-                            overlayVal = (name1 === targetBaseName) ? val2 : val1;
-                        }
-
-                        const bitmask = (vTL === overlayVal ? 1 : 0) | (vTR === overlayVal ? 2 : 0) | (vBL === overlayVal ? 4 : 0) | (vBR === overlayVal ? 8 : 0);
-                        const m = pairwiseAT.mapping;
-                        const rawEntry = m[`grid_${bitmask}`] || m['grid_0'] || Object.values(m)[0];
-                        const entry = resolveSlotEntry(rawEntry, col, row);
-                        if (entry) {
-                            return {
-                                tx: entry.tx,
-                                ty: entry.ty,
-                                tilesetId: pairwiseAT.tilesetId,
-                                autotileId: pairwiseAT.id
-                            };
-                        }
+                    const bitmask = (vTL === overlayVal ? 1 : 0) | (vTR === overlayVal ? 2 : 0) | (vBL === overlayVal ? 4 : 0) | (vBR === overlayVal ? 8 : 0);
+                    const m = pairwiseAT.mapping;
+                    const rawEntry = m[DUALGRID_KEYS[bitmask]] || m.grid_0 || firstMappingEntry(m);
+                    const entry = resolveSlotEntry(rawEntry, col, row);
+                    if (entry) {
+                        return {
+                            tx: entry.tx,
+                            ty: entry.ty,
+                            tilesetId: pairwiseAT.tilesetId,
+                            autotileId: pairwiseAT.id
+                        };
                     }
                 }
             }
 
-            // Sub-case 2B: 3 or 4 Materials Present (Multi-Material Junction)
-            // Canvas rendering will use drawDualGridCellSubQuadrants to render seamless 4-corner slices.
-            // Provide dominant material base coordinates as fallback.
-            if (uniqueVals.length >= 3) {
-                const domMat = materialsPresent[materialsPresent.length - 1] || materialsPresent[0];
-                const activeTs = state.tilesets[state.activeTilesetIndex] || state.tilesets[0];
-                const tsId = domMat.tilesetId || (activeTs ? activeTs.id : '');
-                return {
-                    tx: domMat.tx || 0,
-                    ty: domMat.ty || 0,
-                    tilesetId: tsId,
-                    isDualGridComposite: true
-                };
+            // Sub-case 2A-Overlay: Exactly 2 materials connected by a direct 15-Tile Overlay autotile
+            if (uniqueCount === 2 && _materialsScratch.length === 2) {
+                const mLow = _materialsScratch[0];
+                const mHigh = _materialsScratch[1];
+                const nLow = String(mLow.name || '').toLowerCase();
+                const nHigh = String(mHigh.name || '').toLowerCase();
+                const directOverlayAT = (state.autotiles || []).find(a => {
+                    if (!a || (a.mode !== 'overlay_dualgrid' && !a.isOverlayMode)) return false;
+                    const am1 = String(a.mat1Name || '').toLowerCase();
+                    const am2 = String(a.mat2Name || '').toLowerCase();
+                    return (am1 === nLow && am2 === nHigh) || (am1 === nHigh && am2 === nLow);
+                });
+                if (directOverlayAT && directOverlayAT.mapping) {
+                    const am2 = String(directOverlayAT.mat2Name || '').toLowerCase();
+                    const baseMat = (am2 === nHigh) ? mLow : mHigh;
+                    const overMat = (am2 === nHigh) ? mHigh : mLow;
+                    const overVal = overMat.vertexVal;
+                    const bitmask = (vTL === overVal ? 1 : 0) | (vTR === overVal ? 2 : 0) | (vBL === overVal ? 4 : 0) | (vBR === overVal ? 8 : 0);
+                    const mapObj = directOverlayAT.mapping;
+                    const baseRaw = mapObj.grid_0;
+                    const baseEntry = baseRaw ? resolveSlotEntry(baseRaw, col, row) : null;
+                    const activeTs = state.tilesets[state.activeTilesetIndex] || state.tilesets[0];
+                    const baseTsId = (baseMat && baseMat.tilesetId) || directOverlayAT.tilesetId || (activeTs ? activeTs.id : '');
+                    const overRaw = mapObj[DUALGRID_KEYS[bitmask]] || mapObj.grid_15 || firstMappingEntry(mapObj);
+                    const overEntry = resolveSlotEntry(overRaw, col, row);
+                    const res = {
+                        tx: baseEntry ? baseEntry.tx : ((baseMat && baseMat.tx) || 0),
+                        ty: baseEntry ? baseEntry.ty : ((baseMat && baseMat.ty) || 0),
+                        tilesetId: baseTsId,
+                        autotileId: directOverlayAT.id,
+                        overlays: []
+                    };
+                    if (overEntry && bitmask > 0) {
+                        res.overlays.push({
+                            tx: overEntry.tx,
+                            ty: overEntry.ty,
+                            tilesetId: directOverlayAT.tilesetId,
+                            autotileId: directOverlayAT.id
+                        });
+                    }
+                    return res;
+                }
             }
 
-                // Priority 2: Layered Alpha Overlay Composite System (Option B - 46-Tile System)
-                // Base tile is lowest-priority material in this cell
-                const baseMat = materialsPresent[0] || { tx: 0, ty: 0, tilesetId: '' };
+            // Check whether ALL higher-priority materials in this multi-material junction have genuine
+            // transparent-cutout 15-Tile Alpha Overlay autotiles (`autotileHasTransparentCutout(a) === true`).
+            // If an `overlay_dualgrid` autotile uses 100% opaque tiles (e.g. `alpha_ground_set.png`), stacking
+            // it over a third material would paint opaque base pixels over neighbors—so fall through to Sub-case 2C
+            // (`isDualGridComposite: true` 16x16 sub-quadrant stitching) instead!
+            let hasOverlayAutotile = _materialsScratch.length >= 2;
+            for (let i = 1; i < _materialsScratch.length; i++) {
+                const overMat = _materialsScratch[i];
+                const overName = String(overMat.name || '').toLowerCase();
+                const hasCutout = (state.autotiles || []).some(a =>
+                    a && (a.mode === 'overlay_dualgrid' || a.isOverlayMode) &&
+                    ((a.mat2Name && String(a.mat2Name).toLowerCase() === overName) ||
+                     a.overlayMaterialId === overMat.id) &&
+                    autotileHasTransparentCutout(a)
+                );
+                if (!hasCutout) {
+                    hasOverlayAutotile = false;
+                    break;
+                }
+            }
+
+            // Sub-case 2B: Layered Alpha Overlay Composite System (supports 2, 3, or 4 materials!)
+            if (hasOverlayAutotile && _materialsScratch.length >= 2) {
+                const baseMat = _materialsScratch[0];
+                const baseNameLower = String((baseMat && baseMat.name) || '').toLowerCase();
                 const activeTs = state.tilesets[state.activeTilesetIndex] || state.tilesets[0];
                 const baseTsId = (baseMat && baseMat.tilesetId) || (at ? at.tilesetId : (activeTs ? activeTs.id : ''));
-                
+
                 let resultTile = {
                     tx: (baseMat && baseMat.tx) || 0,
                     ty: (baseMat && baseMat.ty) || 0,
                     tilesetId: baseTsId,
+                    autotileId: at ? at.id : undefined,
                     overlays: []
                 };
 
-                // Evaluate higher-priority overlay materials in ascending priority order
-                for (let i = 1; i < materialsPresent.length; i++) {
-                    const overMat = materialsPresent[i];
-                    const overName = overMat.name.toLowerCase();
+                for (let i = 1; i < _materialsScratch.length; i++) {
+                    const overMat = _materialsScratch[i];
+                    const overName = String(overMat.name || '').toLowerCase();
+                    const overVal = overMat.vertexVal;
 
-                    // Find overlay autotile definition for overMat
-                    let overlayAT = state.autotiles.find(a => 
-                        (a.mode === 'overlay_dualgrid' || a.isOverlayMode) &&
-                        ((a.mat1Name && a.mat1Name.toLowerCase() === overName) || 
-                         (a.mat2Name && a.mat2Name.toLowerCase() === overName) || 
-                         a.overlayMaterialId === overMat.id)
+                    const overlayAT = (state.autotiles || []).find(a =>
+                        a && (a.mode === 'overlay_dualgrid' || a.isOverlayMode) &&
+                        (a.mat1Name && String(a.mat1Name).toLowerCase() === baseNameLower) &&
+                        ((a.mat2Name && String(a.mat2Name).toLowerCase() === overName) ||
+                         a.overlayMaterialId === overMat.id) &&
+                        autotileHasTransparentCutout(a)
+                    ) || (state.autotiles || []).find(a =>
+                        a && (a.mode === 'overlay_dualgrid' || a.isOverlayMode) &&
+                        ((a.mat2Name && String(a.mat2Name).toLowerCase() === overName) ||
+                         a.overlayMaterialId === overMat.id) &&
+                        autotileHasTransparentCutout(a)
                     );
 
-                    // Fallback to any autotile tied to overMat
-                    if (!overlayAT && overMat.autotileIds && overMat.autotileIds.length > 0) {
-                        overlayAT = state.autotiles.find(a => a.id === overMat.autotileIds[0]);
-                    }
-
-                    if (overlayAT) {
-                        const overVal = overMat.vertexVal;
+                    if (overlayAT && overlayAT.mapping) {
                         const bitmask = (vTL === overVal ? 1 : 0) | (vTR === overVal ? 2 : 0) | (vBL === overVal ? 4 : 0) | (vBR === overVal ? 8 : 0);
                         const m = overlayAT.mapping;
-                        const rawEntry = m[`grid_${bitmask}`] || m['grid_15'] || m['grid_0'] || Object.values(m)[0];
+                        const rawEntry = m[DUALGRID_KEYS[bitmask]] || m.grid_15 || m.grid_0 || firstMappingEntry(m);
                         const entry = resolveSlotEntry(rawEntry, col, row);
 
                         if (entry) {
                             if (bitmask === 15) {
-                                // 100% Solid Overlay replaces base tile completely
                                 resultTile = {
                                     tx: entry.tx,
                                     ty: entry.ty,
@@ -668,7 +552,6 @@
                                     overlays: []
                                 };
                             } else if (bitmask > 0) {
-                                // Transparent overlay shape stacked over base
                                 resultTile.overlays.push({
                                     tx: entry.tx,
                                     ty: entry.ty,
@@ -676,134 +559,228 @@
                                     autotileId: overlayAT.id
                                 });
                             }
-                        } else if (typeof overMat.tx === 'number' && typeof overMat.ty === 'number') {
-                            // Standalone material fallback when no overlay autotile mapping exists
-                            const overVal = overMat.vertexVal;
-                            const bitmask = (vTL === overVal ? 1 : 0) | (vTR === overVal ? 2 : 0) | (vBL === overVal ? 4 : 0) | (vBR === overVal ? 8 : 0);
-                            if (bitmask === 15) {
-                                resultTile = {
-                                    tx: overMat.tx,
-                                    ty: overMat.ty,
-                                    tilesetId: overMat.tilesetId || baseTsId,
-                                    overlays: []
-                                };
-                            } else if (bitmask > 0) {
-                                resultTile.overlays.push({
-                                    tx: overMat.tx,
-                                    ty: overMat.ty,
-                                    tilesetId: overMat.tilesetId || baseTsId
-                                });
-                            }
                         }
                     }
                 }
-
                 return resultTile;
+            }
+
+            // Sub-case 2C: Multi-material sub-quadrant junction (3/4 materials, or 2 materials without direct pair)
+            const domMat = _materialsScratch[_materialsScratch.length - 1] || _materialsScratch[0];
+            const activeTs = state.tilesets[state.activeTilesetIndex] || state.tilesets[0];
+            const tsId = (domMat && domMat.tilesetId) || (activeTs ? activeTs.id : '');
+            return {
+                tx: (domMat && domMat.tx) || 0,
+                ty: (domMat && domMat.ty) || 0,
+                tilesetId: tsId,
+                autotileId: at ? at.id : undefined,
+                isDualGridComposite: true
+            };
         }
 
         return null;
     }
 
-    /** 
-     * Helper: Selects tile variation from slot entry using Smart-Anchor probability thresholds
-     * and deterministic spatial hash (with optional organic clumping).
+    /**
+     * Resolves Dual-Grid 4-corner vertex state + decoupled 2.5D `elevationVertices` (`cliff_6x5`)
+     * depth-sorted overlays for cell at `(col, row)`.
+     */
+    function getDualGridTileForCell(layerIndex, col, row, autotileId) {
+        ensureCaches();
+        const at = autotileId ? _autotileById.get(autotileId) : null;
+        const layer = (typeof layerIndex === 'object' && layerIndex !== null) ? layerIndex : state.mapLayers[layerIndex];
+        if (!layer) return null;
+
+        const groundResult = resolveFlatDualGridTile(layer, col, row, at);
+        const cliffElev = root.TileWeaver.cliffElevation;
+
+        if (
+            Array.isArray(layer.elevationVertices) &&
+            layer.elevationVertices.length > 0 &&
+            cliffElev &&
+            typeof cliffElev.resolveCliffOverlaysForCell === 'function'
+        ) {
+            const cliffOverlays = cliffElev.resolveCliffOverlaysForCell(layer, col, row, groundResult);
+            if (cliffOverlays && cliffOverlays.length > 0) {
+                if (!groundResult) {
+                    return {
+                        tx: -1,
+                        ty: -1,
+                        isOverlayOnly: true,
+                        tilesetId: cliffOverlays[0].tilesetId,
+                        autotileId: cliffOverlays[0].autotileId,
+                        overlays: cliffOverlays
+                    };
+                }
+                const mergedOverlays = Array.isArray(groundResult.overlays) && groundResult.overlays.length > 0
+                    ? groundResult.overlays.concat(cliffOverlays)
+                    : cliffOverlays;
+                return Object.assign({}, groundResult, { overlays: mergedOverlays });
+            }
+        }
+
+        return groundResult;
+    }
+
+    /**
+     * Selects tile variation from slot entry using Smart-Anchor probability thresholds
+     * and deterministic spatial hash.
      */
     function resolveSlotEntry(rawEntry, col, row, distributionMode = 'uniform') {
         if (!rawEntry) return null;
-        if (Array.isArray(rawEntry) && rawEntry.length > 0) {
+        if (Array.isArray(rawEntry)) {
+            if (rawEntry.length === 0) return null;
             if (rawEntry.length === 1) return rawEntry[0];
 
-            // 1. Generate Deterministic PRNG Seed
             let seed;
             if (distributionMode === 'organic') {
-                // Coherent quantized spatial block hash with micro-jitter (preserves strict uniform distribution across [0, 1))
                 seed = (Math.abs(Math.sin(Math.floor(col * 0.25) * 12.9898 + Math.floor(row * 0.25) * 78.233 + (col % 4) * 0.17 + (row % 4) * 0.23) * 43758.5453)) % 1.0;
             } else {
-                // High-frequency uniform spatial hash
                 seed = Math.abs(Math.sin(col * 12.9898 + row * 78.233) * 43758.5453) % 1.0;
             }
 
-            // 2. Check if entries use Smart-Anchor rate model or legacy weights
-            const hasRates = rawEntry.some(v => typeof v.rate === 'number');
+            let hasRates = false;
+            for (let i = 0; i < rawEntry.length; i++) {
+                if (rawEntry[i] && typeof rawEntry[i].rate === 'number') {
+                    hasRates = true;
+                    break;
+                }
+            }
+
             if (hasRates) {
-                // Smart-Anchor Model: Index 0 is Base Anchor
                 let decoratorSum = 0;
                 for (let i = 1; i < rawEntry.length; i++) {
                     decoratorSum += Math.max(0, parseFloat(rawEntry[i].rate) || 0);
                 }
-                const baseRate = Math.max(0, 100 - decoratorSum);
-                const baseThreshold = baseRate / 100.0;
-
-                if (seed < baseThreshold) {
-                    return rawEntry[0];
-                }
+                const baseThreshold = Math.max(0, 100 - decoratorSum) / 100.0;
+                if (seed < baseThreshold) return rawEntry[0];
 
                 let cumulative = baseThreshold;
                 for (let i = 1; i < rawEntry.length; i++) {
-                    const r = Math.max(0, parseFloat(rawEntry[i].rate) || 0);
-                    cumulative += (r / 100.0);
-                    if (seed <= cumulative) {
-                        return rawEntry[i];
-                    }
-                }
-                return rawEntry[0];
-            } else {
-                // Legacy Weight fallback
-                const totalWeight = rawEntry.reduce((sum, v) => sum + (v.weight || 100), 0);
-                let accum = 0;
-                for (let i = 0; i < rawEntry.length; i++) {
-                    accum += (rawEntry[i].weight || 100) / (totalWeight || 1);
-                    if (seed <= accum) {
-                        return rawEntry[i];
-                    }
+                    cumulative += Math.max(0, parseFloat(rawEntry[i].rate) || 0) / 100.0;
+                    if (seed <= cumulative) return rawEntry[i];
                 }
                 return rawEntry[0];
             }
+
+            let totalWeight = 0;
+            for (let i = 0; i < rawEntry.length; i++) {
+                totalWeight += (rawEntry[i] && rawEntry[i].weight) || 100;
+            }
+            let accum = 0;
+            for (let i = 0; i < rawEntry.length; i++) {
+                accum += ((rawEntry[i] && rawEntry[i].weight) || 100) / (totalWeight || 1);
+                if (seed <= accum) return rawEntry[i];
+            }
+            return rawEntry[0];
         }
         return rawEntry;
     }
 
     /**
-     * Re-evaluates autotile mapping for cell at (col, row) and updates `{ tx, ty }`.
-     * @param {number} layerIndex - Target layer index.
-     * @param {number} col - Cell column.
-     * @param {number} row - Cell row.
+     * Re-evaluates autotile mapping for cell at (col, row) and updates `{ tx, ty, tilesetId, overlays, isDualGridComposite }`.
      */
     function updateAutotileCell(layerIndex, col, row) {
         if (col < 0 || col >= state.mapWidth || row < 0 || row >= state.mapHeight) return;
         const layer = state.mapLayers[layerIndex];
+        if (!layer || !layer.data || !layer.data[row]) return;
         const cell = layer.data[row][col];
+        const cliffElev = root.TileWeaver.cliffElevation;
+
+        if (cell && cell.isOverlayOnly) {
+            if (cliffElev && typeof cliffElev.resolveCliffOverlaysForCell === 'function') {
+                const cliffOvs = cliffElev.resolveCliffOverlaysForCell(layer, col, row, null);
+                if (cliffOvs && cliffOvs.length > 0) {
+                    cell.overlays = cliffOvs;
+                    cell.tilesetId = cliffOvs[0].tilesetId || cell.tilesetId;
+                    cell.autotileId = cliffOvs[0].autotileId || cell.autotileId;
+                } else {
+                    layer.data[row][col] = null;
+                }
+            }
+            return;
+        }
+
         if (cell && cell.autotileId && !cell.isStaticAutotile) {
-            const at = state.autotiles.find(a => a.id === cell.autotileId);
-            const sub = (at && at.mode === 'dualgrid')
+            ensureCaches();
+            const at = _autotileById.get(cell.autotileId);
+            const isDual = at && (at.mode === 'dualgrid' || at.mode === 'overlay_dualgrid' || at.isOverlayMode);
+            const sub = isDual
                 ? getDualGridTileForCell(layerIndex, col, row, cell.autotileId)
                 : getAutotileTileForCell(layerIndex, col, row, cell.autotileId);
 
             if (sub) {
                 cell.tx = sub.tx;
                 cell.ty = sub.ty;
+                if (sub.tilesetId) cell.tilesetId = sub.tilesetId;
+                if (isDual) {
+                    if (sub.overlays && sub.overlays.length > 0) {
+                        cell.overlays = sub.overlays;
+                    } else {
+                        delete cell.overlays;
+                    }
+                } else if (cliffElev && typeof cliffElev.resolveCliffOverlaysForCell === 'function' && Array.isArray(layer.elevationVertices)) {
+                    const cliffOvs = cliffElev.resolveCliffOverlaysForCell(layer, col, row, cell);
+                    if (cliffOvs && cliffOvs.length > 0) {
+                        cell.overlays = cliffOvs;
+                    } else {
+                        delete cell.overlays;
+                    }
+                } else if (sub.overlays && sub.overlays.length > 0) {
+                    cell.overlays = sub.overlays;
+                } else {
+                    delete cell.overlays;
+                }
+                if (sub.isDualGridComposite) {
+                    cell.isDualGridComposite = true;
+                } else {
+                    delete cell.isDualGridComposite;
+                }
+                if (sub.isOverlayOnly) {
+                    cell.isOverlayOnly = true;
+                } else {
+                    delete cell.isOverlayOnly;
+                }
             }
         }
     }
 
     /**
-     * Composites a single autotile cell using 4 independent sub-quadrants (TL, TR, BL, BR).
-     * Enables seamless corner transitions without visual seam artifacts.
-     * 
-     * @returns {boolean} Returns true if compositing was handled.
+     * Composites a single 47-tile / 9-slice autotile cell using 4 independent sub-quadrants (TL, TR, BL, BR).
      */
     function drawAutotileCellSubQuadrants(ctx, layerIndex, col, row, cell, ts) {
+        if (!cell || !cell.autotileId || !ts || !ts.image) return false;
+        ensureCaches();
+        const at = _autotileById.get(cell.autotileId);
+        if (
+            !at ||
+            !at.mapping ||
+            at.mode === 'dualgrid' ||
+            at.mode === 'overlay_dualgrid' ||
+            at.isOverlayMode ||
+            at.mode === 'cliff_6x5' ||
+            at.isCliff ||
+            at.mode === '16tile' ||
+            at.mode === 'wall_9x3' ||
+            at.mode === 'wall' ||
+            at.isWall ||
+            at.mode === '25tile'
+        ) {
+            return false;
+        }
+
         const half = state.TILE_SIZE / 2;
         const margin = ts.margin || 0;
         const spacing = ts.spacing || 0;
-        const at = state.autotiles.find(a => a.id === cell.autotileId);
-        if (!at || at.mode === 'dualgrid' || at.mode === 'overlay_dualgrid' || at.mode === 'cliff_vstretch' || at.isCliff || at.mode === '16tile' || at.mode === 'wall_9x3' || at.mode === 'wall' || at.isWall) return false;
         const m = at.mapping;
+        const layer = state.mapLayers[layerIndex];
+        if (!layer || !layer.data) return false;
 
         function sameAT(c, r) {
             if (c < 0 || c >= state.mapWidth || r < 0 || r >= state.mapHeight) return true;
-            const targetCell = state.mapLayers[layerIndex].data[r][c];
-            return targetCell && targetCell.autotileId === cell.autotileId;
+            const rRow = layer.data[r];
+            const targetCell = rRow ? rRow[c] : null;
+            return !!(targetCell && targetCell.autotileId === cell.autotileId);
         }
 
         const n = sameAT(col, row - 1);
@@ -815,178 +792,112 @@
         const sw = sameAT(col - 1, row + 1);
         const se = sameAT(col + 1, row + 1);
 
-        const defaultTile = m.center || m.solid || Object.values(m)[0];
+        const defaultTile = m.center || m.solid || firstMappingEntry(m);
         if (!defaultTile) return false;
 
-        // Top-Left Quadrant
-        let quadTL = defaultTile;
-        if (!n && !w) quadTL = m.topLeft || quadTL;
-        else if (!n && w) quadTL = m.top || quadTL;
-        else if (n && !w) quadTL = m.left || quadTL;
-        else if (n && w && !nw) quadTL = m.innerTL || m.center || quadTL;
-        else quadTL = m.center || quadTL;
+        let rawTL = defaultTile;
+        if (!n && !w) rawTL = m.topLeft || rawTL;
+        else if (!n && w) rawTL = m.top || rawTL;
+        else if (n && !w) rawTL = m.left || rawTL;
+        else if (n && w && !nw) rawTL = m.innerTL || m.center || rawTL;
+        else rawTL = m.center || rawTL;
 
-        // Top-Right Quadrant
-        let quadTR = defaultTile;
-        if (!n && !e) quadTR = m.topRight || quadTR;
-        else if (!n && e) quadTR = m.top || quadTR;
-        else if (n && !e) quadTR = m.right || quadTR;
-        else if (n && e && !ne) quadTR = m.innerTR || m.center || quadTR;
-        else quadTR = m.center || quadTR;
+        let rawTR = defaultTile;
+        if (!n && !e) rawTR = m.topRight || rawTR;
+        else if (!n && e) rawTR = m.top || rawTR;
+        else if (n && !e) rawTR = m.right || rawTR;
+        else if (n && e && !ne) rawTR = m.innerTR || m.center || rawTR;
+        else rawTR = m.center || rawTR;
 
-        // Bottom-Left Quadrant
-        let quadBL = defaultTile;
-        if (!s && !w) quadBL = m.bottomLeft || quadBL;
-        else if (!s && w) quadBL = m.bottom || quadBL;
-        else if (s && !w) quadBL = m.left || quadBL;
-        else if (s && w && !sw) quadBL = m.innerBL || m.center || quadBL;
-        else quadBL = m.center || quadBL;
+        let rawBL = defaultTile;
+        if (!s && !w) rawBL = m.bottomLeft || rawBL;
+        else if (!s && w) rawBL = m.bottom || rawBL;
+        else if (s && !w) rawBL = m.left || rawBL;
+        else if (s && w && !sw) rawBL = m.innerBL || m.center || rawBL;
+        else rawBL = m.center || rawBL;
 
-        // Bottom-Right Quadrant
-        let quadBR = defaultTile;
-        if (!s && !e) quadBR = m.bottomRight || quadBR;
-        else if (!s && e) quadBR = m.bottom || quadBR;
-        else if (s && !e) quadBR = m.right || quadBR;
-        else if (s && e && !se) quadBR = m.innerBR || m.center || quadBR;
-        else quadBR = m.center || quadBR;
+        let rawBR = defaultTile;
+        if (!s && !e) rawBR = m.bottomRight || rawBR;
+        else if (!s && e) rawBR = m.bottom || rawBR;
+        else if (s && !e) rawBR = m.right || rawBR;
+        else if (s && e && !se) rawBR = m.innerBR || m.center || rawBR;
+        else rawBR = m.center || rawBR;
 
-        /** Render sub-quadrant onto main canvas */
+        const qTL = resolveSlotEntry(rawTL, col, row);
+        const qTR = resolveSlotEntry(rawTR, col, row);
+        const qBL = resolveSlotEntry(rawBL, col, row);
+        const qBR = resolveSlotEntry(rawBR, col, row);
+
         const drawSubQuad = (q, isRight, isBottom) => {
-            if (!q) return;
+            if (!q || typeof q.tx !== 'number' || typeof q.ty !== 'number') return;
             const srcX = margin + q.tx * (state.TILE_SIZE + spacing) + (isRight ? half : 0);
             const srcY = margin + q.ty * (state.TILE_SIZE + spacing) + (isBottom ? half : 0);
             const destX = col * state.TILE_SIZE + (isRight ? half : 0);
             const destY = row * state.TILE_SIZE + (isBottom ? half : 0);
-
             ctx.drawImage(ts.image, srcX, srcY, half, half, destX, destY, half, half);
         };
 
-        drawSubQuad(quadTL, false, false);
-        drawSubQuad(quadTR, true, false);
-        drawSubQuad(quadBL, false, true);
-        drawSubQuad(quadBR, true, true);
-
+        drawSubQuad(qTL, false, false);
+        drawSubQuad(qTR, true, false);
+        drawSubQuad(qBL, false, true);
+        drawSubQuad(qBR, true, true);
         return true;
     }
 
     /**
-     * Evaluates 3-tier vertical cliffside autotiling (Top Rim, Middle Face, Bottom Base Footing, Side Drops).
-     * Standardized 6x3 Dual-Grid Ground Top + 6x2 Cliff Wall Side Extension format.
+     * Finds the registered pairwise autotile definition connecting matA and matB.
+     * @param {Object} matA
+     * @param {Object} matB
+     * @param {boolean} [includeOverlayPairs=false] - Also match pairwise `overlay_dualgrid` definitions for 16x16 sub-quadrant corner stitching.
      */
-    function getCliffAutotileTileForCell(layerIndex, col, row, autotileId) {
-        const at = state.autotiles.find(a => a.id === autotileId);
-        if (!at) return null;
-        const m = at.mapping || {};
+    function findPairwiseAutotile(matA, matB, includeOverlayPairs = false) {
+        if (!matA || !matB || matA.id === matB.id) return null;
+        ensureCaches();
+        const nameA = String(matA.name || '').toLowerCase();
+        const nameB = String(matB.name || '').toLowerCase();
+        if (!nameA || !nameB) return null;
 
-        function sameAT(c, r) {
-            if (c < 0 || c >= state.mapWidth || r < 0 || r >= state.mapHeight) return false;
-            const layer = state.mapLayers[layerIndex];
-            const cell = layer && layer.data && layer.data[r] ? layer.data[r][c] : null;
-            return !!(cell && cell.autotileId === autotileId);
+        const matchesPair = (a) => {
+            if (!a) return false;
+            const m1 = a.mat1Name ? String(a.mat1Name).toLowerCase() : '';
+            const m2 = a.mat2Name ? String(a.mat2Name).toLowerCase() : '';
+            if (a.mode === 'dualgrid' && !a.isOverlayMode) {
+                return (m1 === nameA && m2 === nameB) || (m1 === nameB && m2 === nameA);
+            }
+            if (includeOverlayPairs && (a.mode === 'overlay_dualgrid' || a.isOverlayMode)) {
+                return (m1 === nameA && m2 === nameB) || (m1 === nameB && m2 === nameA);
+            }
+            return false;
+        };
+
+        if (state.activeAutotileId) {
+            const activeCand = _autotileById.get(state.activeAutotileId);
+            if (matchesPair(activeCand)) return activeCand;
         }
 
-        const n = sameAT(col, row - 1);
-        const s = sameAT(col, row + 1);
-        const w = sameAT(col - 1, row);
-        const e = sameAT(col + 1, row);
-
-        let entry = null;
-
-        // 1. Top Row of Vertical Wall Face (No North cliff neighbor, but has South cliff neighbor)
-        if (!n && s) {
-            if (!w && !e) entry = resolveSlotEntry(m['cliff_face_mid'] || m['cliff_drop_side'], col, row);
-            else if (!w && e) entry = resolveSlotEntry(m['cliff_face_l'] || m['cliff_face_mid'], col, row);
-            else if (w && !e) entry = resolveSlotEntry(m['cliff_face_r'] || m['cliff_face_mid'], col, row);
-            else entry = resolveSlotEntry(m['cliff_face_mid'] || m['grid_0'] || Object.values(m)[0], col, row);
+        const atArr = state.autotiles || [];
+        for (let i = atArr.length - 1; i >= 0; i--) {
+            if (matchesPair(atArr[i])) return atArr[i];
         }
-
-        // 2. Bottom Base Footing (Has North cliff neighbor, no South cliff neighbor)
-        else if (n && !s) {
-            if (!w && !e) entry = resolveSlotEntry(m['cliff_base_shadow'] || m['cliff_base_bl'] || m['cliff_base_br'], col, row);
-            else if (!w && e) entry = resolveSlotEntry(m['cliff_base_bl'] || m['cliff_base_shadow'], col, row);
-            else if (w && !e) entry = resolveSlotEntry(m['cliff_base_br'] || m['cliff_base_shadow'], col, row);
-            else entry = resolveSlotEntry(m['cliff_base_shadow'] || m['cliff_base_bl'], col, row);
-        }
-
-        // 3. Middle Vertical Wall Face (Has both North and South cliff neighbors)
-        else if (n && s) {
-            if (!w && !e) entry = resolveSlotEntry(m['cliff_face_mid'] || m['cliff_drop_side'], col, row);
-            else if (!w && e) entry = resolveSlotEntry(m['cliff_face_l'] || m['cliff_face_mid'], col, row);
-            else if (w && !e) entry = resolveSlotEntry(m['cliff_face_r'] || m['cliff_face_mid'], col, row);
-            else entry = resolveSlotEntry(m['cliff_face_mid'] || m['grid_0'] || Object.values(m)[0], col, row);
-        }
-
-        if (!entry) {
-            entry = resolveSlotEntry(m['cliff_face_mid'] || m['grid_12'] || m['grid_0'] || Object.values(m)[0], col, row);
-        }
-
-        if (entry) {
-            return {
-                tx: entry.tx,
-                ty: entry.ty,
-                tilesetId: at.tilesetId,
-                autotileId: at.id
-            };
-        }
-
         return null;
     }
 
     /**
-     * Finds the registered pairwise autotile definition connecting matA and matB.
-     * @param {Object} matA - First material swatch.
-     * @param {Object} matB - Second material swatch.
-     * @returns {Object|null} Registered autotile object or null.
-     */
-    function findPairwiseAutotile(matA, matB) {
-        if (!matA || !matB || matA.id === matB.id) return null;
-        const nameA = matA.name.toLowerCase();
-        const nameB = matB.name.toLowerCase();
-
-        const matchesPair = (a) => a && (
-            (a.mode === 'dualgrid' && !a.isOverlayMode && (
-                (a.mat1Name && a.mat1Name.toLowerCase() === nameA && a.mat2Name && a.mat2Name.toLowerCase() === nameB) ||
-                (a.mat1Name && a.mat1Name.toLowerCase() === nameB && a.mat2Name && a.mat2Name.toLowerCase() === nameA)
-            )) ||
-            ((a.isCliff || a.mode === 'cliff_vstretch') && (
-                (a.mat1Name && a.mat1Name.toLowerCase() === nameB && ((a.mat3Name && a.mat3Name.toLowerCase() === nameA) || (a.mat2Name && a.mat2Name.toLowerCase() === nameA))) ||
-                (a.mat1Name && a.mat1Name.toLowerCase() === nameA && ((a.mat3Name && a.mat3Name.toLowerCase() === nameB) || (a.mat2Name && a.mat2Name.toLowerCase() === nameB)))
-            ))
-        );
-
-        let found = state.autotiles.find(a => a.id === state.activeAutotileId && matchesPair(a));
-        if (!found) {
-            for (let i = state.autotiles.length - 1; i >= 0; i--) {
-                if (matchesPair(state.autotiles[i])) {
-                    found = state.autotiles[i];
-                    break;
-                }
-            }
-        }
-        return found || null;
-    }
-
-    /**
      * Resolves the source tile coordinates and tileset for a single 16x16 quadrant (0=TL, 1=TR, 2=BL, 3=BR).
-     * Evaluates local corner vertex interactions and pairwise autotiles.
      */
     function resolveDualGridQuadrantTile(col, row, vTL, vTR, vBL, vBR, quadIndex) {
-        const swatches = window.TileWeaver.terrainSwatches;
-        if (!swatches) return null;
-
         const quadAnchorVal = (quadIndex === 0) ? vTL : (quadIndex === 1 ? vTR : (quadIndex === 2 ? vBL : vBR));
-        const anchorMat = swatches.getMaterialByVertexValue(quadAnchorVal);
+        const anchorMat = getMaterialByValFast(quadAnchorVal);
         if (!anchorMat) return null;
 
-        // Identify neighbor vertices for this specific quadrant
         let vHoriz, vVert, vDiag;
-        if (quadIndex === 0) { // TL (0, 0)
+        if (quadIndex === 0) {
             vHoriz = vTR; vVert = vBL; vDiag = vBR;
-        } else if (quadIndex === 1) { // TR (1, 0)
+        } else if (quadIndex === 1) {
             vHoriz = vTL; vVert = vBR; vDiag = vBL;
-        } else if (quadIndex === 2) { // BL (0, 1)
+        } else if (quadIndex === 2) {
             vHoriz = vBR; vVert = vTL; vDiag = vTR;
-        } else { // BR (1, 1)
+        } else {
             vHoriz = vBL; vVert = vTR; vDiag = vTL;
         }
 
@@ -994,141 +905,101 @@
         let isHorizTransition = false;
         let isVertTransition = false;
 
-        // Case 1: All 3 neighbors equal anchor -> pure uniform material
         if (vHoriz === quadAnchorVal && vVert === quadAnchorVal && vDiag === quadAnchorVal) {
             partnerVal = null;
-        }
-        // Case 2: One neighbor direction is same as anchor, the other differs
-        else if (vHoriz === quadAnchorVal && vVert !== quadAnchorVal) {
+        } else if (vHoriz === quadAnchorVal && vVert !== quadAnchorVal) {
             partnerVal = vVert;
             isVertTransition = true;
-        }
-        else if (vVert === quadAnchorVal && vHoriz !== quadAnchorVal) {
+        } else if (vVert === quadAnchorVal && vHoriz !== quadAnchorVal) {
             partnerVal = vHoriz;
             isHorizTransition = true;
-        }
-        // Case 3: Both horizontal and vertical neighbors differ from anchor
-        else if (vHoriz !== quadAnchorVal && vVert !== quadAnchorVal) {
+        } else if (vHoriz !== quadAnchorVal && vVert !== quadAnchorVal) {
             if (vHoriz === vVert) {
                 partnerVal = vHoriz;
+            } else if (vVert === vDiag) {
+                partnerVal = vHoriz;
+                isHorizTransition = true;
+            } else if (vHoriz === vDiag) {
+                partnerVal = vVert;
+                isVertTransition = true;
             } else {
-                // Two distinct neighbor materials!
-                // If the opposite vertical half is uniform (e.g. both top vertices are Water or both bottom are Grass),
-                // the active transition across THIS half is horizontal (e.g. Sand meeting Dirt)!
-                if (vVert === vDiag) {
+                const matHoriz = getMaterialByValFast(vHoriz);
+                const matVert = getMaterialByValFast(vVert);
+                const pairHoriz = findPairwiseAutotile(anchorMat, matHoriz, true);
+                const pairVert = findPairwiseAutotile(anchorMat, matVert, true);
+                if (pairHoriz && !pairVert) {
                     partnerVal = vHoriz;
                     isHorizTransition = true;
-                } else if (vHoriz === vDiag) {
+                } else if (pairVert && !pairHoriz) {
                     partnerVal = vVert;
                     isVertTransition = true;
                 } else {
-                    const matHoriz = swatches.getMaterialByVertexValue(vHoriz);
-                    const matVert = swatches.getMaterialByVertexValue(vVert);
-                    const pairHoriz = findPairwiseAutotile(anchorMat, matHoriz);
-                    const pairVert = findPairwiseAutotile(anchorMat, matVert);
-                    if (pairHoriz && !pairVert) {
+                    const prioHoriz = matHoriz ? (matHoriz.priority || 0) : 0;
+                    const prioVert = matVert ? (matVert.priority || 0) : 0;
+                    if (prioHoriz >= prioVert) {
                         partnerVal = vHoriz;
                         isHorizTransition = true;
-                    } else if (pairVert && !pairHoriz) {
+                    } else {
                         partnerVal = vVert;
                         isVertTransition = true;
-                    } else {
-                        const prioHoriz = matHoriz ? (matHoriz.priority || 0) : 0;
-                        const prioVert = matVert ? (matVert.priority || 0) : 0;
-                        if (prioHoriz >= prioVert) {
-                            partnerVal = vHoriz;
-                            isHorizTransition = true;
-                        } else {
-                            partnerVal = vVert;
-                            isVertTransition = true;
-                        }
                     }
                 }
             }
-        }
-        // Case 4: Only diagonal neighbor differs
-        else if (vDiag !== quadAnchorVal) {
+        } else if (vDiag !== quadAnchorVal) {
             partnerVal = vDiag;
         }
 
         const activeTs = state.tilesets[state.activeTilesetIndex] || state.tilesets[0];
 
         if (partnerVal === null) {
-            // Uniform quadrant: use anchor material's solid base tile
             const tsId = anchorMat.tilesetId || (activeTs ? activeTs.id : '');
             return { tx: anchorMat.tx || 0, ty: anchorMat.ty || 0, tilesetId: tsId };
         }
 
-        const partnerMat = swatches.getMaterialByVertexValue(partnerVal);
+        const partnerMat = getMaterialByValFast(partnerVal);
         if (!partnerMat) {
             return { tx: anchorMat.tx || 0, ty: anchorMat.ty || 0, tilesetId: anchorMat.tilesetId || (activeTs ? activeTs.id : '') };
         }
 
-        // Find pairwise autotile between anchorMat and partnerMat
-        const pairAT = findPairwiseAutotile(anchorMat, partnerMat);
+        const pairAT = findPairwiseAutotile(anchorMat, partnerMat, true);
         if (pairAT && pairAT.mapping) {
             let overlayVal = partnerVal;
-            let baseVal = quadAnchorVal;
-            const nameAnchor = anchorMat.name.toLowerCase();
+            const nameAnchor = String(anchorMat.name || '').toLowerCase();
             if (pairAT.mat2Name) {
-                const targetOverlayName = pairAT.mat2Name.toLowerCase();
-                overlayVal = (nameAnchor === targetOverlayName) ? quadAnchorVal : partnerVal;
-                baseVal = (nameAnchor === targetOverlayName) ? partnerVal : quadAnchorVal;
+                overlayVal = (nameAnchor === String(pairAT.mat2Name).toLowerCase()) ? quadAnchorVal : partnerVal;
             } else if (pairAT.mat1Name) {
-                const targetBaseName = pairAT.mat1Name.toLowerCase();
-                overlayVal = (nameAnchor === targetBaseName) ? partnerVal : quadAnchorVal;
-                baseVal = (nameAnchor === targetBaseName) ? quadAnchorVal : partnerVal;
+                overlayVal = (nameAnchor === String(pairAT.mat1Name).toLowerCase()) ? partnerVal : quadAnchorVal;
             }
 
             let bitmask = 0;
-
             if (isHorizTransition) {
-                // Active transition is horizontal across columns (Left Column vs Right Column)
-                // Use the active row's vertex pair to project across columns consistently
                 const col0Val = (quadIndex === 0 || quadIndex === 1) ? vTL : vBL;
                 const col1Val = (quadIndex === 0 || quadIndex === 1) ? vTR : vBR;
-
                 const isCol0Overlay = (col0Val === overlayVal);
                 const isCol1Overlay = (col1Val === overlayVal);
-
-                bitmask = (isCol0Overlay ? 1 : 0) |
-                          (isCol1Overlay ? 2 : 0) |
-                          (isCol0Overlay ? 4 : 0) |
-                          (isCol1Overlay ? 8 : 0);
+                bitmask = (isCol0Overlay ? 1 : 0) | (isCol1Overlay ? 2 : 0) | (isCol0Overlay ? 4 : 0) | (isCol1Overlay ? 8 : 0);
             } else if (isVertTransition) {
-                // Active transition is vertical across rows (Top Row vs Bottom Row)
-                // Use the active column's vertex pair to project across rows consistently
                 const row0Val = (quadIndex === 0 || quadIndex === 2) ? vTL : vTR;
                 const row1Val = (quadIndex === 0 || quadIndex === 2) ? vBL : vBR;
-
                 const isRow0Overlay = (row0Val === overlayVal);
                 const isRow1Overlay = (row1Val === overlayVal);
-
-                bitmask = (isRow0Overlay ? 1 : 0) |
-                          (isRow0Overlay ? 2 : 0) |
-                          (isRow1Overlay ? 4 : 0) |
-                          (isRow1Overlay ? 8 : 0);
+                bitmask = (isRow0Overlay ? 1 : 0) | (isRow0Overlay ? 2 : 0) | (isRow1Overlay ? 4 : 0) | (isRow1Overlay ? 8 : 0);
             } else {
-                // General 4-corner bitmask evaluation
-                bitmask = (vTL === overlayVal ? 1 : 0) |
-                          (vTR === overlayVal ? 2 : 0) |
-                          (vBL === overlayVal ? 4 : 0) |
-                          (vBR === overlayVal ? 8 : 0);
+                bitmask = (vTL === overlayVal ? 1 : 0) | (vTR === overlayVal ? 2 : 0) | (vBL === overlayVal ? 4 : 0) | (vBR === overlayVal ? 8 : 0);
             }
 
             const m = pairAT.mapping;
-            const rawEntry = m[`grid_${bitmask}`] || m['grid_0'] || Object.values(m)[0];
+            const rawEntry = m[DUALGRID_KEYS[bitmask]] || m.grid_0 || firstMappingEntry(m);
             const entry = resolveSlotEntry(rawEntry, col, row);
             if (entry) {
                 return {
                     tx: entry.tx,
                     ty: entry.ty,
-                    tilesetId: pairAT.tilesetId || (state.tilesets[state.activeTilesetIndex]?.id || '')
+                    tilesetId: pairAT.tilesetId || (activeTs ? activeTs.id : '')
                 };
             }
         }
 
-        // Fallback: Solid anchor tile
         return {
             tx: anchorMat.tx || 0,
             ty: anchorMat.ty || 0,
@@ -1138,22 +1009,33 @@
 
     /**
      * Composites a Dual-Grid cell using 4 independent 16x16 sub-quadrants (TL, TR, BL, BR).
-     * Automatically resolves 3-way and 4-way multi-material junctions without seam artifacts.
-     * 
-     * @param {CanvasRenderingContext2D} ctx - Target 2D rendering context.
-     * @param {number} layerIndex - Target layer index.
-     * @param {number} col - Cell column coordinate.
-     * @param {number} row - Cell row coordinate.
-     * @param {Object} cell - Layer cell object.
-     * @returns {boolean} Returns true if compositing was handled.
+     * Strictly ignores static painted tiles, alpha-overlay cells, cliff walls, and non-dualgrid autotiles!
      */
-    function drawDualGridCellSubQuadrants(ctx, layerIndex, col, row, cell) {
-        if (!cell) return false;
+    function drawDualGridCellSubQuadrants(ctx, layerIndex, col, row, cell, destOriginX = 0, destOriginY = 0) {
+        if (!cell || cell.isOverlayOnly) return false;
+        // [P0-2.1] Only block sub-quadrant ground stitching for non-composite flat alpha overlays;
+        // allow 3/4-material `isDualGridComposite` ground junctions to render beneath 2.5D cliff overlays!
+        if (!cell.isDualGridComposite && Array.isArray(cell.overlays) && cell.overlays.some(ov => ov && !ov.isCliffOverlay)) {
+            return false;
+        }
+        if (cell.isStaticAutotile) return false;
+
+        ensureCaches();
+
+        // Guard: Static hand-painted tiles (no autotileId and no isDualGridComposite) must NEVER be hijacked by terrain!
+        if (!cell.isDualGridComposite) {
+            if (!cell.autotileId) return false;
+            const cellAT = _autotileById.get(cell.autotileId);
+            if (cellAT && cellAT.mode !== 'dualgrid' && !cellAT.isDualGrid) {
+                return false;
+            }
+        }
+
         const layer = state.mapLayers[layerIndex];
         if (!layer || !layer.terrainVertices) return false;
 
         const vertices = layer.terrainVertices;
-        if (row < 0 || row >= vertices.length - 1 || col < 0 || col >= vertices[0].length - 1) {
+        if (row < 0 || row >= vertices.length - 1 || !vertices[0] || col < 0 || col >= vertices[0].length - 1) {
             return false;
         }
 
@@ -1162,76 +1044,69 @@
         const vBL = vertices[row + 1][col];
         const vBR = vertices[row + 1][col + 1];
 
-        // Single pure material: skip sub-quadrant slicing (fast path draws 32x32 directly)
         if (vTL === vTR && vTR === vBL && vBL === vBR) {
             return false;
         }
 
-        const uniqueVals = Array.from(new Set([vTL, vTR, vBL, vBR]));
-        
-        // For 2 materials: if a direct pairwise autotile exists, the single 32x32 draw path is faster and accurate
-        if (uniqueVals.length === 2) {
-            const swatches = window.TileWeaver.terrainSwatches;
-            const mat1 = swatches ? swatches.getMaterialByVertexValue(uniqueVals[0]) : null;
-            const mat2 = swatches ? swatches.getMaterialByVertexValue(uniqueVals[1]) : null;
-            if (mat1 && mat2) {
-                const directAT = findPairwiseAutotile(mat1, mat2);
-                if (directAT) {
-                    // Direct pairwise autotile exists -> single 32x32 draw path handles it!
-                    return false;
-                }
+        const uniqueCount = fillUniqueQuad(vTL, vTR, vBL, vBR, _quadUniqueBuf);
+
+        // Guard: Do not overwrite 3D Cliff cells with flat ground sub-quadrants
+        for (let i = 0; i < uniqueCount; i++) {
+            const m = getMaterialByValFast(_quadUniqueBuf[i]);
+            if (m && m.isCliff) return false;
+        }
+
+        if (uniqueCount === 2) {
+            const mat1 = getMaterialByValFast(_quadUniqueBuf[0]);
+            const mat2 = getMaterialByValFast(_quadUniqueBuf[1]);
+            if (mat1 && mat2 && findPairwiseAutotile(mat1, mat2)) {
+                return false;
             }
         }
 
-        // Multi-Material Junction (3 or 4 materials, or 2 materials without direct 32x32 pair)
-        const half = state.TILE_SIZE / 2; // 16px
+        const half = state.TILE_SIZE / 2;
+        const q0 = resolveDualGridQuadrantTile(col, row, vTL, vTR, vBL, vBR, 0);
+        const q1 = resolveDualGridQuadrantTile(col, row, vTL, vTR, vBL, vBR, 1);
+        const q2 = resolveDualGridQuadrantTile(col, row, vTL, vTR, vBL, vBR, 2);
+        const q3 = resolveDualGridQuadrantTile(col, row, vTL, vTR, vBL, vBR, 3);
 
-        const q0 = resolveDualGridQuadrantTile(col, row, vTL, vTR, vBL, vBR, 0); // TL
-        const q1 = resolveDualGridQuadrantTile(col, row, vTL, vTR, vBL, vBR, 1); // TR
-        const q2 = resolveDualGridQuadrantTile(col, row, vTL, vTR, vBL, vBR, 2); // BL
-        const q3 = resolveDualGridQuadrantTile(col, row, vTL, vTR, vBL, vBR, 3); // BR
+        const defaultTs = state.tilesets[state.activeTilesetIndex] || state.tilesets[0];
+        const baseDestX = col * state.TILE_SIZE - destOriginX;
+        const baseDestY = row * state.TILE_SIZE - destOriginY;
 
         const drawQuad = (q, offsetX, offsetY) => {
             if (!q) return;
-            const ts = state.tilesets.find(t => t.id === q.tilesetId) || state.tilesets[state.activeTilesetIndex] || state.tilesets[0];
+            const ts = (q.tilesetId ? _tilesetById.get(q.tilesetId) : null) || defaultTs;
             if (!ts || !ts.image) return;
 
             const margin = ts.margin || 0;
             const spacing = ts.spacing || 0;
             const srcX = margin + q.tx * (state.TILE_SIZE + spacing) + offsetX;
             const srcY = margin + q.ty * (state.TILE_SIZE + spacing) + offsetY;
-            const destX = col * state.TILE_SIZE + offsetX;
-            const destY = row * state.TILE_SIZE + offsetY;
-
-            ctx.drawImage(ts.image, srcX, srcY, half, half, destX, destY, half, half);
+            ctx.drawImage(ts.image, srcX, srcY, half, half, baseDestX + offsetX, baseDestY + offsetY, half, half);
         };
 
-        drawQuad(q0, 0, 0);       // Top-Left (TL)
-        drawQuad(q1, half, 0);    // Top-Right (TR)
-        drawQuad(q2, 0, half);    // Bottom-Left (BL)
-        drawQuad(q3, half, half); // Bottom-Right (BR)
-
+        drawQuad(q0, 0, 0);
+        drawQuad(q1, half, 0);
+        drawQuad(q2, 0, half);
+        drawQuad(q3, half, half);
         return true;
     }
 
-    /**
-     * Returns active layer index for painting cliffsides onto the current active layer.
-     */
     function ensureDedicatedCliffLayer() {
         return state.activeLayerIndex;
     }
 
-    // Expose autotile engine on window.TileWeaver namespace
-    window.TileWeaver.autotile = {
+    root.TileWeaver.autotile = {
         getAutotileTileForCell,
         getDualGridTileForCell,
-        getCliffAutotileTileForCell,
         ensureDedicatedCliffLayer,
         updateAutotileCell,
         drawAutotileCellSubQuadrants,
         drawDualGridCellSubQuadrants,
         resolveDualGridQuadrantTile,
         findPairwiseAutotile,
-        resolveSlotEntry
+        resolveSlotEntry,
+        invalidateAutotileCaches
     };
 })();
