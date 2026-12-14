@@ -15,6 +15,15 @@
     if (!root.TileWeaver.cliffElevation && typeof require === 'function') {
         try { require('./cliffElevation.js'); } catch (_) {}
     }
+    if (!root.TileWeaver.wallPortals && typeof require === 'function') {
+        try { require('./wallPortals.js'); } catch (_) {}
+    }
+    if (!root.TileWeaver.wallpaperFacade && typeof require === 'function') {
+        try { require('./wallpaperFacade.js'); } catch (_) {}
+    }
+    if (!root.TileWeaver.overlayCompositor && typeof require === 'function') {
+        try { require('./overlayCompositor.js'); } catch (_) {}
+    }
 
     const constants = root.TileWeaver.constants || {};
     const DUALGRID_KEYS = constants.DUALGRID_KEYS || Object.freeze(Array.from({ length: 16 }, (_, i) => 'grid_' + i));
@@ -143,6 +152,88 @@
         }
     }
 
+    /**
+     * Inspects whether an `overlay_dualgrid` autotile's interior fill (`grid_15`) ITSELF contains transparent
+     * canopy cutouts (`>= 10%` pixels with `alpha < 240`, e.g., Mode A Tall Grass tufts, Wildflowers, Lilypads)
+     * as opposed to a 100% opaque interior fill (e.g., Dirt or Cobblestone).
+     *
+     * WHY: When `grid_15` has transparent gaps between foliage blades, pure interior `bitmask === 15` cells
+     * must keep `grid_0` (`mat1` base ground) underneath `grid_15` (via `cell.overlays[]`) just like `grid_1..14`
+     * border cells — preventing dark `#1e293b` void holes on Ground Layer 1 and allowing `walkDummyPreview` /
+     * `TileWeaverHighGrass` to foreground ONLY the cutout grass blades over wading characters' legs!
+     */
+    function autotileGrid15HasTransparentCutout(at) {
+        if (!at || (!at.isOverlayMode && at.mode !== 'overlay_dualgrid') || !at.mapping || !at.mapping.grid_15) {
+            return false;
+        }
+        const raw15 = at.mapping.grid_15;
+        const probe = Array.isArray(raw15) ? raw15[0] : raw15;
+        if (!probe || typeof probe.tx !== 'number' || typeof probe.ty !== 'number') return false;
+
+        const ts = (at.tilesetId ? _tilesetById.get(at.tilesetId) : null) ||
+            (state.tilesets || []).find(t => t && t.id === at.tilesetId);
+        if (!ts || !ts.image) return false;
+
+        const tileSize = Math.max(1, ts.tilewidth || state.TILE_SIZE || 32);
+        const margin = ts.margin || 0;
+        const spacing = ts.spacing || 0;
+        const cacheKey = `g15_${at.id}_${ts.id || ''}_${margin}_${spacing}_${tileSize}_${probe.tx}_${probe.ty}`;
+        if (_overlayAlphaCutoutCache.has(cacheKey)) {
+            return _overlayAlphaCutoutCache.get(cacheKey);
+        }
+
+        const imgW = ts.image.naturalWidth || ts.image.width || 0;
+        const imgH = ts.image.naturalHeight || ts.image.height || 0;
+        const sx = margin + probe.tx * (tileSize + spacing);
+        const sy = margin + probe.ty * (tileSize + spacing);
+        if (imgW <= 0 || imgH <= 0 || sx < 0 || sy < 0 || sx + tileSize > imgW || sy + tileSize > imgH) {
+            return false;
+        }
+
+        try {
+            if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+                if (!_alphaProbeCanvas) {
+                    _alphaProbeCanvas = document.createElement('canvas');
+                    _alphaProbeCanvas.width = tileSize;
+                    _alphaProbeCanvas.height = tileSize;
+                    _alphaProbeCtx = _alphaProbeCanvas.getContext ? _alphaProbeCanvas.getContext('2d', { willReadFrequently: true }) : null;
+                } else if (_alphaProbeCanvas.width !== tileSize || _alphaProbeCanvas.height !== tileSize) {
+                    _alphaProbeCanvas.width = tileSize;
+                    _alphaProbeCanvas.height = tileSize;
+                }
+                if (_alphaProbeCtx && typeof _alphaProbeCtx.getImageData === 'function' && typeof _alphaProbeCtx.drawImage === 'function') {
+                    _alphaProbeCtx.clearRect(0, 0, tileSize, tileSize);
+                    _alphaProbeCtx.drawImage(ts.image, sx, sy, tileSize, tileSize, 0, 0, tileSize, tileSize);
+                    const imgData = _alphaProbeCtx.getImageData(0, 0, tileSize, tileSize);
+                    const data = imgData && imgData.data;
+                    if (data && data.length > 0) {
+                        let transparentPixels = 0;
+                        const threshold = Math.max(1, Math.floor((data.length / 4) * 0.10));
+                        for (let i = 3; i < data.length; i += 4) {
+                            if (data[i] < 240) {
+                                transparentPixels++;
+                                if (transparentPixels >= threshold) {
+                                    _overlayAlphaCutoutCache.set(cacheKey, true);
+                                    return true;
+                                }
+                            }
+                        }
+                        _overlayAlphaCutoutCache.set(cacheKey, false);
+                        return false;
+                    }
+                }
+            }
+            if (root.TileWeaver.highGrassEngine && typeof root.TileWeaver.highGrassEngine.classifyTileCanopyCutout === 'function') {
+                const isCut = Boolean(root.TileWeaver.highGrassEngine.classifyTileCanopyCutout(ts, probe.tx, probe.ty, tileSize, tileSize));
+                _overlayAlphaCutoutCache.set(cacheKey, isCut);
+                return isCut;
+            }
+        } catch (_) {}
+
+        _overlayAlphaCutoutCache.set(cacheKey, false);
+        return false;
+    }
+
     function ensureCaches() {
         const atArr = state.autotiles || [];
         const matArr = state.materials || [];
@@ -233,17 +324,35 @@
         if (!at || !at.mapping) return null;
         const m = at.mapping;
         const mode = at.mode || '9slice';
-        const isWall = mode === '16tile' || mode === 'wall_9x3' || mode === 'wall' || at.isWall;
+        const isWallpaper = Boolean(at.isWallpaper || mode === 'wallpaper');
+        const isWall = !isWallpaper && (mode === '16tile' || mode === 'wall_9x3' || mode === 'wall' || at.isWall);
         const layer = state.mapLayers[layerIndex];
         if (!layer || !layer.data) return null;
+        const portals = root.TileWeaver.wallPortals;
+
+        // Non-destructive open Door / Arch portal mask: breaks wall continuity without deleting `cell.autotileId`
+        if (isWall && portals && typeof portals.isCellMaskedByOpenPortal === 'function' && portals.isCellMaskedByOpenPortal(layer, col, row)) {
+            return {
+                tx: -1,
+                ty: -1,
+                tilesetId: at.tilesetId,
+                autotileId: at.id,
+                isOverlayOnly: true,
+                isPortalMaskedWall: true
+            };
+        }
 
         function sameAT(c, r) {
             if (c < 0 || c >= state.mapWidth || r < 0 || r >= state.mapHeight) {
                 return isWall ? false : true;
             }
+            if (isWall && portals && typeof portals.isCellMaskedByOpenPortal === 'function' && portals.isCellMaskedByOpenPortal(layer, c, r)) {
+                return false;
+            }
             const rRow = layer.data[r];
             const cell = rRow ? rRow[c] : null;
-            return !!(cell && cell.autotileId === autotileId);
+            if (!cell || (cell.isOverlayOnly && !cell.isPortalMaskedWall)) return false;
+            return cell.autotileId === autotileId;
         }
 
         const n = sameAT(col, row - 1);
@@ -391,9 +500,54 @@
                 }
                 const activeTs = state.tilesets[state.activeTilesetIndex] || state.tilesets[0];
                 const tsId = mat.tilesetId || (at ? at.tilesetId : (activeTs ? activeTs.id : ''));
+                const overTx = slotEntry ? slotEntry.tx : (mat.tx || 0);
+                const overTy = slotEntry ? slotEntry.ty : (mat.ty || 0);
+
+                // Transparent-canopy 15-Tile Overlay interior (`grid_15` has alpha cutouts, e.g. Mode A Tall Grass):
+                // Composite `grid_15` in `overlays[]` over `grid_0` / `mat1` base ground so the base meadow shows
+                // between foliage blades (matching `grid_1..14` border cells) while keeping opaque `grid_15` sets flat.
+                if (mat.autotileIds && mat.autotileIds.length > 0) {
+                    let matAT = null;
+                    for (let i = 0; i < mat.autotileIds.length; i++) {
+                        const cand = _autotileById.get(mat.autotileIds[i]);
+                        if (cand && !cand.isCliff && cand.mode !== 'cliff_6x5') {
+                            matAT = cand;
+                            break;
+                        }
+                    }
+                    if (matAT && (matAT.mode === 'overlay_dualgrid' || matAT.isOverlayMode) && matAT.mapping) {
+                        const matNameLower = String(mat.name || '').toLowerCase();
+                        const isMat1 = Boolean(matAT.mat1Name && String(matAT.mat1Name).toLowerCase() === matNameLower);
+                        const isGroundBaseLayer = !Array.isArray(state.mapLayers) || state.mapLayers.length === 0 || state.mapLayers[0] === layer;
+                        if (!isMat1 && autotileGrid15HasTransparentCutout(matAT)) {
+                            const baseRaw = matAT.mapping.grid_0;
+                            const baseEntry = baseRaw ? resolveSlotEntry(baseRaw, col, row) : null;
+                            const m1Lower = String(matAT.mat1Name || '').toLowerCase();
+                            const baseMat = (m1Lower && Array.isArray(state.materials)
+                                ? state.materials.find(m => m && m.name && String(m.name).toLowerCase() === m1Lower)
+                                : null) || (isGroundBaseLayer ? getMaterialByValFast(0) : null);
+                            if (baseEntry || (isGroundBaseLayer && baseMat)) {
+                                const baseTsId = (baseMat && baseMat.tilesetId) || matAT.tilesetId || tsId;
+                                return {
+                                    tx: baseEntry ? baseEntry.tx : ((baseMat && baseMat.tx) || 0),
+                                    ty: baseEntry ? baseEntry.ty : ((baseMat && baseMat.ty) || 0),
+                                    tilesetId: baseTsId,
+                                    autotileId: resolvedAtId,
+                                    overlays: [{
+                                        tx: overTx,
+                                        ty: overTy,
+                                        tilesetId: tsId,
+                                        autotileId: resolvedAtId
+                                    }]
+                                };
+                            }
+                        }
+                    }
+                }
+
                 return {
-                    tx: slotEntry ? slotEntry.tx : (mat.tx || 0),
-                    ty: slotEntry ? slotEntry.ty : (mat.ty || 0),
+                    tx: overTx,
+                    ty: overTy,
                     tilesetId: tsId,
                     autotileId: resolvedAtId
                 };
@@ -543,7 +697,7 @@
                         const entry = resolveSlotEntry(rawEntry, col, row);
 
                         if (entry) {
-                            if (bitmask === 15) {
+                            if (bitmask === 15 && !autotileGrid15HasTransparentCutout(overlayAT)) {
                                 resultTile = {
                                     tx: entry.tx,
                                     ty: entry.ty,
@@ -592,6 +746,25 @@
         if (!layer) return null;
 
         const groundResult = resolveFlatDualGridTile(layer, col, row, at);
+        const compositor = root.TileWeaver.overlayCompositor;
+        if (compositor && typeof compositor.composeCellOverlays === 'function') {
+            const composedOvs = compositor.composeCellOverlays(layer, col, row, groundResult);
+            if (composedOvs && composedOvs.length > 0) {
+                if (!groundResult) {
+                    return {
+                        tx: -1,
+                        ty: -1,
+                        isOverlayOnly: true,
+                        tilesetId: composedOvs[0].tilesetId,
+                        autotileId: composedOvs[0].autotileId,
+                        overlays: composedOvs
+                    };
+                }
+                return Object.assign({}, groundResult, { overlays: composedOvs });
+            }
+            return groundResult;
+        }
+
         const cliffElev = root.TileWeaver.cliffElevation;
 
         if (
@@ -634,7 +807,21 @@
 
             let seed;
             if (distributionMode === 'organic') {
-                seed = (Math.abs(Math.sin(Math.floor(col * 0.25) * 12.9898 + Math.floor(row * 0.25) * 78.233 + (col % 4) * 0.17 + (row % 4) * 0.23) * 43758.5453)) % 1.0;
+                const surfEng = root.TileWeaver.surfaceVariationEngine;
+                if (surfEng && typeof surfEng.sampleSmoothWearNoise === 'function') {
+                    seed = surfEng.sampleSmoothWearNoise(col, row, 0, 6);
+                } else {
+                    // Fallback smooth bilinear 2D value noise (avoids high-frequency sin-wrap distortion)
+                    const inv = 1.0 / 6.0;
+                    const gx = col * inv, gy = row * inv;
+                    const x0 = Math.floor(gx), y0 = Math.floor(gy);
+                    const fx = gx - x0, fy = gy - y0;
+                    const ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+                    const h2 = (x, y) => Math.abs(Math.sin(x * 12.9898 + y * 78.233) * 43758.5453) % 1.0;
+                    const nx0 = h2(x0, y0) + (h2(x0 + 1, y0) - h2(x0, y0)) * ux;
+                    const nx1 = h2(x0, y0 + 1) + (h2(x0 + 1, y0 + 1) - h2(x0, y0 + 1)) * ux;
+                    seed = Math.min(0.999999, Math.max(0, 0.5 + ((nx0 + (nx1 - nx0) * uy) - 0.5) * 1.35));
+                }
             } else {
                 seed = Math.abs(Math.sin(col * 12.9898 + row * 78.233) * 43758.5453) % 1.0;
             }
@@ -686,8 +873,13 @@
         if (!layer || !layer.data || !layer.data[row]) return;
         const cell = layer.data[row][col];
         const cliffElev = root.TileWeaver.cliffElevation;
+        const compositor = root.TileWeaver.overlayCompositor;
 
-        if (cell && cell.isOverlayOnly) {
+        if (cell && cell.isOverlayOnly && !cell.isPortalMaskedWall) {
+            if (compositor && typeof compositor.syncLayerCellWithOverlays === 'function') {
+                compositor.syncLayerCellWithOverlays(layerIndex, layer, col, row, false);
+                return;
+            }
             if (cliffElev && typeof cliffElev.resolveCliffOverlaysForCell === 'function') {
                 const cliffOvs = cliffElev.resolveCliffOverlaysForCell(layer, col, row, null);
                 if (cliffOvs && cliffOvs.length > 0) {
@@ -713,9 +905,32 @@
                 cell.tx = sub.tx;
                 cell.ty = sub.ty;
                 if (sub.tilesetId) cell.tilesetId = sub.tilesetId;
+                if (sub.isDualGridComposite) {
+                    cell.isDualGridComposite = true;
+                } else {
+                    delete cell.isDualGridComposite;
+                }
+                if (sub.isOverlayOnly) {
+                    cell.isOverlayOnly = true;
+                } else {
+                    delete cell.isOverlayOnly;
+                }
+                if (sub.isPortalMaskedWall) {
+                    cell.isPortalMaskedWall = true;
+                } else {
+                    delete cell.isPortalMaskedWall;
+                }
+
                 if (isDual) {
                     if (sub.overlays && sub.overlays.length > 0) {
                         cell.overlays = sub.overlays;
+                    } else {
+                        delete cell.overlays;
+                    }
+                } else if (compositor && typeof compositor.composeCellOverlays === 'function') {
+                    const composedOvs = compositor.composeCellOverlays(layer, col, row, sub.isOverlayOnly ? null : cell);
+                    if (composedOvs && composedOvs.length > 0) {
+                        cell.overlays = composedOvs;
                     } else {
                         delete cell.overlays;
                     }
@@ -730,16 +945,6 @@
                     cell.overlays = sub.overlays;
                 } else {
                     delete cell.overlays;
-                }
-                if (sub.isDualGridComposite) {
-                    cell.isDualGridComposite = true;
-                } else {
-                    delete cell.isDualGridComposite;
-                }
-                if (sub.isOverlayOnly) {
-                    cell.isOverlayOnly = true;
-                } else {
-                    delete cell.isOverlayOnly;
                 }
             }
         }

@@ -26,14 +26,18 @@
         const st = getState();
         if (!st) return;
 
-        const effectiveMode = st.isAltPressed ? 'lower' : (st.cliffSculptMode || 'raise');
+        const baseMode = st.cliffSculptMode || 'raise';
+        const effectiveMode = (st.isAltPressed && baseMode !== 'stairs' && baseMode !== 'ledge') ? 'lower' : baseMode;
+        const maxWallH = getConstants().MAX_CLIFF_WALL_HEIGHT || 6;
         const radius = Math.max(1, Math.min(3, st.terrainBrushRadius || 1));
-        const wallH = Math.max(1, Math.min(3, st.cliffBrushHeight || 2));
+        const wallH = Math.max(1, Math.min(maxWallH, st.cliffBrushHeight || 2));
         const edgeMode = st.cliffEdgeMode === 'sheer' ? 'sheer' : 'terrace';
 
         const btnRaise = document.getElementById('btn-cliff-mode-raise');
         const btnLower = document.getElementById('btn-cliff-mode-lower');
         const btnFlatten = document.getElementById('btn-cliff-mode-flatten');
+        const btnStairs = document.getElementById('btn-cliff-mode-stairs');
+        const btnLedge = document.getElementById('btn-cliff-mode-ledge');
 
         const idlePill = 'px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition-colors';
         if (btnRaise) {
@@ -51,6 +55,16 @@
                 ? 'px-2 py-0.5 rounded bg-sky-600 text-white font-bold text-[11px] transition-colors shadow'
                 : idlePill;
         }
+        if (btnStairs) {
+            btnStairs.className = effectiveMode === 'stairs'
+                ? 'px-2 py-0.5 rounded bg-emerald-600 text-white font-bold text-[11px] transition-colors shadow'
+                : idlePill;
+        }
+        if (btnLedge) {
+            btnLedge.className = effectiveMode === 'ledge'
+                ? 'px-2 py-0.5 rounded bg-cyan-600 text-white font-bold text-[11px] transition-colors shadow'
+                : idlePill;
+        }
 
         [1, 2, 3].forEach(r => {
             const rBtn = document.getElementById(`btn-cliff-radius-${r}`);
@@ -61,7 +75,8 @@
             }
         });
 
-        [1, 2, 3].forEach(h => {
+        const wallHeights = getConstants().CLIFF_WALL_HEIGHTS || [1, 2, 3, 4, 5, 6];
+        wallHeights.forEach(h => {
             const hBtn = document.getElementById(`btn-cliff-h${h}`);
             if (hBtn) {
                 hBtn.className = (h === wallH)
@@ -85,14 +100,14 @@
     }
 
     /**
-     * Sets active Cliff Sculpt brush operation (`'raise' | 'lower' | 'flatten'`).
+     * Sets active Cliff Sculpt brush operation (`'raise' | 'lower' | 'flatten' | 'stairs' | 'ledge'`).
      *
-     * @param {'raise'|'lower'|'flatten'} mode
+     * @param {'raise'|'lower'|'flatten'|'stairs'|'ledge'} mode
      */
     function setCliffSculptMode(mode) {
         const st = getState();
         if (!st) return;
-        const valid = (mode === 'lower' || mode === 'flatten') ? mode : 'raise';
+        const valid = (mode === 'lower' || mode === 'flatten' || mode === 'stairs' || mode === 'ledge') ? mode : 'raise';
         st.cliffSculptMode = valid;
         syncCliffBrushHudUI();
         if (root.TileWeaver.rendering && typeof root.TileWeaver.rendering.drawMap === 'function') {
@@ -101,23 +116,25 @@
     }
 
     /**
-     * Updates vertical cliff unit height `H` (`1x`, `2x`, or `3x` tiles per elevation tier `Z`)
-     * and refreshes any live elevated cells across map layers so wall shafts resize in real time!
+     * Updates vertical cliff unit height `H` (`1x`..`6x` tiles per elevation tier `Z`)
+     * and refreshes any live elevated cells across map layers so wall shafts, stairs, and ledges resize in real time!
      *
      * @param {number} heightTiles
      */
     function setCliffBrushHeight(heightTiles) {
         const st = getState();
         if (!st) return;
-        const nextH = Math.max(1, Math.min(8, parseInt(heightTiles, 10) || 2));
+        const maxWallH = getConstants().MAX_CLIFF_WALL_HEIGHT || 6;
+        const nextH = Math.max(1, Math.min(maxWallH, parseInt(heightTiles, 10) || 2));
         const prevH = st.cliffBrushHeight || 2;
 
         const cliffElev = root.TileWeaver.cliffElevation;
+        const cliffTrans = root.TileWeaver.cliffTransitions;
         const anyLayerHasElev = Boolean(
             cliffElev &&
             typeof cliffElev.layerHasElevationData === 'function' &&
             Array.isArray(st.mapLayers) &&
-            st.mapLayers.some(layer => cliffElev.layerHasElevationData(layer))
+            st.mapLayers.some(layer => cliffElev.layerHasElevationData(layer) || (cliffTrans && cliffTrans.layerHasCliffTransitions(layer)))
         );
 
         // Record pre-mutation history snapshot when resizing existing map cliffs so Undo cleanly removes taller wall rows!
@@ -126,11 +143,16 @@
         }
 
         st.cliffBrushHeight = nextH;
-        st.cliffPreviewHeight = Math.min(3, nextH);
+        st.cliffPreviewHeight = Math.min(maxWallH, nextH);
 
         if (cliffElev && typeof cliffElev.refreshLayerElevationCells === 'function' && Array.isArray(st.mapLayers)) {
             st.mapLayers.forEach((layer, lIdx) => {
-                if (!layer || layer.type === 'objectgroup' || !cliffElev.layerHasElevationData(layer)) return;
+                if (!layer || layer.type === 'objectgroup') return;
+                const hasTrans = Boolean(cliffTrans && cliffTrans.layerHasCliffTransitions(layer));
+                if (!cliffElev.layerHasElevationData(layer) && !hasTrans) return;
+                if (hasTrans && typeof cliffTrans.pruneInvalidTransitionsOnLayer === 'function') {
+                    cliffTrans.pruneInvalidTransitionsOnLayer(layer, st.mapWidth, st.mapHeight, nextH);
+                }
                 cliffElev.refreshLayerElevationCells(layer, lIdx);
             });
             st.elevationVerticesRevision = (st.elevationVerticesRevision || 0) + 1;
@@ -393,6 +415,8 @@
         bindClick('btn-cliff-mode-raise', () => setCliffSculptMode('raise'));
         bindClick('btn-cliff-mode-lower', () => setCliffSculptMode('lower'));
         bindClick('btn-cliff-mode-flatten', () => setCliffSculptMode('flatten'));
+        bindClick('btn-cliff-mode-stairs', () => setCliffSculptMode('stairs'));
+        bindClick('btn-cliff-mode-ledge', () => setCliffSculptMode('ledge'));
 
         [1, 2, 3].forEach(r => {
             bindClick(`btn-cliff-radius-${r}`, () => {
@@ -406,7 +430,8 @@
             });
         });
 
-        [1, 2, 3].forEach(h => {
+        const wallHeights = getConstants().CLIFF_WALL_HEIGHTS || [1, 2, 3, 4, 5, 6];
+        wallHeights.forEach(h => {
             bindClick(`btn-cliff-h${h}`, () => setCliffBrushHeight(h));
         });
 

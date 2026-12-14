@@ -455,7 +455,8 @@ async function run() {
     // 6. Phaser 3 Runtime Plugin (tilesetId Lookup & Non-Destructive Extrusion)
     // =========================================================================
     console.log('\n▶ TEST 6: TileWeaverPhaser Runtime tilesetId Lookup & Extruded Texture Cache');
-    const TileWeaverPhaser = require(path.join(ROOT_DIR, 'plugins/phaser/TileWeaverPhaser.js'));
+    const _twPhaserExport = require(path.join(ROOT_DIR, 'plugins/phaser/TileWeaverPhaser.js'));
+    const TileWeaverPhaser = _twPhaserExport.TileWeaverPhaser || _twPhaserExport;
     const addedCanvasTextures = {};
     const putTileCalls = [];
     const mockMap = {

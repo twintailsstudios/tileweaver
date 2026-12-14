@@ -173,19 +173,35 @@
                     state.mapHeight = newH;
                     state.terrainVerticesRevision = (state.terrainVerticesRevision || 0) + 1;
                     state.elevationVerticesRevision = (state.elevationVerticesRevision || 0) + 1;
+                    state.wallpapersRevision = (state.wallpapersRevision || 0) + 1;
                     state.structureRevision = (state.structureRevision || 0) + 1;
                     state.isDirty = true;
 
-                    // Re-evaluate 2.5D cliff overlays across resized layers while preserving upper-layer `null` transparency
+                    // Re-evaluate 2.5D cliff & wallpaper/portal overlays across resized layers while preserving upper-layer `null` transparency
                     const cliffElev = window.TileWeaver.cliffElevation;
-                    if (cliffElev && typeof cliffElev.refreshLayerElevationCells === 'function') {
-                        (state.mapLayers || []).forEach((layer, lIdx) => {
-                            if (!layer || layer.type === 'objectgroup') return;
-                            const hasElev = Boolean(cliffElev.layerHasElevationData && cliffElev.layerHasElevationData(layer));
-                            if (!hasElev) return;
+                    const cliffTrans = window.TileWeaver.cliffTransitions;
+                    const wpMod = window.TileWeaver.wallpaperFacade;
+                    const wallPortals = window.TileWeaver.wallPortals;
+                    (state.mapLayers || []).forEach((layer, lIdx) => {
+                        if (!layer || layer.type === 'objectgroup') return;
+                        const hadTrans = Boolean(cliffTrans && cliffTrans.layerHasCliffTransitions(layer));
+                        if (hadTrans && typeof cliffTrans.pruneInvalidTransitionsOnLayer === 'function') {
+                            cliffTrans.pruneInvalidTransitionsOnLayer(layer, newW, newH, state.cliffBrushHeight || 2);
+                        }
+                        const hadWp = Boolean(
+                            (wpMod && wpMod.layerHasWallpapers(layer)) ||
+                            (wallPortals && wallPortals.layerHasWallPortals(layer))
+                        );
+                        if (hadWp && wpMod && typeof wpMod.reconcileWallpaperAnchorsInBox === 'function') {
+                            wpMod.reconcileWallpaperAnchorsInBox(lIdx, 0, newW - 1, 0, newH - 1);
+                        }
+                        const hasElev = Boolean(cliffElev && cliffElev.layerHasElevationData && cliffElev.layerHasElevationData(layer));
+                        if ((hasElev || hadTrans) && cliffElev && typeof cliffElev.refreshLayerElevationCells === 'function') {
                             cliffElev.refreshLayerElevationCells(layer, lIdx);
-                        });
-                    }
+                        } else if (hadWp && wpMod && typeof wpMod.refreshLayerWallpaperCells === 'function') {
+                            wpMod.refreshLayerWallpaperCells(layer, lIdx);
+                        }
+                    });
 
                     // Re-adjust canvas pixel buffers and composite 60 FPS viewport
                     if (markAllChunksDirty) markAllChunksDirty();

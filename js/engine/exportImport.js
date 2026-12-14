@@ -11,8 +11,21 @@
 
     const root = typeof window !== 'undefined' ? window : (typeof global !== 'undefined' ? global : (typeof globalThis !== 'undefined' ? globalThis : {}));
     root.TileWeaver = root.TileWeaver || {};
-    if (!root.TileWeaver.cliffElevation && typeof require === 'function') {
-        try { require('./cliffElevation.js'); } catch (_) {}
+    if (typeof require === 'function') {
+        const tryLoadEngine = (modKey, fileName) => {
+            if (root.TileWeaver[modKey]) return;
+            try {
+                const path = require('path');
+                const fs = require('fs');
+                const p1 = path.join(__dirname, fileName);
+                const p2 = path.join(__dirname, '..', 'js', 'engine', fileName);
+                if (fs.existsSync(p1)) require(p1);
+                else if (fs.existsSync(p2)) require(p2);
+            } catch (_) {}
+        };
+        tryLoadEngine('cliffTransitions', 'cliffTransitions.js');
+        tryLoadEngine('cliffNavCompiler', 'cliffNavCompiler.js');
+        tryLoadEngine('cliffElevation', 'cliffElevation.js');
     }
 
     const { state } = root.TileWeaver.stateModule;
@@ -359,10 +372,17 @@
                 });
             }
             Object.entries(sourceProps).forEach(([k, v]) => {
+                if ((k === 'type' || k === 'class' || k === 'aiMaterial') && !v) return;
                 if (k !== 'custom' && !metaKeys.has(k) && v !== undefined && typeof v !== 'object' && !propList.some(p => p.name === k)) {
                     propList.push(toTypedProperty(k, v));
                 }
             });
+            if (img.isBush === true && !propList.some(p => p.name === 'isBush')) {
+                propList.push({ name: 'isBush', type: 'bool', value: true });
+                if (typeof img.bushDepthPx === 'number' && !propList.some(p => p.name === 'bushDepthPx')) {
+                    propList.push({ name: 'bushDepthPx', type: 'int', value: img.bushDepthPx });
+                }
+            }
 
             return {
                 id: img.tileId !== undefined ? img.tileId : idx,
@@ -435,10 +455,45 @@
                 }
             });
         }
+        const wpModForMeta = root.TileWeaver.wallpaperFacade;
+        if (wpModForMeta && typeof wpModForMeta.stampWallpaperAutotileProperties === 'function') {
+            (state.autotiles || []).forEach(at => {
+                if (at && at.tilesetId === ts.id && wpModForMeta.isWallpaperAutotile(at)) {
+                    wpModForMeta.stampWallpaperAutotileProperties(at, ts);
+                }
+            });
+        }
+
+        const hgeForSub = root.TileWeaver.highGrassEngine;
+        const highGrassQuadMaskByCoord = (isSubGrid16 && hgeForSub && typeof hgeForSub.buildTilesetSubQuadrantGrassMaskMap === 'function')
+            ? hgeForSub.buildTilesetSubQuadrantGrassMaskMap(ts)
+            : null;
 
         if (ts.tileProperties) {
+            // Build reverse map `(tx_ty) -> cliff_6x5 slot descriptor` so Pre-Expanded 16x16 sub-quadrants
+            // stamp properties onto the ACTUAL occupied rock/rim quadrants rather than transparent air (`Gap 3`),
+            // while tagging `(dx !== 0 || dy !== 0)` entries `__twSubQuadDerived: true` (`[P1-4]`).
+            const cliffQuadSpecByCoord = isSubGrid16 ? new Map() : null;
+            if (cliffQuadSpecByCoord) {
+                const modeSlots6x5 = (root.TileWeaver.constants && root.TileWeaver.constants.MODE_SLOTS && root.TileWeaver.constants.MODE_SLOTS.cliff_6x5) || [];
+                const slotByKey = new Map(modeSlots6x5.map(s => [s.key, s]));
+                (state.autotiles || []).forEach(at => {
+                    if (!at || at.tilesetId !== ts.id || (!at.isCliff && at.mode !== 'cliff_6x5') || !at.mapping) return;
+                    Object.entries(at.mapping).forEach(([slotKey, rawCoord]) => {
+                        const sDesc = slotByKey.get(slotKey);
+                        if (!sDesc || !sDesc.quadrants) return;
+                        const coords = Array.isArray(rawCoord) ? rawCoord : (rawCoord ? [rawCoord] : []);
+                        coords.forEach(cObj => {
+                            if (cObj && typeof cObj.tx === 'number' && typeof cObj.ty === 'number') {
+                                cliffQuadSpecByCoord.set(`${cObj.tx}_${cObj.ty}`, { slotKey, quadrants: sDesc.quadrants });
+                            }
+                        });
+                    });
+                });
+            }
+
             const processedLocalIds = new Set();
-            const internalKeys = new Set(['custom', 'isCollection', 'key', 'tileKey', 'id']);
+            const internalKeys = new Set(['custom', 'isCollection', 'key', 'tileKey', 'id', '__twSubQuadDerived', '_bushExplicitlySet']);
             Object.entries(ts.tileProperties).forEach(([key, props]) => {
                 if (!props || typeof props !== 'object') return;
                 const match = key.match(/^(?:tile_)?(\d+)_(\d+)$/);
@@ -451,27 +506,120 @@
                 if (processedLocalIds.has(localId)) return;
                 processedLocalIds.add(localId);
 
-                let existing = tilesArr.find(t => t.id === localId);
-                if (!existing) {
-                    existing = { id: localId, properties: [] };
-                    tilesArr.push(existing);
-                }
-                existing.properties = existing.properties || [];
-
-                if (props.custom && typeof props.custom === 'object') {
-                    Object.entries(props.custom).forEach(([k, v]) => {
-                        if (v !== undefined && !existing.properties.some(p => p.name === k)) {
-                            existing.properties.push(toTypedProperty(k, v));
+                const appendPropsToEntry = (entryId, propOverrides, markDerived) => {
+                    let existing = tilesArr.find(t => t.id === entryId);
+                    if (!existing) {
+                        existing = { id: entryId, properties: [] };
+                        tilesArr.push(existing);
+                    }
+                    existing.properties = existing.properties || [];
+                    if (markDerived && !existing.properties.some(p => p.name === '__twSubQuadDerived')) {
+                        existing.properties.push({ name: '__twSubQuadDerived', type: 'bool', value: true });
+                    }
+                    if (props.custom && typeof props.custom === 'object') {
+                        Object.entries(props.custom).forEach(([k, v]) => {
+                            if (v !== undefined && !existing.properties.some(p => p.name === k)) {
+                                existing.properties.push(toTypedProperty(k, v));
+                            }
+                        });
+                    }
+                    Object.entries(props).forEach(([pName, pVal]) => {
+                        const effVal = (propOverrides && propOverrides[pName] !== undefined) ? propOverrides[pName] : pVal;
+                        if (effVal === null) return;
+                        if (pName === 'aiMaterial' && !effVal) return;
+                        if (!internalKeys.has(pName) && effVal !== undefined && typeof effVal !== 'object' && !existing.properties.some(p => p.name === pName)) {
+                            existing.properties.push(toTypedProperty(pName, effVal));
                         }
                     });
-                }
+                };
 
-                Object.entries(props).forEach(([pName, pVal]) => {
-                    if (pName === 'aiMaterial' && !pVal) return;
-                    if (!internalKeys.has(pName) && pVal !== undefined && typeof pVal !== 'object' && !existing.properties.some(p => p.name === pName)) {
-                        existing.properties.push(toTypedProperty(pName, pVal));
+                // Canonical `(dx=0, dy=0)` entry preserved for 100% lossless `importMapJSON` restoration,
+                // while suppressing `isBush: true` on bare-dirt `TL` (`qBit = 1`) Dual-Grid corners (`RT-03`)!
+                const hgSpecTL = highGrassQuadMaskByCoord ? highGrassQuadMaskByCoord.get(`${tx}_${ty}`) : null;
+                const tlOverrides = (isSubGrid16 && hgSpecTL && (hgSpecTL.quadMask & 1) === 0)
+                    ? { isBush: false, bushDepthPx: null }
+                    : null;
+                appendPropsToEntry(localId, tlOverrides, false);
+
+                // Emit accurate sub-quadrant metadata on `(dx !== 0 || dy !== 0)` for Pre-Expanded 16px Phaser consumers
+                if (isSubGrid16) {
+                    const cliffSpec = cliffQuadSpecByCoord ? cliffQuadSpecByCoord.get(`${tx}_${ty}`) : null;
+                    const qOrder = [
+                        { dx: 1, dy: 0, qKey: 'tr', qBit: 2 },
+                        { dx: 0, dy: 1, qKey: 'bl', qBit: 4 },
+                        { dx: 1, dy: 1, qKey: 'br', qBit: 8 }
+                    ];
+                    for (let qi = 0; qi < qOrder.length; qi++) {
+                        const { dx, dy, qKey, qBit } = qOrder[qi];
+                        const subId = (ty * 2 + dy) * exportCols + (tx * 2 + dx);
+                        if (cliffSpec) {
+                            const qVal = cliffSpec.quadrants[qKey]; // 1 = plateau/rim, 2 = rock wall, 3 = transparent air
+                            if (qVal === 3) continue; // Do NOT tag transparent air sub-quadrants as solid rock!
+                            let subOverrides = null;
+                            if (qVal === 2) {
+                                subOverrides = { passable: 'solid', aiMaterial: 'cliff_wall' };
+                            } else if (qVal === 1) {
+                                const sk = cliffSpec.slotKey;
+                                const isNorthRimQuad = (dy === 1) && (
+                                    sk === 'grid_8' || sk === 'grid_12' || sk === 'grid_4' ||
+                                    (sk === 'grid_13' && dx === 1) || (sk === 'grid_14' && dx === 0) ||
+                                    (sk === 'grid_9' && dx === 1)  || (sk === 'grid_6' && dx === 0)
+                                );
+                                if (isNorthRimQuad) {
+                                    subOverrides = { passable: 'overhang', aiMaterial: 'cliff_wall' };
+                                } else if (sk === 'grid_15' || sk === 'var_top_1') {
+                                    subOverrides = { passable: 'passable', aiMaterial: 'elevated_terrain' };
+                                }
+                            }
+                            appendPropsToEntry(subId, subOverrides, true);
+                        } else if (hgSpecTL) {
+                            const hasGrassInQuad = (hgSpecTL.quadMask & qBit) !== 0;
+                            const hgOverrides = hasGrassInQuad
+                                ? { isBush: true, bushDepthPx: hgSpecTL.depthPx }
+                                : { isBush: false, bushDepthPx: null };
+                            appendPropsToEntry(subId, hgOverrides, true);
+                        } else {
+                            appendPropsToEntry(subId, null, true);
+                        }
                     }
-                });
+                }
+            });
+        }
+
+        // Stamp grass-occupied 16x16 sub-quadrants (`qBit = 1 << (dy*2+dx)`, `TL=1, TR=2, BL=4, BR=8`)
+        // across ALL Dual-Grid transition slots (`grid_1..grid_15`) for Pre-Expanded 16px exports (`RT-03`)!
+        if (isSubGrid16 && highGrassQuadMaskByCoord && highGrassQuadMaskByCoord.size > 0) {
+            highGrassQuadMaskByCoord.forEach((hgSpec, coordKey) => {
+                if (!hgSpec || !hgSpec.quadMask) return;
+                const parts = coordKey.split('_');
+                const tx = parseInt(parts[0], 10);
+                const ty = parseInt(parts[1], 10);
+                if (isNaN(tx) || isNaN(ty)) return;
+
+                for (let dy = 0; dy <= 1; dy++) {
+                    for (let dx = 0; dx <= 1; dx++) {
+                        const qBit = 1 << (dy * 2 + dx);
+                        if ((hgSpec.quadMask & qBit) === 0) continue;
+                        const subId = (ty * 2 + dy) * exportCols + (tx * 2 + dx);
+                        let existing = tilesArr.find(t => t.id === subId);
+                        if (!existing) {
+                            existing = { id: subId, properties: [] };
+                            tilesArr.push(existing);
+                        }
+                        existing.properties = existing.properties || [];
+                        // Mark derived unless all 4 corners of this 32x32 tile are High Grass (`quadMask === 0x0F` and `dx===0 && dy===0`)
+                        const markDerived = !(dx === 0 && dy === 0 && hgSpec.quadMask === 0x0F);
+                        if (markDerived && !existing.properties.some(p => p.name === '__twSubQuadDerived')) {
+                            existing.properties.push({ name: '__twSubQuadDerived', type: 'bool', value: true });
+                        }
+                        const bushIdx = existing.properties.findIndex(p => p.name === 'isBush');
+                        if (bushIdx >= 0) existing.properties[bushIdx].value = true;
+                        else existing.properties.push({ name: 'isBush', type: 'bool', value: true });
+                        if (!existing.properties.some(p => p.name === 'bushDepthPx')) {
+                            existing.properties.push({ name: 'bushDepthPx', type: 'int', value: hgSpec.depthPx });
+                        }
+                    }
+                }
             });
         }
 
@@ -514,6 +662,8 @@
                 { name: 'autotileId', type: 'string', value: at.id },
                 { name: 'mode', type: 'string', value: at.mode || '9slice' },
                 { name: 'isCliff', type: 'bool', value: !!at.isCliff },
+                { name: 'isWall', type: 'bool', value: !!at.isWall },
+                { name: 'isWallpaper', type: 'bool', value: !!(at.isWallpaper || at.mode === 'wallpaper') },
                 { name: 'mat1Name', type: 'string', value: at.mat1Name || '' },
                 { name: 'mat2Name', type: 'string', value: at.mat2Name || '' },
                 { name: 'mapping', type: 'string', value: JSON.stringify(at.mapping || {}) }
@@ -535,10 +685,13 @@
 
     /**
      * Shared `objectgroup` layer serializer for both `exportTiledTMJ` and `exportPreExpandedTMJ`.
+     * When `compiledNav16` is present (`anyLayerHasElev`), automatically stamps `inferredElevationZ`
+     * onto static props/items lacking an explicit `elevationZ` so plateau objects never render under cliff tops (`[P0-3]`).
      */
-    function serializeObjectGroupLayer(l, idx, metaLookup, isPreExpanded = false) {
+    function serializeObjectGroupLayer(l, idx, metaLookup, isPreExpanded = false, compiledNav16 = null) {
         const layerProps = [];
         if (l.locked) layerProps.push({ name: 'locked', type: 'bool', value: true });
+        const navCompiler = root.TileWeaver.cliffNavCompiler;
 
         const layerObj = {
             id: l.id && typeof l.id === 'number' ? l.id : (idx + 1),
@@ -552,9 +705,17 @@
             objects: (l.objects || []).map(obj => {
                 let propList = [];
                 if (obj.custom && typeof obj.custom === 'object' && Object.keys(obj.custom).length > 0) {
-                    propList = Object.entries(obj.custom).map(([name, value]) => toTypedProperty(name, value));
+                    propList = Object.entries(obj.custom)
+                        .filter(([name]) => name !== 'inferredElevationZ')
+                        .map(([name, value]) => toTypedProperty(name, value));
                 } else if (Array.isArray(obj.properties)) {
-                    propList = JSON.parse(JSON.stringify(obj.properties));
+                    propList = JSON.parse(JSON.stringify(obj.properties)).filter(p => p && p.name !== 'inferredElevationZ');
+                }
+
+                if (compiledNav16 && navCompiler && typeof navCompiler.resolveInferredObjectElevationZ === 'function' &&
+                    !propList.some(p => p && p.name === 'elevationZ')) {
+                    const inferredZ = navCompiler.resolveInferredObjectElevationZ(compiledNav16, obj);
+                    propList.push({ name: 'inferredElevationZ', type: 'int', value: inferredZ });
                 }
 
                 let exportedGid = obj.gid || undefined;
@@ -565,8 +726,12 @@
                     if (meta) {
                         let localTileId = 0;
                         if (meta.isCollection) {
-                            if (meta.imageIndexMap && obj.imageId && meta.imageIndexMap.has(obj.imageId)) {
-                                localTileId = meta.imageIndexMap.get(obj.imageId) - 1;
+                            const hasObjImgId = obj.imageId !== undefined && obj.imageId !== null && obj.imageId !== '';
+                            if (meta.imageIndexMap && hasObjImgId && (meta.imageIndexMap.has(obj.imageId) || meta.imageIndexMap.has(String(obj.imageId)))) {
+                                const mappedIdx = meta.imageIndexMap.get(obj.imageId) !== undefined
+                                    ? meta.imageIndexMap.get(obj.imageId)
+                                    : meta.imageIndexMap.get(String(obj.imageId));
+                                localTileId = mappedIdx - 1;
                             } else if (obj.localTileId !== undefined) {
                                 localTileId = obj.localTileId;
                             } else if (obj.gid) {
@@ -638,7 +803,8 @@
      * resolve multi-tileset maps accurately whether matching by `tilesetId` or `tilesetName`.
      */
     function buildEnrichedAutotilesAndMaterials() {
-        const tsNameById = new Map((state.tilesets || []).map(t => [t.id, t.name]));
+        const tsById = new Map((state.tilesets || []).filter(Boolean).map(t => [t.id, t]));
+        const tsNameById = new Map((state.tilesets || []).filter(Boolean).map(t => [t.id, t.name]));
         const autotiles = (state.autotiles || []).map(at => {
             if (!at) return at;
             const tilesetName = at.tilesetName || tsNameById.get(at.tilesetId) || undefined;
@@ -647,7 +813,28 @@
         const materials = (state.materials || []).map(m => {
             if (!m) return m;
             const tilesetName = m.tilesetName || tsNameById.get(m.tilesetId) || undefined;
-            return tilesetName ? Object.assign({}, m, { tilesetName }) : m;
+            let enrichedClumps;
+            if (Array.isArray(m.scatterClumps) && m.scatterClumps.length > 0) {
+                enrichedClumps = m.scatterClumps.map(c => {
+                    if (!c || typeof c !== 'object') return c;
+                    const copy = Object.assign({}, c);
+                    const cTs = tsById.get(c.tilesetId);
+                    if (cTs && cTs.name) copy.tilesetName = cTs.name;
+                    if (c.kind === 'collection' && cTs && cTs.isCollection && Array.isArray(cTs.images)) {
+                        const im = cTs.images.find(x => x && (String(x.id) === String(c.imageId) || (c.imageName && x.name === c.imageName)));
+                        if (im) {
+                            if (im.name) copy.imageName = im.name;
+                            if (typeof im.tileId === 'number') copy.tileId = im.tileId;
+                        }
+                    }
+                    return copy;
+                });
+            }
+            if (!tilesetName && !enrichedClumps) return m;
+            const out = Object.assign({}, m);
+            if (tilesetName) out.tilesetName = tilesetName;
+            if (enrichedClumps) out.scatterClumps = enrichedClumps;
+            return out;
         });
         return { autotiles, materials };
     }
@@ -695,6 +882,8 @@
                     anchor: img.anchor,
                     anchorOffsetX: img.anchorOffsetX,
                     anchorOffsetY: img.anchorOffsetY,
+                    isBush: img.isBush === true ? true : undefined,
+                    bushDepthPx: img.isBush === true && typeof img.bushDepthPx === 'number' ? img.bushDepthPx : undefined,
                     tileProperties: img.tileProperties || {},
                     dataUrl: resolveCollectionImgDataUrl(img)
                 })) : []
@@ -722,13 +911,35 @@
             }),
             autotiles: state.autotiles,
             animatedTiles: state.animatedTiles,
-            materials: state.materials,
+            materials: buildEnrichedAutotilesAndMaterials().materials,
             cliffBrushHeight: state.cliffBrushHeight || 2,
             cliffEdgeMode: state.cliffEdgeMode || 'terrace',
+            wallpaperBrushHeight: state.wallpaperBrushHeight || 2,
+            wallpaperSeamMode: state.wallpaperSeamMode || 'trim',
+            wallpaperWindowSunbeam: state.wallpaperWindowSunbeam !== false,
             layers: state.mapLayers,
             passabilityGrid: state.passabilityGrid,
             regionGrid: state.regionGrid
         };
+        const cliffElevNat = root.TileWeaver.cliffElevation;
+        const navCompNat = root.TileWeaver.cliffNavCompiler;
+        const cliffTransNat = root.TileWeaver.cliffTransitions;
+        const hasNatNav = Boolean(
+            navCompNat && typeof navCompNat.compileMapCliffNav16 === 'function' && (
+                (cliffElevNat && typeof cliffElevNat.hasAnyEffectivePassability === 'function' && cliffElevNat.hasAnyEffectivePassability()) ||
+                (cliffTransNat && Array.isArray(state.mapLayers) && state.mapLayers.some(l => cliffTransNat.layerHasCliffTransitions(l)))
+            )
+        );
+        if (hasNatNav) {
+            exportData.twCliffNav16 = navCompNat.encodeNav16RLE(navCompNat.compileMapCliffNav16());
+        }
+        const hgeNat = root.TileWeaver.highGrassEngine;
+        if (hgeNat && typeof hgeNat.compileMapHighGrass16 === 'function') {
+            const compiledHg = hgeNat.compileMapHighGrass16();
+            if (compiledHg && compiledHg.hasAnyHighGrass) {
+                exportData.twHighGrass16 = hgeNat.encodeHighGrass16RLE(compiledHg);
+            }
+        }
         state.isDirty = false;
         (root.TileWeaver.exportImport.downloadFile || downloadFile)(JSON.stringify(exportData, null, 2), 'map_export.json', 'application/json');
         showMessage('Exported TileWeaver Project File (map_export.json)', 'success');
@@ -803,6 +1014,54 @@
             return tsEntry;
         });
 
+        // Auto-embed procedural companion transition & wall-portal tilesets ONLY when stairs/ledges or doors/arches/windows exist
+        const cliffTrans = root.TileWeaver.cliffTransitions;
+        const wallPortals = root.TileWeaver.wallPortals;
+        const wpMod = root.TileWeaver.wallpaperFacade;
+        const activeCompTs = (cliffTrans && typeof cliffTrans.getActiveCompanionTilesetsForMap === 'function')
+            ? cliffTrans.getActiveCompanionTilesetsForMap()
+            : [];
+        const activePortalCompTs = (wallPortals && typeof wallPortals.getActiveCompanionTilesetsForMap === 'function')
+            ? wallPortals.getActiveCompanionTilesetsForMap()
+            : [];
+        const allCompanionTs = activeCompTs.concat(activePortalCompTs);
+        allCompanionTs.forEach(comp => {
+            if (!comp || tsMetaById.has(comp.id)) return;
+            const firstgid = currentGid;
+            const cols = comp.columns || (comp.__twCompanionWallPortalTs ? 6 : 8);
+            const rows = comp.rows || 2;
+            const tilecount = comp.tilecount || (cols * rows);
+            currentGid = firstgid + tilecount;
+            const compProps = [
+                { name: 'tilesetId', type: 'string', value: comp.id },
+                { name: 'filename', type: 'string', value: comp.filename || `${comp.id}.png` },
+                { name: '__imageData', type: 'string', value: comp.dataUrl || resolveTilesetDataUrl(comp) }
+            ];
+            if (comp.__twCompanionWallPortalTs) {
+                compProps.push({ name: '__twCompanionWallPortalTs', type: 'bool', value: true });
+            } else {
+                compProps.push({ name: '__twCompanionTransitionTs', type: 'bool', value: true });
+            }
+            const compEntry = {
+                firstgid,
+                name: comp.name,
+                image: comp.imagePath || `assets/${comp.filename}`,
+                imagewidth: comp.imagewidth || (cols * state.TILE_SIZE),
+                imageheight: comp.imageheight || (rows * state.TILE_SIZE),
+                tilewidth: comp.tilewidth || state.TILE_SIZE,
+                tileheight: comp.tileheight || state.TILE_SIZE,
+                margin: 0,
+                spacing: 0,
+                columns: cols,
+                tilecount,
+                properties: compProps,
+                tiles: [],
+                wangsets: []
+            };
+            tilesetMeta.push(compEntry);
+            tsMetaById.set(comp.id, compEntry);
+        });
+
         // Match strictly by tsInState.id (fixes duplicate tileset name collision bug!)
         const metaLookup = new Map();
         (state.tilesets || []).forEach(tsInState => {
@@ -824,6 +1083,17 @@
                 origTs: tsInState
             });
         });
+        allCompanionTs.forEach(comp => {
+            const tsMeta = tsMetaById.get(comp.id);
+            if (!tsMeta) return;
+            metaLookup.set(comp.id, {
+                firstgid: tsMeta.firstgid,
+                columns: tsMeta.columns || (comp.__twCompanionWallPortalTs ? 6 : 8),
+                isCollection: false,
+                imageIndexMap: null,
+                origTs: comp
+            });
+        });
         const defaultMeta = metaLookup.get(state.tilesets && state.tilesets[0] && state.tilesets[0].id) || {
             firstgid: 1,
             columns: 1,
@@ -832,18 +1102,25 @@
         };
 
         const cliffElev = root.TileWeaver.cliffElevation;
+        const navCompiler = root.TileWeaver.cliffNavCompiler;
         const anyLayerHasElev = Boolean(
             cliffElev &&
             typeof cliffElev.layerHasElevationData === 'function' &&
             Array.isArray(state.mapLayers) &&
-            state.mapLayers.some(l => cliffElev.layerHasElevationData(l))
+            state.mapLayers.some(l => cliffElev.layerHasElevationData(l) || (cliffTrans && cliffTrans.layerHasCliffTransitions(l)))
         );
+        const anyLayerHasWallpaper = Boolean(
+            wpMod && typeof wpMod.mapHasAnyWallpapersOrPortals === 'function' && wpMod.mapHasAnyWallpapersOrPortals()
+        );
+        const compiledNav16 = ((anyLayerHasElev || anyLayerHasWallpaper) && navCompiler && typeof navCompiler.compileMapCliffNav16 === 'function')
+            ? navCompiler.compileMapCliffNav16()
+            : null;
         let nextSynthLayerId = Math.max(state.nextlayerid || 1, (state.mapLayers || []).length + 1, 1000);
         const tmjLayers = [];
 
         (state.mapLayers || []).forEach((l, idx) => {
             if (l.type === 'objectgroup') {
-                const objLayer = serializeObjectGroupLayer(l, idx, metaLookup, false);
+                const objLayer = serializeObjectGroupLayer(l, idx, metaLookup, false, compiledNav16);
                 tmjLayers.push(objLayer);
                 return;
             }
@@ -873,13 +1150,15 @@
                             flatData.push((rawGid | flags) >>> 0);
                         }
 
-                        if (tile.autotileId || tile.animTileId || tile.isDualGridComposite || isOverlayOnlyCell || (tile.overlays && tile.overlays.length > 0)) {
+                        if (tile.autotileId || tile.animTileId || tile.surfaceMaterialId || tile.isDualGridComposite || isOverlayOnlyCell || (tile.overlays && tile.overlays.length > 0)) {
                             const entry = { c: x, r: y };
                             if (tile.autotileId) entry.a = tile.autotileId;
                             if (tile.isStaticAutotile) entry.s = 1;
                             if (tile.animTileId) entry.m = tile.animTileId;
+                            if (tile.surfaceMaterialId) entry.fm = tile.surfaceMaterialId;
                             if (tile.isDualGridComposite) entry.d = 1;
                             if (isOverlayOnlyCell) entry.io = 1;
+                            if (tile.isPortalMaskedWall) entry.pm = 1;
                             if (tile.overlays && tile.overlays.length > 0) entry.o = tile.overlays;
                             cellMetaSparse.push(entry);
                         }
@@ -898,6 +1177,15 @@
             if (cliffElev && typeof cliffElev.layerHasElevationData === 'function' && cliffElev.layerHasElevationData(l)) {
                 layerProps.push({ name: 'elevationVertices', type: 'string', value: JSON.stringify(l.elevationVertices) });
             }
+            if (cliffTrans && cliffTrans.layerHasCliffTransitions(l)) {
+                layerProps.push({ name: 'twCliffTransitions', type: 'string', value: JSON.stringify(l.cliffTransitions) });
+            }
+            if (wpMod && wpMod.layerHasWallpapers(l)) {
+                layerProps.push({ name: 'twWallpapers', type: 'string', value: JSON.stringify(l.wallpapers) });
+            }
+            if (wallPortals && wallPortals.layerHasWallPortals(l)) {
+                layerProps.push({ name: 'twWallPortals', type: 'string', value: JSON.stringify(l.wallPortals) });
+            }
             if (cellMetaSparse.length > 0) {
                 layerProps.push({ name: 'twCellMeta', type: 'string', value: JSON.stringify(cellMetaSparse) });
             }
@@ -915,9 +1203,9 @@
             if (layerProps.length > 0) {
                 layerObj.properties = layerProps;
             }
-            tmjLayers.push(layerObj);
 
-            // Synthesize multi-tier cliff & alpha-overlay companion sub-layers for zero-shader engine parity
+            // Synthesize multi-tier cliff, wallpaper, portal & alpha-overlay companion sub-layers for zero-shader engine parity.
+            // On non-ground Decor layers, `underBase` wallpaper `walls` sub-layers emit BEFORE `layerObj` so same-layer furniture draws in front!
             if (cliffElev && typeof cliffElev.buildSynthesizedCliffLayersForExport === 'function') {
                 const synthLayers = cliffElev.buildSynthesizedCliffLayersForExport(l, metaLookup, {
                     isPreExpanded: false,
@@ -925,10 +1213,26 @@
                     startLayerId: nextSynthLayerId
                 });
                 if (synthLayers.length > 0) {
-                    tmjLayers.push(...synthLayers);
-                    nextSynthLayerId = synthLayers[synthLayers.length - 1].id + 1;
+                    const beforeParent = [];
+                    const afterParent = [];
+                    for (let si = 0; si < synthLayers.length; si++) {
+                        const sl = synthLayers[si];
+                        if (sl.id >= nextSynthLayerId) nextSynthLayerId = sl.id + 1;
+                        if (sl.__twEmitBeforeParent) {
+                            delete sl.__twEmitBeforeParent;
+                            beforeParent.push(sl);
+                        } else {
+                            delete sl.__twEmitBeforeParent;
+                            afterParent.push(sl);
+                        }
+                    }
+                    if (beforeParent.length > 0) tmjLayers.push(...beforeParent);
+                    tmjLayers.push(layerObj);
+                    if (afterParent.length > 0) tmjLayers.push(...afterParent);
+                    return;
                 }
             }
+            tmjLayers.push(layerObj);
         });
 
         const { autotiles: enrichedAutotiles, materials: enrichedMaterials } = buildEnrichedAutotilesAndMaterials();
@@ -940,14 +1244,31 @@
             customProps.push({ name: 'cliffBrushHeight', type: 'int', value: state.cliffBrushHeight || 2 });
             customProps.push({ name: 'cliffEdgeMode', type: 'string', value: state.cliffEdgeMode || 'terrace' });
         }
+        if (anyLayerHasWallpaper || (enrichedAutotiles && enrichedAutotiles.some(a => a && (a.isWallpaper || a.mode === 'wallpaper')))) {
+            customProps.push({ name: 'wallpaperBrushHeight', type: 'int', value: state.wallpaperBrushHeight || 2 });
+            customProps.push({ name: 'wallpaperSeamMode', type: 'string', value: state.wallpaperSeamMode || 'trim' });
+            customProps.push({ name: 'wallpaperWindowSunbeam', type: 'bool', value: state.wallpaperWindowSunbeam !== false });
+        }
         if (cliffElev && typeof cliffElev.hasAnyEffectivePassability === 'function' && cliffElev.hasAnyEffectivePassability()) {
             const effPass = cliffElev.buildEffectivePassabilityGrid();
             customProps.push({ name: 'passabilityGrid', type: 'string', value: JSON.stringify(effPass) });
-            if (anyLayerHasElev && Array.isArray(state.passabilityGrid)) {
+            if ((anyLayerHasElev || anyLayerHasWallpaper) && Array.isArray(state.passabilityGrid)) {
                 customProps.push({ name: 'twManualPassabilityGrid', type: 'string', value: JSON.stringify(state.passabilityGrid) });
             }
         } else if (state.passabilityGrid && Array.isArray(state.passabilityGrid) && state.passabilityGrid.some(row => Array.isArray(row) && row.some(cell => cell !== 0))) {
             customProps.push({ name: 'passabilityGrid', type: 'string', value: JSON.stringify(state.passabilityGrid) });
+        }
+        if (navCompiler && typeof navCompiler.encodeNav16RLE === 'function' &&
+            (compiledNav16 || (cliffElev && typeof cliffElev.hasAnyEffectivePassability === 'function' && cliffElev.hasAnyEffectivePassability()))) {
+            const navPayload = compiledNav16 || navCompiler.compileMapCliffNav16();
+            customProps.push({ name: 'twCliffNav16', type: 'string', value: JSON.stringify(navCompiler.encodeNav16RLE(navPayload)) });
+        }
+        const hgeTmj = root.TileWeaver.highGrassEngine;
+        if (hgeTmj && typeof hgeTmj.compileMapHighGrass16 === 'function') {
+            const compiledHg = hgeTmj.compileMapHighGrass16({ compiledNav16: compiledNav16 || undefined });
+            if (compiledHg && compiledHg.hasAnyHighGrass) {
+                customProps.push({ name: 'twHighGrass16', type: 'string', value: JSON.stringify(hgeTmj.encodeHighGrass16RLE(compiledHg)) });
+            }
         }
         if (state.regionGrid && Array.isArray(state.regionGrid) && state.regionGrid.some(row => Array.isArray(row) && row.some(cell => cell !== 0))) {
             customProps.push({ name: 'regionGrid', type: 'string', value: JSON.stringify(state.regionGrid) });
@@ -1022,98 +1343,344 @@
         const defaultTileset = (state.tilesets && state.tilesets[0]) || null;
         const drawDualSub = root.TileWeaver.autotile && root.TileWeaver.autotile.drawDualGridCellSubQuadrants;
         const drawAutoSub = root.TileWeaver.autotile && root.TileWeaver.autotile.drawAutotileCellSubQuadrants;
+        const fcsPng = root.TileWeaver.foliageClumpScatter;
+        const hgePng = root.TileWeaver.highGrassEngine;
+        const navCompPng = root.TileWeaver.cliffNavCompiler;
+        const cliffElevPngGlobal = root.TileWeaver.cliffElevation;
+        const anyElevPng = Boolean(
+            cliffElevPngGlobal && typeof cliffElevPngGlobal.layerHasElevationData === 'function' &&
+            Array.isArray(state.mapLayers) && state.mapLayers.some(ly => ly && ly.visible !== false && cliffElevPngGlobal.layerHasElevationData(ly))
+        );
+        const navPng = (anyElevPng && navCompPng && typeof navCompPng.compileMapCliffNav16 === 'function')
+            ? navCompPng.compileMapCliffNav16()
+            : null;
+        let deferredClumps = [];
+        let interveningMaskCanvas = null;
+        let clumpMaskScratch = null;
+        const makeScaledExportScratch = () => {
+            const c = document.createElement('canvas');
+            c.width = exportCanvas.width;
+            c.height = exportCanvas.height;
+            const cCtx = c.getContext('2d');
+            if (cCtx) {
+                cCtx.imageSmoothingEnabled = false;
+                if (downscale < 1 && typeof cCtx.scale === 'function') {
+                    cCtx.scale(downscale, downscale);
+                }
+            }
+            return { canvas: c, ctx: cCtx };
+        };
+        const tileLayerHasAnyPaintedContent = (tl) => {
+            if (!tl || tl.type === 'objectgroup') return false;
+            if (Array.isArray(tl.data)) {
+                for (let r = 0; r < tl.data.length; r++) {
+                    const row = tl.data[r];
+                    if (!Array.isArray(row)) continue;
+                    for (let c = 0; c < row.length; c++) {
+                        if (row[c]) return true;
+                    }
+                }
+            }
+            if (Array.isArray(tl.terrainVertices)) {
+                for (let r = 0; r < tl.terrainVertices.length; r++) {
+                    const row = tl.terrainVertices[r];
+                    if (!Array.isArray(row)) continue;
+                    for (let c = 0; c < row.length; c++) {
+                        if (row[c] > 0) return true;
+                    }
+                }
+            }
+            return false;
+        };
+        const hasAnyPopulatedObjectGroupAhead = (fromLayerIdx) => {
+            const layers = state.mapLayers || [];
+            for (let k = fromLayerIdx + 1; k < layers.length; k++) {
+                const nl = layers[k];
+                if (!nl || nl.visible === false || nl.type !== 'objectgroup') continue;
+                if (Array.isArray(nl.objects) && nl.objects.some(o => o && o.visible !== false)) return true;
+            }
+            return false;
+        };
+        const drawDeferredClumpBatch = (batch) => {
+            if (!batch || batch.length === 0 || !fcsPng) return;
+            const needsMask = Boolean(interveningMaskCanvas && batch.some(e => e.maskedByInterveningTiles));
+            if (!needsMask) {
+                for (let i = 0; i < batch.length; i++) {
+                    const entry = batch[i];
+                    ctx.globalAlpha = entry.opacity;
+                    fcsPng.renderScatteredClumpsForLayer(
+                        ctx, entry.layerIndex, entry.layer,
+                        0, 0, state.mapWidth - 1, state.mapHeight - 1, 0, 0, tilesetMap,
+                        { preCollectedClumps: [entry.clump] }
+                    );
+                }
+                return;
+            }
+            if (!clumpMaskScratch) clumpMaskScratch = makeScaledExportScratch();
+            const sCanvas = clumpMaskScratch.canvas;
+            const sCtx = clumpMaskScratch.ctx;
+            if (!sCtx) return;
+            let idx = 0;
+            while (idx < batch.length) {
+                const entry = batch[idx];
+                if (!entry.maskedByInterveningTiles) {
+                    ctx.globalAlpha = entry.opacity;
+                    fcsPng.renderScatteredClumpsForLayer(
+                        ctx, entry.layerIndex, entry.layer,
+                        0, 0, state.mapWidth - 1, state.mapHeight - 1, 0, 0, tilesetMap,
+                        { preCollectedClumps: [entry.clump] }
+                    );
+                    idx++;
+                    continue;
+                }
+                sCtx.save();
+                sCtx.setTransform(1, 0, 0, 1, 0, 0);
+                sCtx.clearRect(0, 0, sCanvas.width, sCanvas.height);
+                sCtx.restore();
+                sCtx.globalCompositeOperation = 'source-over';
+                while (idx < batch.length && batch[idx].maskedByInterveningTiles) {
+                    const mEntry = batch[idx++];
+                    sCtx.globalAlpha = mEntry.opacity;
+                    fcsPng.renderScatteredClumpsForLayer(
+                        sCtx, mEntry.layerIndex, mEntry.layer,
+                        0, 0, state.mapWidth - 1, state.mapHeight - 1, 0, 0, tilesetMap,
+                        { preCollectedClumps: [mEntry.clump] }
+                    );
+                }
+                sCtx.save();
+                sCtx.setTransform(1, 0, 0, 1, 0, 0);
+                sCtx.globalAlpha = 1.0;
+                sCtx.globalCompositeOperation = 'destination-out';
+                sCtx.drawImage(interveningMaskCanvas, 0, 0);
+                sCtx.restore();
+
+                ctx.save();
+                ctx.setTransform(1, 0, 0, 1, 0, 0);
+                ctx.globalAlpha = 1.0;
+                ctx.drawImage(sCanvas, 0, 0);
+                ctx.restore();
+            }
+        };
+        const flushDeferredClumps = () => {
+            if (deferredClumps.length === 0 || !fcsPng) {
+                interveningMaskCanvas = null;
+                return;
+            }
+            deferredClumps.sort((a, b) =>
+                (a.clump.tierZ - b.clump.tierZ) ||
+                (a.clump.yRoot - b.clump.yRoot) ||
+                (a.clump.xRoot - b.clump.xRoot) ||
+                (a.layerIndex - b.layerIndex)
+            );
+            drawDeferredClumpBatch(deferredClumps);
+            deferredClumps = [];
+            interveningMaskCanvas = null;
+        };
+
+        const renderPngObjectItem = (obj) => {
+            if (!obj || obj.visible === false) return;
+            const isGid = Boolean(obj.gid && obj.gid > 0);
+            let renderedW = obj.width || tileSize;
+            let renderedH = obj.height || tileSize;
+
+            if (isGid) {
+                const unsigned = obj.gid >>> 0;
+                const decoded = decodeGidTransformFlags(unsigned);
+                let matchedTs = obj.tilesetId ? tilesetMap.get(obj.tilesetId) : null;
+                if (!matchedTs && Array.isArray(state.tilesets)) {
+                    for (let s = state.tilesets.length - 1; s >= 0; s--) {
+                        if (decoded.gid >= (state.tilesets[s].firstgid || 1)) {
+                            matchedTs = state.tilesets[s];
+                            break;
+                        }
+                    }
+                }
+                if (!matchedTs || matchedTs.isMissing) return;
+
+                let drawImg = null;
+                let srcX = 0, srcY = 0, srcW = tileSize, srcH = tileSize;
+                let imgAnchor = '';
+                let anchorOffX = 0, anchorOffY = 0;
+
+                if (matchedTs.isCollection && Array.isArray(matchedTs.images)) {
+                    const localId = Math.max(0, decoded.gid - (matchedTs.firstgid || 1));
+                    const hasObjImgId = obj.imageId !== undefined && obj.imageId !== null && obj.imageId !== '';
+                    const hasExplicitTileIds = matchedTs.images.some(im => im && typeof im.tileId === 'number');
+                    const imgObj = (hasObjImgId ? matchedTs.images.find(im => im && (im.id === obj.imageId || String(im.id) === String(obj.imageId))) : null) ||
+                                   (obj.localTileId !== undefined ? matchedTs.images.find(im => im && im.tileId === obj.localTileId) : null) ||
+                                   matchedTs.images.find(im => im && im.tileId === localId) ||
+                                   (!hasExplicitTileIds ? matchedTs.images[localId] : null);
+                    if (imgObj && imgObj.image && imgObj.image.width > 0) {
+                        drawImg = imgObj.image;
+                        srcW = drawImg.naturalWidth || drawImg.width;
+                        srcH = drawImg.naturalHeight || drawImg.height;
+                        renderedW = obj.width || imgObj.width || srcW;
+                        renderedH = obj.height || imgObj.height || srcH;
+                        imgAnchor = imgObj.anchor || '';
+                        anchorOffX = imgObj.anchorOffsetX || 0;
+                        anchorOffY = imgObj.anchorOffsetY || 0;
+                    }
+                } else if (matchedTs.image && matchedTs.image.width > 0) {
+                    drawImg = matchedTs.image;
+                    const tw = matchedTs.tilewidth || tileSize;
+                    const th = matchedTs.tileheight || tileSize;
+                    const margin = matchedTs.margin || 0;
+                    const spacing = matchedTs.spacing || 0;
+                    const cols = matchedTs.columns || Math.max(1, Math.floor((matchedTs.image.width - 2 * margin + spacing) / (tw + spacing)));
+                    const localId = Math.max(0, decoded.gid - (matchedTs.firstgid || 1));
+                    const tx = obj.tx !== undefined ? obj.tx : (localId % cols);
+                    const ty = obj.ty !== undefined ? obj.ty : Math.floor(localId / cols);
+                    srcX = margin + tx * (tw + spacing);
+                    srcY = margin + ty * (th + spacing);
+                    srcW = tw;
+                    srcH = th;
+                    renderedW = obj.width || tw;
+                    renderedH = obj.height || th;
+                }
+
+                if (drawImg) {
+                    const effectiveAlign = obj.alignment || matchedTs.objectalignment || imgAnchor || 'bottomleft';
+                    const aligned = typeof computeAlignedOrigin === 'function'
+                        ? computeAlignedOrigin(obj.x || 0, obj.y || 0, renderedW, renderedH, effectiveAlign)
+                        : { x: obj.x || 0, y: (obj.y || 0) - renderedH };
+                    drawTileTransformed(
+                        ctx, drawImg, srcX, srcY, srcW, srcH,
+                        aligned.x + anchorOffX, aligned.y + anchorOffY, renderedW, renderedH,
+                        decoded.flipH, decoded.flipV, decoded.rotation || obj.rotation || 0
+                    );
+                }
+            } else if (obj.text && ctx.fillText) {
+                const pxSize = obj.text.pixelsize || 16;
+                const family = obj.text.fontfamily || 'sans-serif';
+                ctx.font = `${obj.text.italic ? 'italic ' : ''}${obj.text.bold ? 'bold ' : ''}${pxSize}px ${family}`;
+                ctx.fillStyle = obj.text.color || '#ffffff';
+                ctx.textBaseline = 'top';
+                ctx.textAlign = 'left';
+                ctx.fillText(obj.text.text || '', obj.x || 0, obj.y || 0);
+            }
+        };
 
         (state.mapLayers || []).forEach((l, lIdx) => {
             if (!l || l.visible === false) return;
-            ctx.globalAlpha = l.opacity !== undefined ? l.opacity : 1.0;
+            const layerAlpha = l.opacity !== undefined ? l.opacity : 1.0;
+            ctx.globalAlpha = layerAlpha;
 
             if (l.type === 'objectgroup') {
-                if (!Array.isArray(l.objects)) return;
-                for (let oi = 0; oi < l.objects.length; oi++) {
-                    const obj = l.objects[oi];
-                    if (!obj || obj.visible === false) continue;
-                    const isGid = Boolean(obj.gid && obj.gid > 0);
-                    let renderedW = obj.width || tileSize;
-                    let renderedH = obj.height || tileSize;
+                const rawObjs = Array.isArray(l.objects) ? l.objects.filter(o => o && o.visible !== false) : [];
+                const objEntries = rawObjs.map((obj, idx) => {
+                    const bounds = (hgePng && typeof hgePng.computeObjectVisualFootBounds === 'function')
+                        ? hgePng.computeObjectVisualFootBounds(obj, state.tilesets, tileSize)
+                        : {
+                            leftX: obj.x || 0,
+                            topY: (obj.gid && obj.gid > 0) ? ((obj.y || 0) - (obj.height || tileSize)) : (obj.y || 0),
+                            bottomY: (obj.gid && obj.gid > 0) ? (obj.y || 0) : ((obj.y || 0) + (obj.height || 0)),
+                            width: obj.width || tileSize,
+                            height: obj.height || tileSize
+                        };
+                    const objZ = (navPng && navCompPng && typeof navCompPng.resolveInferredObjectElevationZ === 'function')
+                        ? navCompPng.resolveInferredObjectElevationZ(navPng, obj)
+                        : 0;
+                    return {
+                        objs: [obj],
+                        idx,
+                        objZ,
+                        ySort: bounds.bottomY,
+                        minX: bounds.leftX,
+                        maxX: bounds.leftX + (bounds.width || tileSize),
+                        minY: bounds.topY,
+                        maxY: bounds.bottomY
+                    };
+                });
 
-                    if (isGid) {
-                        const unsigned = obj.gid >>> 0;
-                        const decoded = decodeGidTransformFlags(unsigned);
-                        let matchedTs = obj.tilesetId ? tilesetMap.get(obj.tilesetId) : null;
-                        if (!matchedTs && Array.isArray(state.tilesets)) {
-                            for (let s = state.tilesets.length - 1; s >= 0; s--) {
-                                if (decoded.gid >= (state.tilesets[s].firstgid || 1)) {
-                                    matchedTs = state.tilesets[s];
+                if (objEntries.length > 0 && deferredClumps.length > 0 && fcsPng) {
+                    let mergeGroups = objEntries;
+                    if (l.draworder === 'index' && objEntries.length > 1) {
+                        // Coalesce only spatially overlapping inverted-Y pairs so stacked `index` props retain
+                        // their exact relative draw order while non-overlapping props Y-interleave with grass clumps!
+                        mergeGroups = [];
+                        for (let i = 0; i < objEntries.length; i++) {
+                            const cur = objEntries[i];
+                            let attached = null;
+                            for (let g = 0; g < mergeGroups.length; g++) {
+                                const grp = mergeGroups[g];
+                                const overlaps = !(cur.maxX <= grp.minX || cur.minX >= grp.maxX || cur.maxY <= grp.minY || cur.minY >= grp.maxY);
+                                if (overlaps && (grp.objZ > cur.objZ || (grp.objZ === cur.objZ && grp.ySort > cur.ySort))) {
+                                    attached = grp;
                                     break;
                                 }
                             }
-                        }
-                        if (!matchedTs || matchedTs.isMissing) continue;
-
-                        let drawImg = null;
-                        let srcX = 0, srcY = 0, srcW = tileSize, srcH = tileSize;
-                        let imgAnchor = '';
-                        let anchorOffX = 0, anchorOffY = 0;
-
-                        if (matchedTs.isCollection && Array.isArray(matchedTs.images)) {
-                            const localId = Math.max(0, decoded.gid - (matchedTs.firstgid || 1));
-                            const imgObj = (obj.imageId ? matchedTs.images.find(im => im.id === obj.imageId) : null) ||
-                                           matchedTs.images.find(im => im.tileId === localId) ||
-                                           matchedTs.images[localId];
-                            if (imgObj && imgObj.image && imgObj.image.width > 0) {
-                                drawImg = imgObj.image;
-                                srcW = drawImg.naturalWidth || drawImg.width;
-                                srcH = drawImg.naturalHeight || drawImg.height;
-                                renderedW = obj.width || imgObj.width || srcW;
-                                renderedH = obj.height || imgObj.height || srcH;
-                                imgAnchor = imgObj.anchor || '';
-                                anchorOffX = imgObj.anchorOffsetX || 0;
-                                anchorOffY = imgObj.anchorOffsetY || 0;
+                            if (attached) {
+                                attached.objs.push(...cur.objs);
+                                attached.minX = Math.min(attached.minX, cur.minX);
+                                attached.maxX = Math.max(attached.maxX, cur.maxX);
+                                attached.minY = Math.min(attached.minY, cur.minY);
+                                attached.maxY = Math.max(attached.maxY, cur.maxY);
+                            } else {
+                                mergeGroups.push({ ...cur, objs: [...cur.objs] });
                             }
-                        } else if (matchedTs.image && matchedTs.image.width > 0) {
-                            drawImg = matchedTs.image;
-                            const tw = matchedTs.tilewidth || tileSize;
-                            const th = matchedTs.tileheight || tileSize;
-                            const margin = matchedTs.margin || 0;
-                            const spacing = matchedTs.spacing || 0;
-                            const cols = matchedTs.columns || Math.max(1, Math.floor((matchedTs.image.width - 2 * margin + spacing) / (tw + spacing)));
-                            const localId = Math.max(0, decoded.gid - (matchedTs.firstgid || 1));
-                            const tx = obj.tx !== undefined ? obj.tx : (localId % cols);
-                            const ty = obj.ty !== undefined ? obj.ty : Math.floor(localId / cols);
-                            srcX = margin + tx * (tw + spacing);
-                            srcY = margin + ty * (th + spacing);
-                            srcW = tw;
-                            srcH = th;
-                            renderedW = obj.width || tw;
-                            renderedH = obj.height || th;
                         }
-
-                        if (drawImg) {
-                            const effectiveAlign = obj.alignment || matchedTs.objectalignment || imgAnchor || 'bottomleft';
-                            const aligned = typeof computeAlignedOrigin === 'function'
-                                ? computeAlignedOrigin(obj.x || 0, obj.y || 0, renderedW, renderedH, effectiveAlign)
-                                : { x: obj.x || 0, y: (obj.y || 0) - renderedH };
-                            drawTileTransformed(
-                                ctx, drawImg, srcX, srcY, srcW, srcH,
-                                aligned.x + anchorOffX, aligned.y + anchorOffY, renderedW, renderedH,
-                                decoded.flipH, decoded.flipV, decoded.rotation || obj.rotation || 0
-                            );
+                    }
+                    mergeGroups.sort((a, b) => (a.objZ - b.objZ) || (a.ySort - b.ySort) || (a.idx - b.idx));
+                    deferredClumps.sort((a, b) =>
+                        (a.clump.tierZ - b.clump.tierZ) ||
+                        (a.clump.yRoot - b.clump.yRoot) ||
+                        (a.clump.xRoot - b.clump.xRoot) ||
+                        (a.layerIndex - b.layerIndex)
+                    );
+                    let ci = 0;
+                    let oi = 0;
+                    while (ci < deferredClumps.length || oi < mergeGroups.length) {
+                        const clumpBatch = [];
+                        while (
+                            ci < deferredClumps.length && (
+                                oi >= mergeGroups.length ||
+                                deferredClumps[ci].clump.tierZ < mergeGroups[oi].objZ ||
+                                (deferredClumps[ci].clump.tierZ === mergeGroups[oi].objZ && deferredClumps[ci].clump.yRoot <= mergeGroups[oi].ySort)
+                            )
+                        ) {
+                            clumpBatch.push(deferredClumps[ci++]);
                         }
-                    } else if (obj.text && ctx.fillText) {
-                        const pxSize = obj.text.pixelsize || 16;
-                        const family = obj.text.fontfamily || 'sans-serif';
-                        ctx.font = `${obj.text.italic ? 'italic ' : ''}${obj.text.bold ? 'bold ' : ''}${pxSize}px ${family}`;
-                        ctx.fillStyle = obj.text.color || '#ffffff';
-                        ctx.textBaseline = 'top';
-                        ctx.textAlign = 'left';
-                        ctx.fillText(obj.text.text || '', obj.x || 0, obj.y || 0);
+                        if (clumpBatch.length > 0) {
+                            drawDeferredClumpBatch(clumpBatch);
+                        } else if (oi < mergeGroups.length) {
+                            ctx.globalAlpha = layerAlpha;
+                            const grp = mergeGroups[oi++];
+                            for (let k = 0; k < grp.objs.length; k++) {
+                                renderPngObjectItem(grp.objs[k]);
+                            }
+                        }
+                    }
+                    deferredClumps = [];
+                    interveningMaskCanvas = null;
+                } else {
+                    if (l.draworder !== 'index' && objEntries.length > 1) {
+                        objEntries.sort((a, b) => (a.objZ - b.objZ) || (a.ySort - b.ySort) || (a.idx - b.idx));
+                    }
+                    for (let oi = 0; oi < objEntries.length; oi++) {
+                        renderPngObjectItem(objEntries[oi].objs[0]);
                     }
                 }
                 return;
             }
 
+            const hasObjAheadForTileLayer = hasAnyPopulatedObjectGroupAhead(lIdx);
+            const hasPaintedTileContent = tileLayerHasAnyPaintedContent(l);
+            if (deferredClumps.length > 0 && !hasObjAheadForTileLayer) {
+                flushDeferredClumps();
+                ctx.globalAlpha = layerAlpha;
+            }
+
             if (!l.data) return;
+            const captureInterveningMask = Boolean(deferredClumps.length > 0 && hasObjAheadForTileLayer && hasPaintedTileContent);
+            const layerTargetScratch = captureInterveningMask ? makeScaledExportScratch() : null;
+            const tileCtx = (layerTargetScratch && layerTargetScratch.ctx) ? layerTargetScratch.ctx : ctx;
+            if (tileCtx !== ctx) {
+                tileCtx.globalAlpha = layerAlpha;
+            }
             const hasDualGrid = Boolean(l.terrainVertices && typeof drawDualSub === 'function');
+            const cliffElevPng = root.TileWeaver.cliffElevation;
+            const compositorPng = root.TileWeaver.overlayCompositor;
+            const layerHostsGroundPng = Boolean(cliffElevPng && typeof cliffElevPng.layerHostsGroundTerrain === 'function' && cliffElevPng.layerHostsGroundTerrain(l));
 
             for (let y = 0; y < state.mapHeight; y++) {
                 const row = l.data[y];
@@ -1128,7 +1695,7 @@
                     if (tile.isOverlayOnly || tile.tx < 0 || tile.ty < 0) {
                         if (tile.overlays && typeof drawCellOverlays === 'function') {
                             const fbTs = tilesetMap.get(tile.tilesetId) || defaultTileset;
-                            drawCellOverlays(ctx, tile.overlays, destX, destY, tileSize, fbTs, tilesetMap, animTileMap, exportNow);
+                            drawCellOverlays(tileCtx, tile.overlays, destX, destY, tileSize, fbTs, tilesetMap, animTileMap, exportNow);
                         }
                         continue;
                     }
@@ -1143,24 +1710,28 @@
                             if (aTs && aTs.image) {
                                 const aM = aTs.margin || 0;
                                 const aS = aTs.spacing || 0;
+                                const splitUnderAnim = Boolean(tile.overlays && compositorPng && compositorPng.cellHasUnderBaseOverlays(tile, layerHostsGroundPng, l, x, y));
+                                if (splitUnderAnim && typeof drawCellOverlays === 'function') {
+                                    drawCellOverlays(tileCtx, tile.overlays, destX, destY, tileSize, aTs, tilesetMap, animTileMap, exportNow, 'underBase', tile, layerHostsGroundPng, l, x, y);
+                                }
                                 drawTileTransformed(
-                                    ctx, aTs.image,
+                                    tileCtx, aTs.image,
                                     aM + activeFrame.tx * (tileSize + aS), aM + activeFrame.ty * (tileSize + aS),
                                     tileSize, tileSize, destX, destY, tileSize, tileSize,
                                     tile.flipH, tile.flipV, tile.rotation
                                 );
                                 if (tile.overlays && typeof drawCellOverlays === 'function') {
-                                    drawCellOverlays(ctx, tile.overlays, destX, destY, tileSize, aTs, tilesetMap, animTileMap, exportNow);
+                                    drawCellOverlays(tileCtx, tile.overlays, destX, destY, tileSize, aTs, tilesetMap, animTileMap, exportNow, splitUnderAnim ? 'overBase' : 'all', tile, layerHostsGroundPng, l, x, y);
                                 }
                                 continue;
                             }
                         }
                     }
 
-                    if (hasDualGrid && drawDualSub(ctx, lIdx, x, y, tile)) {
+                    if (hasDualGrid && drawDualSub(tileCtx, lIdx, x, y, tile)) {
                         if (tile.overlays && typeof drawCellOverlays === 'function') {
                             const fbTs = tilesetMap.get(tile.tilesetId) || defaultTileset;
-                            drawCellOverlays(ctx, tile.overlays, destX, destY, tileSize, fbTs, tilesetMap, animTileMap, exportNow);
+                            drawCellOverlays(tileCtx, tile.overlays, destX, destY, tileSize, fbTs, tilesetMap, animTileMap, exportNow);
                         }
                         continue;
                     }
@@ -1187,21 +1758,25 @@
                             } else if (anchor === 'topcenter' || anchor === 'top') {
                                 drawX += (tileSize - destW) / 2;
                             }
+                            const splitUnderColl = Boolean(tile.overlays && compositorPng && compositorPng.cellHasUnderBaseOverlays(tile, layerHostsGroundPng, l, x, y));
+                            if (splitUnderColl && typeof drawCellOverlays === 'function') {
+                                drawCellOverlays(tileCtx, tile.overlays, destX, destY, tileSize, defaultTileset, tilesetMap, animTileMap, exportNow, 'underBase', tile, layerHostsGroundPng, l, x, y);
+                            }
                             drawTileTransformed(
-                                ctx, imgObj.image, 0, 0, imgObj.image.naturalWidth || imgObj.image.width, imgObj.image.naturalHeight || imgObj.image.height,
+                                tileCtx, imgObj.image, 0, 0, imgObj.image.naturalWidth || imgObj.image.width, imgObj.image.naturalHeight || imgObj.image.height,
                                 drawX, drawY, destW, destH, tile.flipH, tile.flipV, tile.rotation
                             );
                             if (tile.overlays && typeof drawCellOverlays === 'function') {
-                                drawCellOverlays(ctx, tile.overlays, destX, destY, tileSize, defaultTileset, tilesetMap, animTileMap, exportNow);
+                                drawCellOverlays(tileCtx, tile.overlays, destX, destY, tileSize, defaultTileset, tilesetMap, animTileMap, exportNow, splitUnderColl ? 'overBase' : 'all', tile, layerHostsGroundPng, l, x, y);
                             }
                         }
                         continue;
                     }
 
                     if (tile.autotileId && !tile.isStaticAutotile && typeof drawAutoSub === 'function') {
-                        if (drawAutoSub(ctx, lIdx, x, y, tile, ts)) {
+                        if (drawAutoSub(tileCtx, lIdx, x, y, tile, ts)) {
                             if (tile.overlays && typeof drawCellOverlays === 'function') {
-                                drawCellOverlays(ctx, tile.overlays, destX, destY, tileSize, ts, tilesetMap, animTileMap, exportNow);
+                                drawCellOverlays(tileCtx, tile.overlays, destX, destY, tileSize, ts, tilesetMap, animTileMap, exportNow);
                             }
                             continue;
                         }
@@ -1215,15 +1790,20 @@
                         const srcX = margin + (tile.tx || 0) * (tw + spacing);
                         const srcY = margin + (tile.ty || 0) * (th + spacing);
 
+                        const splitUnderStatic = Boolean(tile.overlays && compositorPng && compositorPng.cellHasUnderBaseOverlays(tile, layerHostsGroundPng, l, x, y));
+                        if (splitUnderStatic && typeof drawCellOverlays === 'function') {
+                            drawCellOverlays(tileCtx, tile.overlays, destX, destY, tileSize, ts, tilesetMap, animTileMap, exportNow, 'underBase', tile, layerHostsGroundPng, l, x, y);
+                        }
+
                         drawTileTransformed(
-                            ctx, ts.image, srcX, srcY, tw, th,
+                            tileCtx, ts.image, srcX, srcY, tw, th,
                             destX, destY, tileSize, tileSize,
                             tile.flipH, tile.flipV, tile.rotation
                         );
 
                         if (tile.overlays && Array.isArray(tile.overlays)) {
                             if (typeof drawCellOverlays === 'function') {
-                                drawCellOverlays(ctx, tile.overlays, destX, destY, tileSize, ts, tilesetMap, animTileMap, exportNow);
+                                drawCellOverlays(tileCtx, tile.overlays, destX, destY, tileSize, ts, tilesetMap, animTileMap, exportNow, splitUnderStatic ? 'overBase' : 'all', tile, layerHostsGroundPng, l, x, y);
                             } else {
                                 for (let oi = 0; oi < tile.overlays.length; oi++) {
                                     const ov = tile.overlays[oi];
@@ -1235,7 +1815,7 @@
                                         const ovTw = ovTs.tilewidth || tileSize;
                                         const ovTh = ovTs.tileheight || tileSize;
                                         drawTileTransformed(
-                                            ctx, ovTs.image,
+                                            tileCtx, ovTs.image,
                                             ovM + ov.tx * (ovTw + ovS), ovM + ov.ty * (ovTh + ovS), ovTw, ovTh,
                                             destX, destY, tileSize, tileSize,
                                             Boolean(ov.flipH), Boolean(ov.flipV), ov.rotation || 0
@@ -1247,7 +1827,66 @@
                     }
                 }
             }
+
+            if (captureInterveningMask && layerTargetScratch && layerTargetScratch.canvas) {
+                ctx.save();
+                ctx.setTransform(1, 0, 0, 1, 0, 0);
+                ctx.globalAlpha = 1.0;
+                ctx.drawImage(layerTargetScratch.canvas, 0, 0);
+                ctx.restore();
+                ctx.globalAlpha = layerAlpha;
+
+                if (!interveningMaskCanvas) {
+                    const maskObj = makeScaledExportScratch();
+                    interveningMaskCanvas = maskObj.canvas;
+                }
+                const mCtx = interveningMaskCanvas.getContext('2d');
+                if (mCtx) {
+                    mCtx.save();
+                    mCtx.setTransform(1, 0, 0, 1, 0, 0);
+                    mCtx.globalAlpha = 1.0;
+                    mCtx.drawImage(layerTargetScratch.canvas, 0, 0);
+                    mCtx.restore();
+                }
+                for (let di = 0; di < deferredClumps.length; di++) {
+                    deferredClumps[di].maskedByInterveningTiles = true;
+                }
+            }
+
+            // Collect scattered clumps for `l`; when any populated `objectgroup` lies ahead, defer & Y-interleave
+            // while masking lower-layer clumps against any intervening upper `tilelayer` pixels (`RT2-11`).
+            if (fcsPng && typeof fcsPng.hasAnyMaterialScatterClumps === 'function' && fcsPng.hasAnyMaterialScatterClumps(state)) {
+                const layerClumps = fcsPng.collectScatteredClumpsInRect({
+                    layer: l,
+                    layerIndex: lIdx,
+                    minCol: 0,
+                    minRow: 0,
+                    maxCol: state.mapWidth - 1,
+                    maxRow: state.mapHeight - 1,
+                    nav: navPng
+                });
+                if (layerClumps.length > 0) {
+                    if (hasObjAheadForTileLayer) {
+                        for (let ci = 0; ci < layerClumps.length; ci++) {
+                            deferredClumps.push({
+                                clump: layerClumps[ci],
+                                layer: l,
+                                layerIndex: lIdx,
+                                opacity: layerAlpha,
+                                maskedByInterveningTiles: false
+                            });
+                        }
+                    } else {
+                        fcsPng.renderScatteredClumpsForLayer(
+                            ctx, lIdx, l,
+                            0, 0, state.mapWidth - 1, state.mapHeight - 1, 0, 0, tilesetMap,
+                            { preCollectedClumps: layerClumps }
+                        );
+                    }
+                }
+            }
         });
+        flushDeferredClumps();
 
         ctx.globalAlpha = 1.0;
         const msg = downscale < 1
@@ -1304,6 +1943,48 @@
         return canvas;
     }
 
+    function rawLayersHaveLiveCliffTransitions(rawLayers) {
+        if (!Array.isArray(rawLayers)) return false;
+        for (let i = 0; i < rawLayers.length; i++) {
+            const rl = rawLayers[i];
+            if (!rl) continue;
+            if (Array.isArray(rl.cliffTransitions) && rl.cliffTransitions.length > 0) return true;
+            if (Array.isArray(rl.properties) && rl.properties.some(p => p && p.name === 'twCliffTransitions' && p.value)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function rawLayersHaveLiveWallPortals(rawLayers) {
+        if (!Array.isArray(rawLayers)) return false;
+        for (let i = 0; i < rawLayers.length; i++) {
+            const rl = rawLayers[i];
+            if (!rl) continue;
+            if (Array.isArray(rl.wallPortals) && rl.wallPortals.length > 0) return true;
+            if (Array.isArray(rl.properties) && rl.properties.some(p => p && p.name === 'twWallPortals' && p.value)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function shouldCollapseSynthesizedCompanionTileset(rawTs, rawLayers) {
+        if (!rawTs) return false;
+        const isCliffComp = Boolean(
+            rawTs.__twCompanionTransitionTs ||
+            (Array.isArray(rawTs.properties) && rawTs.properties.some(p => p && p.name === '__twCompanionTransitionTs' && (p.value === true || p.value === 'true')))
+        );
+        if (isCliffComp && rawLayersHaveLiveCliffTransitions(rawLayers)) return true;
+
+        const isPortalComp = Boolean(
+            rawTs.__twCompanionWallPortalTs ||
+            (Array.isArray(rawTs.properties) && rawTs.properties.some(p => p && p.name === '__twCompanionWallPortalTs' && (p.value === true || p.value === 'true')))
+        );
+        if (isPortalComp && rawLayersHaveLiveWallPortals(rawLayers)) return true;
+        return false;
+    }
+
     /**
      * Collects parent layer IDs/names that retain live TileWeaver metadata so auto-synthesized
      * `.tmj` companion sub-layers (`__twSynthesizedSubLayer: true`) collapse cleanly on import (`[P0-3.1]`).
@@ -1315,7 +1996,13 @@
             const rl = rawLayers[i];
             if (!rl) continue;
             let isSynth = false;
-            let hasLiveMeta = Boolean(rl.elevationVertices || rl.terrainVertices);
+            let hasLiveMeta = Boolean(
+                rl.elevationVertices ||
+                rl.terrainVertices ||
+                (Array.isArray(rl.cliffTransitions) && rl.cliffTransitions.length > 0) ||
+                (Array.isArray(rl.wallpapers) && rl.wallpapers.length > 0) ||
+                (Array.isArray(rl.wallPortals) && rl.wallPortals.length > 0)
+            );
             if (Array.isArray(rl.properties)) {
                 for (let pi = 0; pi < rl.properties.length; pi++) {
                     const p = rl.properties[pi];
@@ -1323,7 +2010,8 @@
                     if (p.name === '__twSynthesizedSubLayer' && (p.value === true || p.value === 'true')) {
                         isSynth = true;
                     } else if (
-                        (p.name === 'elevationVertices' || p.name === 'twCellMeta' || p.name === 'terrainVertices') &&
+                        (p.name === 'elevationVertices' || p.name === 'twCellMeta' || p.name === 'terrainVertices' ||
+                         p.name === 'twCliffTransitions' || p.name === 'twWallpapers' || p.name === 'twWallPortals') &&
                         p.value
                     ) {
                         hasLiveMeta = true;
@@ -1382,6 +2070,7 @@
 
         if (data.tilesets && Array.isArray(data.tilesets)) {
             data.tilesets.forEach((rawTs, idx) => {
+                if (shouldCollapseSynthesizedCompanionTileset(rawTs, data.layers)) return;
                 const tsProps = {};
                 if (rawTs.properties && Array.isArray(rawTs.properties)) {
                     rawTs.properties.forEach(p => { tsProps[p.name] = p.value; });
@@ -1560,6 +2249,7 @@
                 }
             }
 
+            const stagedAssetIds = new Set();
             if (assetFiles && Array.isArray(assetFiles) && assetFiles.length > 0) {
                 for (const aFile of assetFiles) {
                     if ((typeof File !== 'undefined' && aFile instanceof File) || (typeof Blob !== 'undefined' && aFile instanceof Blob)) {
@@ -1581,6 +2271,7 @@
                                 ['imported'],
                                 []
                             );
+                            stagedAssetIds.add(rec.id);
                             const existingIdx = restoredAssets.findIndex(a => (a.filename || '').toLowerCase() === (rec.filename || '').toLowerCase());
                             if (existingIdx >= 0) restoredAssets[existingIdx] = rec;
                             else restoredAssets.push(rec);
@@ -1588,6 +2279,7 @@
                             console.warn('Failed to pre-load imported asset file:', aFile, e);
                         }
                     } else if (aFile && aFile.image) {
+                        if (aFile.id) stagedAssetIds.add(aFile.id);
                         const existingIdx = restoredAssets.findIndex(a => a.id === aFile.id || ((a.filename || '').toLowerCase() === (aFile.filename || '').toLowerCase()));
                         if (existingIdx >= 0) restoredAssets[existingIdx] = aFile;
                         else restoredAssets.push(aFile);
@@ -1659,6 +2351,18 @@
                 const parsedEdge = String(mapProps.cliffEdgeMode !== undefined ? mapProps.cliffEdgeMode : data.cliffEdgeMode);
                 if (parsedEdge === 'terrace' || parsedEdge === 'sheer') state.cliffEdgeMode = parsedEdge;
             }
+            if (mapProps.wallpaperBrushHeight !== undefined || data.wallpaperBrushHeight !== undefined) {
+                const parsedWpH = parseInt(mapProps.wallpaperBrushHeight !== undefined ? mapProps.wallpaperBrushHeight : data.wallpaperBrushHeight, 10);
+                if (parsedWpH >= 1 && parsedWpH <= 6) state.wallpaperBrushHeight = parsedWpH;
+            }
+            if (mapProps.wallpaperSeamMode !== undefined || data.wallpaperSeamMode !== undefined) {
+                const parsedSeam = String(mapProps.wallpaperSeamMode !== undefined ? mapProps.wallpaperSeamMode : data.wallpaperSeamMode);
+                if (parsedSeam === 'trim' || parsedSeam === 'seamless') state.wallpaperSeamMode = parsedSeam;
+            }
+            if (mapProps.wallpaperWindowSunbeam !== undefined || data.wallpaperWindowSunbeam !== undefined) {
+                const rawBeam = mapProps.wallpaperWindowSunbeam !== undefined ? mapProps.wallpaperWindowSunbeam : data.wallpaperWindowSunbeam;
+                state.wallpaperWindowSunbeam = !(rawBeam === false || rawBeam === 'false');
+            }
             state._alphaEcologicalSwatchesSeeded = null;
             state.materials = [];
             state.autotiles = [];
@@ -1717,11 +2421,14 @@
 
             // 3. Restore Embedded Tilesets & Match Assets Image Files (including __imageData fallback!)
             const loadedTilesets = [];
+            const usedCollectionImageIds = new Set();
+            const legacyImageIdRemapByTs = new Map();
             let matchedAssetsCount = 0;
 
             if (data.tilesets && Array.isArray(data.tilesets)) {
                 for (let i = 0; i < data.tilesets.length; i++) {
                     const rawTs = data.tilesets[i];
+                    if (shouldCollapseSynthesizedCompanionTileset(rawTs, data.layers)) continue;
                     const tsProps = {};
                     if (rawTs.properties && Array.isArray(rawTs.properties)) {
                         rawTs.properties.forEach(p => { tsProps[p.name] = p.value; });
@@ -1806,14 +2513,19 @@
                             const ty = Math.floor(rawTy / divFactor);
 
                             if (t.properties && Array.isArray(t.properties)) {
-                                const propObj = {};
-                                t.properties.forEach(p => {
-                                    if (p.name !== 'animId' && p.name !== 'animName') {
-                                        propObj[p.name] = p.value;
+                                // [P1-4] Skip derived (dx !== 0 || dy !== 0) sub-quadrant metadata so empty/wall
+                                // sub-quadrants never clobber canonical 32x32 cliff `tileProperties["tx_ty"]`!
+                                const isDerivedSubQuad = t.properties.some(p => p && p.name === '__twSubQuadDerived' && (p.value === true || p.value === 'true'));
+                                if (!isDerivedSubQuad) {
+                                    const propObj = {};
+                                    t.properties.forEach(p => {
+                                        if (p.name !== 'animId' && p.name !== 'animName' && p.name !== '__twSubQuadDerived') {
+                                            propObj[p.name] = p.value;
+                                        }
+                                    });
+                                    if (Object.keys(propObj).length > 0) {
+                                        tileProperties[`${tx}_${ty}`] = propObj;
                                     }
-                                });
-                                if (Object.keys(propObj).length > 0) {
-                                    tileProperties[`${tx}_${ty}`] = propObj;
                                 }
                             }
 
@@ -1859,7 +2571,9 @@
                                         name: w.name,
                                         mode: wProps.mode || '9slice',
                                         tilesetId,
-                                        isCliff: !!wProps.isCliff,
+                                        isCliff: !!(wProps.isCliff === true || wProps.isCliff === 'true'),
+                                        isWall: !!(wProps.isWall === true || wProps.isWall === 'true'),
+                                        isWallpaper: !!(wProps.isWallpaper === true || wProps.isWallpaper === 'true' || wProps.mode === 'wallpaper'),
                                         mat1Name: wProps.mat1Name || (w.wangcolors && w.wangcolors[0] ? w.wangcolors[0].name : 'Base Material'),
                                         mat2Name: wProps.mat2Name || (w.wangcolors && w.wangcolors[1] ? w.wangcolors[1].name : 'Overlay Material'),
                                         mapping: typeof wProps.mapping === 'string' ? JSON.parse(wProps.mapping) : wProps.mapping
@@ -1878,8 +2592,13 @@
                         if (rawTs.columns !== undefined) collTs.columns = rawTs.columns;
                         if (rawTs.tilecount !== undefined) collTs.tilecount = rawTs.tilecount;
                         collTs.imagePath = imgPath;
+                        collTs.tileProperties = Object.assign({}, rawTs.tileProperties || {});
 
-                        const rawImages = (rawTs.images && Array.isArray(rawTs.images))
+                        const tsIdRemap = new Map();
+                        legacyImageIdRemapByTs.set(tilesetId, tsIdRemap);
+                        const isFromImagesArray = Boolean(rawTs.images && Array.isArray(rawTs.images));
+
+                        const rawImages = isFromImagesArray
                             ? rawTs.images
                             : (rawTs.tiles && Array.isArray(rawTs.tiles) ? rawTs.tiles : []);
 
@@ -1901,16 +2620,31 @@
                             let collAssetId = null;
                             let collMissing = false;
 
-                            const matchedAsset = (tileEntry.assetId && assetById.get(tileEntry.assetId)) ||
-                                (tileEntryProps.imageId && assetById.get(tileEntryProps.imageId)) ||
-                                (state.assets || []).find(a => a.assignedTilesetIds && a.assignedTilesetIds.includes(tilesetId) && (a.name === entryName || a.filename === collFilename)) ||
-                                assetByFilenameLower.get(filenameLower) ||
-                                assetByNameLower.get(nameLower) ||
-                                assetByBaseLower.get(baseLower);
-
                             const embeddedCollDataUrl = (tileEntry.dataUrl && !String(tileEntry.dataUrl).startsWith('blob:'))
                                 ? tileEntry.dataUrl
                                 : ((tileEntryProps.__imageData && !String(tileEntryProps.__imageData).startsWith('blob:')) ? tileEntryProps.__imageData : '');
+
+                            const declaredW = tileEntry.width || tileEntry.imagewidth || 0;
+                            const declaredH = tileEntry.height || tileEntry.imageheight || 0;
+                            const isCompatibleCollAsset = (cand) => {
+                                if (!cand || !cand.image) return false;
+                                if (!embeddedCollDataUrl || stagedAssetIds.has(cand.id)) return true;
+                                const candFileLower = String(cand.filename || '').split('/').pop().split('\\').pop().toLowerCase();
+                                if (candFileLower !== filenameLower) return false;
+                                if (declaredW > 0 && cand.width > 0 && cand.width !== declaredW) return false;
+                                if (declaredH > 0 && cand.height > 0 && cand.height !== declaredH) return false;
+                                return true;
+                            };
+
+                            const candidateAssets = [
+                                tileEntry.assetId ? assetById.get(tileEntry.assetId) : null,
+                                tileEntryProps.imageId ? assetById.get(tileEntryProps.imageId) : null,
+                                (state.assets || []).find(a => a && a.assignedTilesetIds && a.assignedTilesetIds.includes(tilesetId) && (a.name === entryName || a.filename === collFilename)),
+                                assetByFilenameLower.get(filenameLower),
+                                !embeddedCollDataUrl ? assetByNameLower.get(nameLower) : null,
+                                !embeddedCollDataUrl ? assetByBaseLower.get(baseLower) : null
+                            ];
+                            const matchedAsset = candidateAssets.find(isCompatibleCollAsset) || null;
 
                             if (matchedAsset && matchedAsset.image) {
                                 loadedCollImage = matchedAsset.image;
@@ -1925,11 +2659,11 @@
                                     collMissing = false;
                                     matchedAssetsCount++;
                                 } catch (e) {
-                                    loadedCollImage = createMissingAssetPlaceholder(entryName, collFilename, tileEntry.width || tileEntry.imagewidth || state.TILE_SIZE, tileEntry.height || tileEntry.imageheight || state.TILE_SIZE);
+                                    loadedCollImage = createMissingAssetPlaceholder(entryName, collFilename, declaredW || state.TILE_SIZE, declaredH || state.TILE_SIZE);
                                     collMissing = true;
                                 }
                             } else {
-                                loadedCollImage = createMissingAssetPlaceholder(entryName, collFilename, tileEntry.width || tileEntry.imagewidth || state.TILE_SIZE, tileEntry.height || tileEntry.imageheight || state.TILE_SIZE);
+                                loadedCollImage = createMissingAssetPlaceholder(entryName, collFilename, declaredW || state.TILE_SIZE, declaredH || state.TILE_SIZE);
                                 collAssetId = null;
                                 collMissing = true;
                             }
@@ -1947,15 +2681,51 @@
                                 imgObj.tileId = typeof tileEntry.tileId === 'number' ? tileEntry.tileId : (typeof tileEntry.id === 'number' ? tileEntry.id : tIdx);
                                 imgObj.assetId = collAssetId;
                                 imgObj.isMissing = collMissing;
-                                if (tileEntry.id || tileEntryProps.imageId) {
-                                    imgObj.id = tileEntry.id || tileEntryProps.imageId;
+                                if (!collMissing && declaredW > 0 && declaredH > 0 && (!matchedAsset || !stagedAssetIds.has(matchedAsset.id))) {
+                                    if (loadedCollImage && loadedCollImage.width === 160 && loadedCollImage.height === 160 && (declaredW !== 160 || declaredH !== 160)) {
+                                        imgObj.width = declaredW;
+                                        imgObj.height = declaredH;
+                                        imgObj.colsSpan = Math.max(1, Math.ceil(declaredW / state.TILE_SIZE));
+                                        imgObj.rowsSpan = Math.max(1, Math.ceil(declaredH / state.TILE_SIZE));
+                                    }
                                 }
+
+                                const rawCandidateId = (tileEntryProps.imageId !== undefined && tileEntryProps.imageId !== null && tileEntryProps.imageId !== '')
+                                    ? tileEntryProps.imageId
+                                    : (isFromImagesArray && tileEntry.id !== undefined && tileEntry.id !== null && tileEntry.id !== '' ? tileEntry.id : undefined);
+                                if (rawCandidateId !== undefined) {
+                                    const rawIdStr = String(rawCandidateId);
+                                    const isBareNumericId = typeof rawCandidateId === 'number' || /^\d+$/.test(rawIdStr);
+                                    let finalImgId = rawIdStr;
+                                    if (isBareNumericId || usedCollectionImageIds.has(finalImgId)) {
+                                        finalImgId = `${tilesetId}_img_${rawIdStr}`;
+                                        let dedupSuffix = 1;
+                                        while (usedCollectionImageIds.has(finalImgId)) {
+                                            finalImgId = `${tilesetId}_img_${rawIdStr}_${dedupSuffix++}`;
+                                        }
+                                    }
+                                    imgObj.id = finalImgId;
+                                    if (finalImgId !== rawIdStr) {
+                                        tsIdRemap.set(rawIdStr, finalImgId);
+                                    }
+                                }
+                                usedCollectionImageIds.add(String(imgObj.id));
+
                                 if (tileEntry.anchorOffsetX !== undefined) imgObj.anchorOffsetX = tileEntry.anchorOffsetX;
                                 if (tileEntry.anchorOffsetY !== undefined) imgObj.anchorOffsetY = tileEntry.anchorOffsetY;
                                 imgObj.imagePath = rawImgPath;
 
-                                const cleanEntryProps = Object.assign({}, tileEntry.tileProperties || tileEntryProps || {});
+                                const cleanEntryProps = Object.assign({}, tileEntryProps || {}, tileEntry.tileProperties || {});
                                 delete cleanEntryProps.__imageData;
+                                if (tileEntry.isBush === true || cleanEntryProps.isBush === true || cleanEntryProps.isBush === 'true') {
+                                    cleanEntryProps.isBush = true;
+                                    const resolvedBushDepth = typeof tileEntry.bushDepthPx === 'number'
+                                        ? tileEntry.bushDepthPx
+                                        : (typeof cleanEntryProps.bushDepthPx === 'number' ? cleanEntryProps.bushDepthPx : parseInt(cleanEntryProps.bushDepthPx, 10));
+                                    if (!isNaN(resolvedBushDepth) && resolvedBushDepth > 0) {
+                                        cleanEntryProps.bushDepthPx = resolvedBushDepth;
+                                    }
+                                }
                                 if (state.projectProfile === 'ecological' && (nameLower === 'basking_rock' || filenameLower.includes('basking_rock'))) {
                                     if (cleanEntryProps.blocked === undefined) cleanEntryProps.blocked = false;
                                     if (cleanEntryProps.sunlit === undefined) cleanEntryProps.sunlit = true;
@@ -1963,8 +2733,29 @@
                                 }
                                 if (Object.keys(cleanEntryProps).length > 0) {
                                     imgObj.tileProperties = JSON.parse(JSON.stringify(cleanEntryProps));
+                                    if (cleanEntryProps.isBush === true) {
+                                        imgObj.isBush = true;
+                                        if (typeof cleanEntryProps.bushDepthPx === 'number') {
+                                            imgObj.bushDepthPx = cleanEntryProps.bushDepthPx;
+                                        }
+                                    }
                                 }
                             }
+                        }
+                        if (tsIdRemap.size > 0 && collTs.tileProperties) {
+                            tsIdRemap.forEach((newKey, oldKey) => {
+                                if (collTs.tileProperties[oldKey] !== undefined && collTs.tileProperties[newKey] === undefined) {
+                                    collTs.tileProperties[newKey] = collTs.tileProperties[oldKey];
+                                    delete collTs.tileProperties[oldKey];
+                                }
+                            });
+                        }
+                        if (rawTs.activeImageId !== undefined && rawTs.activeImageId !== null) {
+                            const mappedActive = tsIdRemap.get(String(rawTs.activeImageId)) || rawTs.activeImageId;
+                            collTs.activeImageId = collTs.images.some(im => im.id === mappedActive) ? mappedActive : null;
+                        } else {
+                            // WHY (RT-03): Respect saved `activeImageId: null` so imported maps do not pre-arm `images[0]` on load!
+                            collTs.activeImageId = null;
                         }
                         collTs.isMissing = collTs.images.length > 0 && collTs.images.every(img => img.isMissing);
                         if (rawTs.objectalignment) collTs.objectalignment = rawTs.objectalignment;
@@ -2051,18 +2842,57 @@
             // 4. Restore Layers & Decode Bitwise GIDs
             if (data.layers && Array.isArray(data.layers)) {
                 const sortedTilesets = [...state.tilesets].sort((a, b) => (b.firstgid || 1) - (a.firstgid || 1));
+                const tilesetByIdMap = new Map(state.tilesets.map(t => [t.id, t]));
                 const collectionImageMaps = new Map();
                 state.tilesets.forEach(ts => {
                     if (ts.isCollection && Array.isArray(ts.images)) {
                         const imgMap = new Map();
+                        const hasExplicitTileIds = ts.images.some(im => im && typeof im.tileId === 'number');
+                        const tsRemap = legacyImageIdRemapByTs.get(ts.id);
                         ts.images.forEach((img, idx) => {
                             if (img.tileId !== undefined) imgMap.set(`tileId_${img.tileId}`, img);
                             if (img.id !== undefined) imgMap.set(`id_${img.id}`, img);
-                            imgMap.set(`idx_${idx}`, img);
+                            if (!hasExplicitTileIds) imgMap.set(`idx_${idx}`, img);
                         });
+                        if (tsRemap) {
+                            tsRemap.forEach((newId, oldIdStr) => {
+                                const targetImg = imgMap.get(`id_${newId}`);
+                                if (targetImg) imgMap.set(`id_${oldIdStr}`, targetImg);
+                            });
+                        }
                         collectionImageMaps.set(ts.id, imgMap);
                     }
                 });
+
+                // Remap `m.scatterClumps` `tilesetId` & `imageId` BEFORE `syncMaterialsFromAutotiles()` runs (`RT2-05`)
+                if (Array.isArray(state.materials) && state.materials.length > 0) {
+                    const tsByNameLowerForClumps = new Map(state.tilesets.map(t => [String(t.name || '').toLowerCase(), t]));
+                    state.materials.forEach(m => {
+                        if (!m || !Array.isArray(m.scatterClumps) || m.scatterClumps.length === 0) return;
+                        m.scatterClumps.forEach(cRef => {
+                            if (!cRef || typeof cRef !== 'object') return;
+                            let targetTs = tilesetByIdMap.get(cRef.tilesetId) || null;
+                            if (!targetTs && cRef.tilesetName) {
+                                targetTs = tsByNameLowerForClumps.get(String(cRef.tilesetName).toLowerCase()) || null;
+                            }
+                            if (targetTs) {
+                                cRef.tilesetId = targetTs.id;
+                                cRef.tilesetName = targetTs.name;
+                                if (cRef.kind === 'collection' && targetTs.isCollection) {
+                                    const imgMap = collectionImageMaps.get(targetTs.id);
+                                    const remappedImg = (cRef.imageId !== undefined && imgMap && imgMap.get(`id_${cRef.imageId}`)) ||
+                                        (typeof cRef.tileId === 'number' && imgMap && imgMap.get(`tileId_${cRef.tileId}`)) ||
+                                        (cRef.imageName && Array.isArray(targetTs.images) ? targetTs.images.find(im => im && im.name === cRef.imageName) : null);
+                                    if (remappedImg) {
+                                        cRef.imageId = String(remappedImg.id);
+                                        cRef.imageName = remappedImg.name;
+                                        if (typeof remappedImg.tileId === 'number') cRef.tileId = remappedImg.tileId;
+                                    }
+                                }
+                            }
+                        });
+                    });
+                }
 
                 const cliffElev = root.TileWeaver.cliffElevation;
                 const parentIdsWithLiveMeta = collectParentLayerIdsWithLiveMeta(data.layers);
@@ -2101,47 +2931,59 @@
                             }
 
                             let tilesetId = obj.tilesetId || undefined;
-                            let imageId = obj.imageId || undefined;
+                            let imageId = (obj.imageId !== undefined && obj.imageId !== null && obj.imageId !== '') ? obj.imageId : undefined;
                             let tx = obj.tx !== undefined ? obj.tx : undefined;
                             let ty = obj.ty !== undefined ? obj.ty : undefined;
                             let localTileId = obj.localTileId !== undefined ? obj.localTileId : undefined;
 
-                            if (obj.gid) {
-                                const rawGid = (obj.gid >>> 0) & 0x1FFFFFFF;
-                                let matchedTs = sortedTilesets[0];
-                                for (let tsIdx = 0; tsIdx < sortedTilesets.length; tsIdx++) {
-                                    if (rawGid >= (sortedTilesets[tsIdx].firstgid || 1)) {
-                                        matchedTs = sortedTilesets[tsIdx];
-                                        break;
+                            if (obj.gid || tilesetId) {
+                                const rawGid = obj.gid ? ((obj.gid >>> 0) & 0x1FFFFFFF) : 0;
+                                let matchedTs = (tilesetId && tilesetByIdMap.has(tilesetId)) ? tilesetByIdMap.get(tilesetId) : null;
+                                if (!matchedTs && rawGid > 0) {
+                                    matchedTs = sortedTilesets[0];
+                                    for (let tsIdx = 0; tsIdx < sortedTilesets.length; tsIdx++) {
+                                        if (rawGid >= (sortedTilesets[tsIdx].firstgid || 1)) {
+                                            matchedTs = sortedTilesets[tsIdx];
+                                            break;
+                                        }
                                     }
                                 }
 
                                 if (matchedTs) {
                                     tilesetId = matchedTs.id;
-                                    const diff = Math.max(0, rawGid - (matchedTs.firstgid || 1));
+                                    const diff = rawGid > 0
+                                        ? Math.max(0, rawGid - (matchedTs.firstgid || 1))
+                                        : (localTileId !== undefined ? localTileId : 0);
                                     if (matchedTs.isCollection && matchedTs.images) {
                                         const imgMap = collectionImageMaps.get(matchedTs.id);
-                                        const imgObj = (imgMap ? (imgMap.get(`tileId_${diff}`) || imgMap.get(`id_${diff}`) || imgMap.get(`idx_${diff}`)) : null) ||
-                                                       matchedTs.images[diff] ||
-                                                       matchedTs.images[0];
+                                        const hasExplicitTileIds = matchedTs.images.some(im => im && typeof im.tileId === 'number');
+                                        const imgObj = (imgMap ? (
+                                            (imageId !== undefined ? imgMap.get(`id_${imageId}`) : null) ||
+                                            (localTileId !== undefined ? imgMap.get(`tileId_${localTileId}`) : null) ||
+                                            imgMap.get(`tileId_${diff}`) ||
+                                            imgMap.get(`id_${diff}`) ||
+                                            imgMap.get(`idx_${diff}`)
+                                        ) : null) || (!hasExplicitTileIds ? matchedTs.images[diff] : null) || matchedTs.images[0];
                                         if (imgObj) {
                                             imageId = imgObj.id;
                                             localTileId = typeof imgObj.tileId === 'number' ? imgObj.tileId : matchedTs.images.indexOf(imgObj);
-                                        } else {
+                                        } else if (localTileId === undefined) {
                                             localTileId = diff;
                                         }
                                     } else if (isPreExpandedSubGrid && (matchedTs.isSubQuadrant16 || matchedTs.tilewidth === 16)) {
-                                        const rawCols = matchedTs.rawColumns || ((matchedTs.columns || 1) * 2);
-                                        const subTx = diff % rawCols;
-                                        const subTy = Math.floor(diff / rawCols);
-                                        tx = Math.floor(subTx / 2);
-                                        ty = Math.floor(subTy / 2);
-                                        localTileId = ty * (matchedTs.columns || 1) + tx;
-                                    } else {
+                                        if (rawGid > 0) {
+                                            const rawCols = matchedTs.rawColumns || ((matchedTs.columns || 1) * 2);
+                                            const subTx = diff % rawCols;
+                                            const subTy = Math.floor(diff / rawCols);
+                                            tx = Math.floor(subTx / 2);
+                                            ty = Math.floor(subTy / 2);
+                                            localTileId = ty * (matchedTs.columns || 1) + tx;
+                                        }
+                                    } else if (rawGid > 0 || (tx === undefined && localTileId !== undefined)) {
                                         const tsCols = matchedTs.columns || 1;
-                                        localTileId = diff;
-                                        tx = diff % tsCols;
-                                        ty = Math.floor(diff / tsCols);
+                                        localTileId = rawGid > 0 ? diff : localTileId;
+                                        tx = localTileId % tsCols;
+                                        ty = Math.floor(localTileId / tsCols);
                                     }
                                 }
                             }
@@ -2237,6 +3079,21 @@
                     let dataGrid = [];
                     if (Array.isArray(l.data) && l.data.length > 0 && Array.isArray(l.data[0])) {
                         dataGrid = l.data;
+                        if (legacyImageIdRemapByTs.size > 0) {
+                            for (let r = 0; r < dataGrid.length; r++) {
+                                const rowArr = dataGrid[r];
+                                if (!Array.isArray(rowArr)) continue;
+                                for (let c = 0; c < rowArr.length; c++) {
+                                    const cell = rowArr[c];
+                                    if (cell && cell.tilesetId && cell.imageId !== undefined && cell.imageId !== null) {
+                                        const remap = legacyImageIdRemapByTs.get(cell.tilesetId);
+                                        if (remap && remap.has(String(cell.imageId))) {
+                                            cell.imageId = remap.get(String(cell.imageId));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     } else if (Array.isArray(l.data)) {
                         dataGrid = [];
                         const subW = isPreExpandedSubGrid ? (data.width || (state.mapWidth * 2)) : state.mapWidth;
@@ -2260,8 +3117,9 @@
                                     if (matchedTs && matchedTs.isCollection && matchedTs.images) {
                                         const localId = gid - (matchedTs.firstgid || 1);
                                         const imgMap = collectionImageMaps.get(matchedTs.id);
+                                        const hasExplicitTileIds = matchedTs.images.some(im => im && typeof im.tileId === 'number');
                                         const imgObj = (imgMap ? (imgMap.get(`tileId_${localId}`) || imgMap.get(`id_${localId}`) || imgMap.get(`idx_${localId}`)) : null) ||
-                                                       matchedTs.images[localId] ||
+                                                       (!hasExplicitTileIds ? matchedTs.images[localId] : null) ||
                                                        matchedTs.images[0];
                                         row.push({
                                             tilesetId: matchedTs.id,
@@ -2309,22 +3167,24 @@
                                     for (let si = 0; si < sparse.length; si++) {
                                         const sm = sparse[si];
                                         if (!sm || !dataGrid[sm.r]) continue;
-                                        if (!dataGrid[sm.r][sm.c] && sm.io && sm.o) {
+                                        if (!dataGrid[sm.r][sm.c] && sm.io && (sm.o || sm.pm)) {
                                             dataGrid[sm.r][sm.c] = {
                                                 tx: -1,
                                                 ty: -1,
                                                 isOverlayOnly: true,
-                                                tilesetId: (sm.o[0] && sm.o[0].tilesetId) || (sortedTilesets[0] && sortedTilesets[0].id) || '',
-                                                overlays: sm.o
+                                                tilesetId: (sm.o && sm.o[0] && sm.o[0].tilesetId) || (sortedTilesets[0] && sortedTilesets[0].id) || ''
                                             };
+                                            if (sm.o) dataGrid[sm.r][sm.c].overlays = sm.o;
                                         }
                                         const cell = dataGrid[sm.r][sm.c];
                                         if (!cell) continue;
                                         if (sm.a) cell.autotileId = sm.a;
                                         if (sm.s) cell.isStaticAutotile = true;
                                         if (sm.m) cell.animTileId = sm.m;
+                                        if (sm.fm) cell.surfaceMaterialId = sm.fm;
                                         if (sm.d) cell.isDualGridComposite = true;
                                         if (sm.io) cell.isOverlayOnly = true;
+                                        if (sm.pm) cell.isPortalMaskedWall = true;
                                         if (sm.o) cell.overlays = sm.o;
                                     }
                                 }
@@ -2332,6 +3192,61 @@
                         }
                     } else {
                         dataGrid = Array.from({ length: state.mapHeight }, () => new Array(state.mapWidth).fill(null));
+                    }
+
+                    let cliffTransitions = [];
+                    let hasExplicitCliffTransitions = false;
+                    if (layerProps.twCliffTransitions) {
+                        try {
+                            const parsedTr = typeof layerProps.twCliffTransitions === 'string'
+                                ? JSON.parse(layerProps.twCliffTransitions)
+                                : layerProps.twCliffTransitions;
+                            if (Array.isArray(parsedTr)) {
+                                cliffTransitions = parsedTr;
+                                hasExplicitCliffTransitions = parsedTr.length > 0;
+                            }
+                        } catch (_) {}
+                    } else if (Array.isArray(l.cliffTransitions)) {
+                        cliffTransitions = JSON.parse(JSON.stringify(l.cliffTransitions));
+                        hasExplicitCliffTransitions = cliffTransitions.length > 0;
+                    }
+
+                    const wpModImport = root.TileWeaver.wallpaperFacade;
+                    const portalsModImport = root.TileWeaver.wallPortals;
+                    let wallpapers = [];
+                    if (layerProps.twWallpapers) {
+                        try {
+                            const parsedWp = typeof layerProps.twWallpapers === 'string'
+                                ? JSON.parse(layerProps.twWallpapers)
+                                : layerProps.twWallpapers;
+                            if (Array.isArray(parsedWp)) {
+                                wallpapers = wpModImport && typeof wpModImport.cloneWallpapers === 'function'
+                                    ? wpModImport.cloneWallpapers(parsedWp)
+                                    : parsedWp;
+                            }
+                        } catch (_) {}
+                    } else if (Array.isArray(l.wallpapers)) {
+                        wallpapers = wpModImport && typeof wpModImport.cloneWallpapers === 'function'
+                            ? wpModImport.cloneWallpapers(l.wallpapers)
+                            : JSON.parse(JSON.stringify(l.wallpapers));
+                    }
+
+                    let wallPortals = [];
+                    if (layerProps.twWallPortals) {
+                        try {
+                            const parsedPt = typeof layerProps.twWallPortals === 'string'
+                                ? JSON.parse(layerProps.twWallPortals)
+                                : layerProps.twWallPortals;
+                            if (Array.isArray(parsedPt)) {
+                                wallPortals = portalsModImport && typeof portalsModImport.cloneWallPortals === 'function'
+                                    ? portalsModImport.cloneWallPortals(parsedPt)
+                                    : parsedPt;
+                            }
+                        } catch (_) {}
+                    } else if (Array.isArray(l.wallPortals)) {
+                        wallPortals = portalsModImport && typeof portalsModImport.cloneWallPortals === 'function'
+                            ? portalsModImport.cloneWallPortals(l.wallPortals)
+                            : JSON.parse(JSON.stringify(l.wallPortals));
                     }
 
                     const isDualGridLayer = Boolean(l.isDualGrid || layerProps.isDualGrid || hasExplicitVerts);
@@ -2344,10 +3259,14 @@
                         locked: !!layerProps.locked,
                         opacity: l.opacity !== undefined ? l.opacity : 1.0,
                         isDualGrid: isDualGridLayer,
-                        _needsElevHydration: Boolean(hasExplicitElevVerts && !layerProps.twCellMeta),
+                        _needsElevHydration: Boolean((hasExplicitElevVerts && !layerProps.twCellMeta) || hasExplicitCliffTransitions),
+                        _needsWallpaperHydration: Boolean(wallpapers.length > 0 || wallPortals.length > 0),
                         data: dataGrid,
                         terrainVertices: terrainVerts,
-                        elevationVertices: elevVerts
+                        elevationVertices: elevVerts,
+                        cliffTransitions,
+                        wallpapers,
+                        wallPortals
                     };
                 });
 
@@ -2359,19 +3278,29 @@
             state.structureRevision = (state.structureRevision || 0) + 1;
             state.terrainVerticesRevision = (state.terrainVerticesRevision || 0) + 1;
             state.elevationVerticesRevision = (state.elevationVerticesRevision || 0) + 1;
+            state.wallpapersRevision = (state.wallpapersRevision || 0) + 1;
             state.isDirty = false;
 
             if (root.TileWeaver.terrainSwatches && typeof root.TileWeaver.terrainSwatches.syncMaterialsFromAutotiles === 'function') {
                 root.TileWeaver.terrainSwatches.syncMaterialsFromAutotiles();
             }
 
-            // Re-hydrate live 2.5D cliff overlays on pre-expanded / raw-elevation layers that lacked `twCellMeta`
+            // Re-hydrate live 2.5D cliff & wallpaper/portal overlays on imported layers
             const cliffElevHydrate = root.TileWeaver.cliffElevation;
-            if (cliffElevHydrate && typeof cliffElevHydrate.refreshLayerElevationCells === 'function' && Array.isArray(state.mapLayers)) {
+            const wpHydrate = root.TileWeaver.wallpaperFacade;
+            if (Array.isArray(state.mapLayers)) {
                 state.mapLayers.forEach((lyr, lIdx) => {
-                    if (!lyr || !lyr._needsElevHydration) return;
+                    if (!lyr) return;
+                    const needElev = Boolean(lyr._needsElevHydration);
+                    const needWp = Boolean(lyr._needsWallpaperHydration);
                     delete lyr._needsElevHydration;
-                    cliffElevHydrate.refreshLayerElevationCells(lyr, lIdx, { hydrateRawDualGridGround: true });
+                    delete lyr._needsWallpaperHydration;
+                    if (needElev && cliffElevHydrate && typeof cliffElevHydrate.refreshLayerElevationCells === 'function') {
+                        cliffElevHydrate.refreshLayerElevationCells(lyr, lIdx, { hydrateRawDualGridGround: true });
+                    }
+                    if (needWp && wpHydrate && typeof wpHydrate.refreshLayerWallpaperCells === 'function') {
+                        wpHydrate.refreshLayerWallpaperCells(lyr, lIdx);
+                    }
                 });
             }
 
@@ -2380,6 +3309,23 @@
 
             if (root.TileWeaver.stateModule && typeof root.TileWeaver.stateModule.syncAssetsFromExistingTilesets === 'function') {
                 root.TileWeaver.stateModule.syncAssetsFromExistingTilesets();
+            }
+
+            if (Array.isArray(state.assets) && Array.isArray(state.tilesets)) {
+                const liveTsById = new Map(state.tilesets.map(t => [t.id, t]));
+                state.assets.forEach(asset => {
+                    if (!asset || !Array.isArray(asset.assignedTilesetIds)) return;
+                    asset.assignedTilesetIds = asset.assignedTilesetIds.filter(tsId => {
+                        const ts = liveTsById.get(tsId);
+                        if (!ts) return false;
+                        if (!ts.isCollection) return ts.assetId === asset.id;
+                        return Array.isArray(ts.images) && ts.images.some(im => im && im.assetId === asset.id);
+                    });
+                });
+            }
+
+            if (root.TileWeaver.stateModule && typeof root.TileWeaver.stateModule.syncStateIdCounters === 'function') {
+                root.TileWeaver.stateModule.syncStateIdCounters();
             }
 
             if (root.TileWeaver.dom && typeof root.TileWeaver.dom.syncProjectProfileUI === 'function') {
@@ -2496,6 +3442,9 @@
         }
         if (root.TileWeaver.tileProperties && typeof root.TileWeaver.tileProperties.updateLiveTilePropertiesPanel === 'function') {
             root.TileWeaver.tileProperties.updateLiveTilePropertiesPanel();
+        }
+        if (root.TileWeaver.wallpaperBrushHud && typeof root.TileWeaver.wallpaperBrushHud.syncWallpaperBrushHudUI === 'function') {
+            root.TileWeaver.wallpaperBrushHud.syncWallpaperBrushHudUI();
         }
     }
 
@@ -2648,7 +3597,14 @@
                 return entry;
             }
 
-            const isStandardGrid32 = (ts.tilewidth === undefined || ts.tilewidth === state.TILE_SIZE) &&
+            const hasOversizedStripClump = Array.isArray(state.materials) && state.materials.some(m =>
+                m && Array.isArray(m.scatterClumps) && m.scatterClumps.some(c =>
+                    c && c.kind !== 'collection' && c.tilesetId === ts.id &&
+                    ((Number(c.sh || c.height) || 0) > state.TILE_SIZE || (Number(c.sw || c.width) || 0) > state.TILE_SIZE)
+                )
+            );
+            const isStandardGrid32 = !((ts.margin > 0 || ts.spacing > 0) && hasOversizedStripClump) &&
+                                     (ts.tilewidth === undefined || ts.tilewidth === state.TILE_SIZE) &&
                                      (ts.tileheight === undefined || ts.tileheight === state.TILE_SIZE);
 
             let exportTileW = subTileSize;
@@ -2702,8 +3658,16 @@
                 id: ts.id,
                 name: ts.name,
                 image: imagePath,
-                imagewidth: isStandardGrid32 ? (baseCols * state.TILE_SIZE) : (ts.imagewidth || (ts.image ? ts.image.width : exportCols * exportTileW)),
-                imageheight: isStandardGrid32 ? (baseRows * state.TILE_SIZE) : (ts.imageheight || (ts.image ? ts.image.height : exportRows * exportTileH)),
+                imagewidth: isStandardGrid32
+                    ? (((ts.margin || 0) === 0 && (ts.spacing || 0) === 0 && ts.image && ts.image.width > baseCols * state.TILE_SIZE)
+                        ? ts.image.width
+                        : (baseCols * state.TILE_SIZE))
+                    : (ts.imagewidth || (ts.image ? ts.image.width : exportCols * exportTileW)),
+                imageheight: isStandardGrid32
+                    ? (((ts.margin || 0) === 0 && (ts.spacing || 0) === 0 && ts.image && ts.image.height > baseRows * state.TILE_SIZE)
+                        ? ts.image.height
+                        : (baseRows * state.TILE_SIZE))
+                    : (ts.imageheight || (ts.image ? ts.image.height : exportRows * exportTileH)),
                 tilewidth: exportTileW,
                 tileheight: exportTileH,
                 margin: exportMargin,
@@ -2736,6 +3700,67 @@
             metaById.set(ts.id, metaEntry);
             metaByName.set(ts.name.toLowerCase(), metaEntry);
             return metaEntry;
+        });
+
+        // Auto-embed 16x16 pre-expanded procedural companion transition & wall-portal tilesets ONLY when used
+        const cliffTrans = root.TileWeaver.cliffTransitions;
+        const wallPortals = root.TileWeaver.wallPortals;
+        const wpMod = root.TileWeaver.wallpaperFacade;
+        const activeCompTs = (cliffTrans && typeof cliffTrans.getActiveCompanionTilesetsForMap === 'function')
+            ? cliffTrans.getActiveCompanionTilesetsForMap()
+            : [];
+        const activePortalCompTs = (wallPortals && typeof wallPortals.getActiveCompanionTilesetsForMap === 'function')
+            ? wallPortals.getActiveCompanionTilesetsForMap()
+            : [];
+        const allCompanionTs = activeCompTs.concat(activePortalCompTs);
+        allCompanionTs.forEach(comp => {
+            if (!comp || metaById.has(comp.id)) return;
+            const firstgid = currentGid;
+            const baseCols = comp.columns || (comp.__twCompanionWallPortalTs ? 6 : 8);
+            const baseRows = comp.rows || 2;
+            const exportCols = baseCols * 2;
+            const exportRows = baseRows * 2;
+            const tilecount = exportCols * exportRows;
+            currentGid = firstgid + tilecount;
+            const compProps = [
+                { name: 'tilesetId', type: 'string', value: comp.id },
+                { name: 'filename', type: 'string', value: comp.filename || `${comp.id}.png` },
+                { name: '__imageData', type: 'string', value: comp.dataUrl || resolveTilesetDataUrl(comp) },
+                { name: 'isSubQuadrant16', type: 'bool', value: true },
+                { name: 'origTileWidth', type: 'int', value: state.TILE_SIZE },
+                { name: 'origTileHeight', type: 'int', value: state.TILE_SIZE },
+                { name: 'origMargin', type: 'int', value: 0 },
+                { name: 'origSpacing', type: 'int', value: 0 },
+                { name: 'origColumns', type: 'int', value: baseCols },
+                { name: 'origTileCount', type: 'int', value: baseCols * baseRows }
+            ];
+            if (comp.__twCompanionWallPortalTs) {
+                compProps.push({ name: '__twCompanionWallPortalTs', type: 'bool', value: true });
+            } else {
+                compProps.push({ name: '__twCompanionTransitionTs', type: 'bool', value: true });
+            }
+            const compEntry = {
+                firstgid,
+                id: comp.id,
+                name: comp.name,
+                image: comp.imagePath || `assets/${comp.filename}`,
+                imagewidth: comp.imagewidth || (baseCols * state.TILE_SIZE),
+                imageheight: comp.imageheight || (baseRows * state.TILE_SIZE),
+                tilewidth: subTileSize,
+                tileheight: subTileSize,
+                margin: 0,
+                spacing: 0,
+                columns: exportCols,
+                rows: exportRows,
+                tilecount,
+                properties: compProps,
+                tiles: [],
+                wangsets: []
+            };
+            tilesetMeta.push(compEntry);
+            metaList.push(compEntry);
+            metaById.set(comp.id, compEntry);
+            metaByName.set(comp.name.toLowerCase(), compEntry);
         });
 
         const defaultGroundMeta = metaList.find(m => m.name.toLowerCase().includes('ground')) || metaList[0] || { firstgid: 1, columns: 90 };
@@ -2772,6 +3797,19 @@
                 origTs: tsInState
             });
         });
+        allCompanionTs.forEach(comp => {
+            const tsMeta = metaById.get(comp.id);
+            if (!tsMeta) return;
+            metaLookup.set(comp.id, {
+                firstgid: tsMeta.firstgid,
+                columns: tsMeta.columns || (comp.__twCompanionWallPortalTs ? 12 : 16),
+                isCollection: false,
+                isStandardGrid32: true,
+                imageIndexMap: null,
+                meta: tsMeta,
+                origTs: comp
+            });
+        });
 
         const encodeStaticCellSubQuadrant = (cell, isSubRight, isSubBottom) => {
             const lookup = cell.tilesetId ? metaLookup.get(cell.tilesetId) : null;
@@ -2795,23 +3833,34 @@
         };
 
         const cliffElev = root.TileWeaver.cliffElevation;
+        const navCompiler = root.TileWeaver.cliffNavCompiler;
         const anyLayerHasElev = Boolean(
             cliffElev &&
             typeof cliffElev.layerHasElevationData === 'function' &&
             Array.isArray(state.mapLayers) &&
-            state.mapLayers.some(l => cliffElev.layerHasElevationData(l))
+            state.mapLayers.some(l => cliffElev.layerHasElevationData(l) || (cliffTrans && cliffTrans.layerHasCliffTransitions(l)))
         );
+        const anyLayerHasWallpaper = Boolean(
+            wpMod && typeof wpMod.mapHasAnyWallpapersOrPortals === 'function' && wpMod.mapHasAnyWallpapersOrPortals()
+        );
+        const compiledNav16 = ((anyLayerHasElev || anyLayerHasWallpaper) && navCompiler && typeof navCompiler.compileMapCliffNav16 === 'function')
+            ? navCompiler.compileMapCliffNav16()
+            : null;
         let nextSynthLayerId = Math.max(state.nextlayerid || 1, (state.mapLayers || []).length + 1, 1000);
         const layers = [];
 
         (state.mapLayers || []).forEach((l, idx) => {
             if (l.type === 'objectgroup') {
-                layers.push(serializeObjectGroupLayer(l, idx, metaLookup, true));
+                layers.push(serializeObjectGroupLayer(l, idx, metaLookup, true, compiledNav16));
                 return;
             }
 
             const lowerName = String(l.name || '').toLowerCase();
             const layerHasElev = Boolean(cliffElev && typeof cliffElev.layerHasElevationData === 'function' && cliffElev.layerHasElevationData(l));
+            const layerHasWallpaper = Boolean(
+                (wpMod && wpMod.layerHasWallpapers(l)) ||
+                (wallPortals && wallPortals.layerHasWallPortals(l))
+            );
             const hostsGround = cliffElev && typeof cliffElev.layerHostsGroundTerrain === 'function'
                 ? cliffElev.layerHostsGroundTerrain(l)
                 : Boolean(l.isDualGrid);
@@ -2833,7 +3882,7 @@
                     for (let c = 0; c < state.mapWidth; c++) {
                         const rawCell = (l.data && l.data[r]) ? l.data[r][c] : null;
                         if (rawCell === null) {
-                            cellRow.push(layerHasElev && typeof getTileFn === 'function' ? getTileFn(l, c, r, null) : null);
+                            cellRow.push((layerHasElev || layerHasWallpaper) && typeof getTileFn === 'function' ? getTileFn(l, c, r, null) : null);
                         } else if (!rawCell.autotileId && !rawCell.isDualGridComposite && !rawCell.isOverlayOnly) {
                             // Preserve static hand-painted tile placed on a Dual-Grid layer!
                             cellRow.push({ _isStaticCell: true, cell: rawCell });
@@ -2900,13 +3949,15 @@
                         const tile = row[x];
                         if (!tile) continue;
                         const isOverlayOnlyCell = Boolean(tile.isOverlayOnly || tile.tx < 0 || tile.ty < 0);
-                        if (tile.autotileId || tile.animTileId || tile.isDualGridComposite || isOverlayOnlyCell || (tile.overlays && tile.overlays.length > 0)) {
+                        if (tile.autotileId || tile.animTileId || tile.surfaceMaterialId || tile.isDualGridComposite || isOverlayOnlyCell || (tile.overlays && tile.overlays.length > 0)) {
                             const entry = { c: x, r: y };
                             if (tile.autotileId) entry.a = tile.autotileId;
                             if (tile.isStaticAutotile) entry.s = 1;
                             if (tile.animTileId) entry.m = tile.animTileId;
+                            if (tile.surfaceMaterialId) entry.fm = tile.surfaceMaterialId;
                             if (tile.isDualGridComposite) entry.d = 1;
                             if (isOverlayOnlyCell) entry.io = 1;
+                            if (tile.isPortalMaskedWall) entry.pm = 1;
                             if (tile.overlays && tile.overlays.length > 0) entry.o = tile.overlays;
                             cellMetaSparse.push(entry);
                         }
@@ -2922,6 +3973,15 @@
             if (layerHasElev) {
                 layerProps.push({ name: 'elevationVertices', type: 'string', value: JSON.stringify(l.elevationVertices) });
             }
+            if (cliffTrans && cliffTrans.layerHasCliffTransitions(l)) {
+                layerProps.push({ name: 'twCliffTransitions', type: 'string', value: JSON.stringify(l.cliffTransitions) });
+            }
+            if (wpMod && wpMod.layerHasWallpapers(l)) {
+                layerProps.push({ name: 'twWallpapers', type: 'string', value: JSON.stringify(l.wallpapers) });
+            }
+            if (wallPortals && wallPortals.layerHasWallPortals(l)) {
+                layerProps.push({ name: 'twWallPortals', type: 'string', value: JSON.stringify(l.wallPortals) });
+            }
             if (cellMetaSparse.length > 0) {
                 layerProps.push({ name: 'twCellMeta', type: 'string', value: JSON.stringify(cellMetaSparse) });
             }
@@ -2932,7 +3992,7 @@
                 layerProps.push({ name: 'mode', type: 'string', value: l.mode });
             }
 
-            layers.push({
+            const preLayerObj = {
                 id: l.id && typeof l.id === 'number' ? l.id : (idx + 1),
                 name: l.name,
                 type: 'tilelayer',
@@ -2942,9 +4002,9 @@
                 height: subHeight,
                 properties: layerProps,
                 data: flatData
-            });
+            };
 
-            // Synthesize 16x16 pre-expanded companion cliff & alpha-overlay sub-layers
+            // Synthesize 16x16 pre-expanded companion cliff, wallpaper, portal & alpha-overlay sub-layers
             if (cliffElev && typeof cliffElev.buildSynthesizedCliffLayersForExport === 'function') {
                 const synthLayers = cliffElev.buildSynthesizedCliffLayersForExport(l, metaLookup, {
                     isPreExpanded: true,
@@ -2953,10 +4013,26 @@
                     startLayerId: nextSynthLayerId
                 });
                 if (synthLayers.length > 0) {
-                    layers.push(...synthLayers);
-                    nextSynthLayerId = synthLayers[synthLayers.length - 1].id + 1;
+                    const beforeParent = [];
+                    const afterParent = [];
+                    for (let si = 0; si < synthLayers.length; si++) {
+                        const sl = synthLayers[si];
+                        if (sl.id >= nextSynthLayerId) nextSynthLayerId = sl.id + 1;
+                        if (sl.__twEmitBeforeParent) {
+                            delete sl.__twEmitBeforeParent;
+                            beforeParent.push(sl);
+                        } else {
+                            delete sl.__twEmitBeforeParent;
+                            afterParent.push(sl);
+                        }
+                    }
+                    if (beforeParent.length > 0) layers.push(...beforeParent);
+                    layers.push(preLayerObj);
+                    if (afterParent.length > 0) layers.push(...afterParent);
+                    return;
                 }
             }
+            layers.push(preLayerObj);
         });
 
         const { autotiles: enrichedAutotiles, materials: enrichedMaterials } = buildEnrichedAutotilesAndMaterials();
@@ -2974,14 +4050,31 @@
             exportProps.push({ name: 'cliffBrushHeight', type: 'int', value: state.cliffBrushHeight || 2 });
             exportProps.push({ name: 'cliffEdgeMode', type: 'string', value: state.cliffEdgeMode || 'terrace' });
         }
+        if (anyLayerHasWallpaper || (enrichedAutotiles && enrichedAutotiles.some(a => a && (a.isWallpaper || a.mode === 'wallpaper')))) {
+            exportProps.push({ name: 'wallpaperBrushHeight', type: 'int', value: state.wallpaperBrushHeight || 2 });
+            exportProps.push({ name: 'wallpaperSeamMode', type: 'string', value: state.wallpaperSeamMode || 'trim' });
+            exportProps.push({ name: 'wallpaperWindowSunbeam', type: 'bool', value: state.wallpaperWindowSunbeam !== false });
+        }
         if (cliffElev && typeof cliffElev.hasAnyEffectivePassability === 'function' && cliffElev.hasAnyEffectivePassability()) {
             const effPass = cliffElev.buildEffectivePassabilityGrid();
             exportProps.push({ name: 'passabilityGrid', type: 'string', value: JSON.stringify(effPass) });
-            if (anyLayerHasElev && Array.isArray(state.passabilityGrid)) {
+            if ((anyLayerHasElev || anyLayerHasWallpaper) && Array.isArray(state.passabilityGrid)) {
                 exportProps.push({ name: 'twManualPassabilityGrid', type: 'string', value: JSON.stringify(state.passabilityGrid) });
             }
         } else if (state.passabilityGrid && Array.isArray(state.passabilityGrid) && state.passabilityGrid.some(row => Array.isArray(row) && row.some(cell => cell !== 0))) {
             exportProps.push({ name: 'passabilityGrid', type: 'string', value: JSON.stringify(state.passabilityGrid) });
+        }
+        if (navCompiler && typeof navCompiler.encodeNav16RLE === 'function' &&
+            (compiledNav16 || (cliffElev && typeof cliffElev.hasAnyEffectivePassability === 'function' && cliffElev.hasAnyEffectivePassability()))) {
+            const navPayload = compiledNav16 || navCompiler.compileMapCliffNav16();
+            exportProps.push({ name: 'twCliffNav16', type: 'string', value: JSON.stringify(navCompiler.encodeNav16RLE(navPayload)) });
+        }
+        const hgePre = root.TileWeaver.highGrassEngine;
+        if (hgePre && typeof hgePre.compileMapHighGrass16 === 'function') {
+            const compiledHg = hgePre.compileMapHighGrass16({ compiledNav16: compiledNav16 || undefined });
+            if (compiledHg && compiledHg.hasAnyHighGrass) {
+                exportProps.push({ name: 'twHighGrass16', type: 'string', value: JSON.stringify(hgePre.encodeHighGrass16RLE(compiledHg)) });
+            }
         }
         if (state.regionGrid && Array.isArray(state.regionGrid) && state.regionGrid.some(row => Array.isArray(row) && row.some(cell => cell !== 0))) {
             exportProps.push({ name: 'regionGrid', type: 'string', value: JSON.stringify(state.regionGrid) });

@@ -66,7 +66,7 @@
      * @constant {Readonly<Set<string>>}
      */
     const COLLECTION_META_KEYS = Object.freeze(new Set([
-        'imageId', 'name', 'anchor', '__imageData', 'filename', 'imagePath', 'type', 'class', 'aiMaterial', 'custom'
+        'imageId', 'name', 'anchor', '__imageData', 'filename', 'imagePath', 'type', 'class', 'aiMaterial', 'isBush', 'bushDepthPx', 'custom'
     ]));
 
     /**
@@ -75,8 +75,20 @@
      * @constant {Readonly<Set<string>>}
      */
     const TILE_KNOWN_KEYS = Object.freeze(new Set([
-        'name', 'terrainType', 'passable', 'speedMult', 'isLadder', 'isDamage', 'isBush', 'aiMaterial', 'custom'
+        'name', 'terrainType', 'passable', 'speedMult', 'isLadder', 'isDamage', 'isBush', 'bushDepthPx', '_bushExplicitlySet', 'aiMaterial', 'custom'
     ]));
+
+    /**
+     * Computes approved default wading depth (`37.5%` of sprite/tile height: `12px` @ `32px`, `6px` @ `16px`).
+     * @param {number} [targetH=32]
+     * @returns {number}
+     */
+    function computeDefaultBushDepthForHeight(targetH = 32) {
+        if (window.TileWeaver.highGrassEngine && typeof window.TileWeaver.highGrassEngine.computeDefaultBushDepthPx === 'function') {
+            return window.TileWeaver.highGrassEngine.computeDefaultBushDepthPx(targetH);
+        }
+        return Math.max(1, Math.min(63, Math.round((Number(targetH) || 32) * 0.375)));
+    }
 
     /**
      * Returns a fresh default tile properties object.
@@ -100,9 +112,11 @@
      * Returns active tile, collection image, or Object Group object property reference.
      * Resolves the polymorphic target (Placed Scene Object -> Collection Item Template -> Grid Tile).
      * 
+     * @param {{ hydrateLegacy?: boolean }} [options] - When `hydrateLegacy` is false (during save), skips re-copying backing flat/TMJ properties into an already-initialized `custom` dictionary so deleted or renamed keys are never resurrected.
      * @returns {Object|null} Property reference descriptor or null if no target is active
      */
-    function getActivePropRef() {
+    function getActivePropRef(options = {}) {
+        const hydrateLegacy = options.hydrateLegacy !== false;
         const activeLayer = state.mapLayers[state.activeLayerIndex];
 
         if (state.selectedObjectId && state.selectedObjectId !== lastInspectedObjectId) {
@@ -116,22 +130,34 @@
         if (state.inspectorTargetMode !== 'tile' && activeLayer && activeLayer.type === 'objectgroup' && state.selectedObjectId && activeLayer.objects && activeLayer.objects.length > 0) {
             const obj = activeLayer.objects.find(o => o.id === state.selectedObjectId);
             if (obj) {
-                if (!obj.custom) obj.custom = {};
-                if (Array.isArray(obj.properties)) {
+                const hadObjCustom = Boolean(obj.custom && typeof obj.custom === 'object');
+                if (!hadObjCustom) obj.custom = {};
+                if ((hydrateLegacy || !hadObjCustom) && Array.isArray(obj.properties)) {
                     obj.properties.forEach(p => {
                         if (p && p.name && obj.custom[p.name] === undefined) {
                             obj.custom[p.name] = p.value;
                         }
                     });
                 }
+                const objH = obj.height || state.TILE_SIZE || 32;
+                const hge = window.TileWeaver.highGrassEngine;
+                const resolvedObjGrass = (hge && typeof hge.resolveObjectHighGrassConfig === 'function')
+                    ? hge.resolveObjectHighGrassConfig(obj, state.tilesets, objH)
+                    : {
+                        isBush: Boolean(obj.isBush === true || obj.custom.isBush === true),
+                        bushDepthPx: obj.bushDepthPx || obj.custom.bushDepthPx || computeDefaultBushDepthForHeight(objH)
+                    };
                 return {
                     isObject: true,
                     isPlacedObject: true,
                     obj: obj,
+                    targetHeight: objH,
                     props: {
                         name: obj.name || '',
                         type: obj.type || obj.class || '',
                         aiMaterial: obj.aiMaterial || obj.custom.aiMaterial || '',
+                        isBush: resolvedObjGrass.isBush,
+                        bushDepthPx: resolvedObjGrass.isBush ? resolvedObjGrass.bushDepthPx : (obj.custom.bushDepthPx || computeDefaultBushDepthForHeight(objH)),
                         custom: obj.custom
                     },
                     key: 'obj_' + obj.id
@@ -144,29 +170,69 @@
 
         // 2. Collection Tileset Item Template Target
         if (ts.isCollection && ts.images && ts.images.length > 0) {
-            const imgObj = ts.images[activeImageIndex] || ts.images[0];
+            // WHY (RT-02): Distinguish explicit `ts.activeImageId === null` (disarmed Collection Dock -> clean Neutral Empty State)
+            // from `ts.activeImageId === undefined` (legacy/headless unit-test literal in `test_tile_properties.js` TEST 4).
+            if (ts.activeImageId === null) {
+                return null;
+            }
+            let imgObj = null;
+            if (ts.activeImageId !== undefined && ts.activeImageId !== '') {
+                const targetIdStr = String(ts.activeImageId);
+                const matchedIdx = ts.images.findIndex(im => im && (im.id === ts.activeImageId || String(im.id) === targetIdStr));
+                if (matchedIdx < 0) return null;
+                activeImageIndex = matchedIdx;
+                imgObj = ts.images[matchedIdx];
+            } else {
+                imgObj = ts.images[activeImageIndex] || ts.images[0];
+            }
             if (!imgObj) return null;
 
             if (!imgObj.tileProperties) imgObj.tileProperties = {};
             const p = imgObj.tileProperties;
-            if (!p.custom) p.custom = {};
+            const hadCustomDict = Boolean(p.custom && typeof p.custom === 'object');
+            if (!hadCustomDict) p.custom = {};
 
-            // OPTIMIZATION: Use frozen COLLECTION_META_KEYS constant instead of allocating a Set per call
-            Object.keys(p).forEach(k => {
-                if (!COLLECTION_META_KEYS.has(k) && p[k] !== undefined && p.custom[k] === undefined) {
-                    p.custom[k] = p[k];
+            if (hydrateLegacy || !hadCustomDict) {
+                const fallbackTsProps = (ts.tileProperties && ts.tileProperties[imgObj.id] && typeof ts.tileProperties[imgObj.id] === 'object' && ts.tileProperties[imgObj.id] !== p)
+                    ? ts.tileProperties[imgObj.id]
+                    : null;
+                if (fallbackTsProps) {
+                    if (fallbackTsProps.custom && typeof fallbackTsProps.custom === 'object') {
+                        Object.keys(fallbackTsProps.custom).forEach(k => {
+                            if (!COLLECTION_META_KEYS.has(k) && fallbackTsProps.custom[k] !== undefined && p.custom[k] === undefined) {
+                                p.custom[k] = fallbackTsProps.custom[k];
+                            }
+                        });
+                    }
+                    Object.keys(fallbackTsProps).forEach(k => {
+                        if (!COLLECTION_META_KEYS.has(k) && fallbackTsProps[k] !== undefined && p.custom[k] === undefined) {
+                            p.custom[k] = fallbackTsProps[k];
+                        }
+                    });
                 }
-            });
+                // OPTIMIZATION: Use frozen COLLECTION_META_KEYS constant instead of allocating a Set per call
+                Object.keys(p).forEach(k => {
+                    if (!COLLECTION_META_KEYS.has(k) && p[k] !== undefined && p.custom[k] === undefined) {
+                        p.custom[k] = p[k];
+                    }
+                });
+            }
 
+            const imgH = imgObj.height || state.TILE_SIZE || 32;
+            const tplIsBush = Boolean(imgObj.isBush === true || p.isBush === true || p.custom.isBush === true);
+            const tplDepthPx = imgObj.bushDepthPx || p.bushDepthPx || p.custom.bushDepthPx || computeDefaultBushDepthForHeight(imgH);
             return {
                 isCollection: true,
                 isObjectTemplate: true,
                 imgObj: imgObj,
+                targetHeight: imgH,
                 props: {
                     name: imgObj.name || p.name || '',
                     type: imgObj.type || p.type || p.class || '',
                     anchor: imgObj.anchor || 'bottom-center',
                     aiMaterial: imgObj.aiMaterial || p.aiMaterial || p.custom.aiMaterial || '',
+                    isBush: tplIsBush,
+                    bushDepthPx: tplDepthPx,
                     custom: p.custom
                 },
                 key: imgObj.id
@@ -182,17 +248,20 @@
                 p = getDefaultTileProperties();
             }
 
-            if (!p.custom) p.custom = {};
+            const hadCustomDict = Boolean(p.custom && typeof p.custom === 'object');
+            if (!hadCustomDict) p.custom = {};
             if (p.aiMaterial === undefined) {
                 p.aiMaterial = (p.custom && typeof p.custom.aiMaterial === 'string') ? p.custom.aiMaterial : '';
             }
 
-            // OPTIMIZATION: Use frozen TILE_KNOWN_KEYS constant instead of allocating a Set per call
-            Object.keys(p).forEach(k => {
-                if (!TILE_KNOWN_KEYS.has(k) && p[k] !== undefined && p.custom[k] === undefined) {
-                    p.custom[k] = p[k];
-                }
-            });
+            if (hydrateLegacy || !hadCustomDict) {
+                // OPTIMIZATION: Use frozen TILE_KNOWN_KEYS constant instead of allocating a Set per call
+                Object.keys(p).forEach(k => {
+                    if (!TILE_KNOWN_KEYS.has(k) && p[k] !== undefined && p.custom[k] === undefined) {
+                        p.custom[k] = p[k];
+                    }
+                });
+            }
 
             // INVARIANT: Maintain both rawKey and tileKey formats for universal format interoperability
             ts.tileProperties[rawKey] = p;
@@ -200,6 +269,9 @@
 
             return {
                 isCollection: false,
+                col: activePropCol,
+                row: activePropRow,
+                targetHeight: ts.tileheight || state.TILE_SIZE || 32,
                 props: p,
                 key: rawKey,
                 tileKey: tileKey
@@ -272,6 +344,8 @@
             if (!ts) return;
 
             if (ts.isCollection && ts.images && ts.images.length > 0) {
+                // WHY (RT-02): Do not silently re-arm a disarmed Collection Dock via `<` button!
+                if (ts.activeImageId === null) return;
                 if (activeImageIndex > 0) {
                     activeImageIndex--;
                     ts.activeImageId = ts.images[activeImageIndex].id;
@@ -309,6 +383,8 @@
             if (!ts) return;
 
             if (ts.isCollection && ts.images && ts.images.length > 0) {
+                // WHY (RT-02): Do not silently re-arm a disarmed Collection Dock via `>` button!
+                if (ts.activeImageId === null) return;
                 if (activeImageIndex < ts.images.length - 1) {
                     activeImageIndex++;
                     ts.activeImageId = ts.images[activeImageIndex].id;
@@ -331,10 +407,20 @@
         });
 
         // Form change listeners
-        ['live-prop-name', 'live-prop-object-type', 'live-prop-ai-material', 'live-prop-terrain-type', 'live-prop-speed-mult', 'live-prop-chk-ladder', 'live-prop-chk-damage', 'live-prop-chk-bush'].forEach(id => {
-            document.getElementById(id)?.addEventListener('input', saveCurrentTileProperties);
-            document.getElementById(id)?.addEventListener('change', saveCurrentTileProperties);
+        ['live-prop-name', 'live-prop-object-type', 'live-prop-ai-material', 'live-prop-terrain-type', 'live-prop-speed-mult', 'live-prop-chk-ladder', 'live-prop-chk-damage', 'live-prop-chk-bush', 'live-prop-bush-depth'].forEach(id => {
+            document.getElementById(id)?.addEventListener('input', () => {
+                saveCurrentTileProperties();
+                renderLiveTilePropertiesForm();
+            });
+            document.getElementById(id)?.addEventListener('change', () => {
+                saveCurrentTileProperties();
+                renderLiveTilePropertiesForm();
+            });
         });
+
+        if (window.TileWeaver.horizonPreviewWidget && typeof window.TileWeaver.horizonPreviewWidget.initHorizonPreviewWidgetUI === 'function') {
+            window.TileWeaver.horizonPreviewWidget.initHorizonPreviewWidgetUI();
+        }
 
         // Collision Passability Pill Toggles
         document.getElementById('btn-pass-passable')?.addEventListener('click', () => {
@@ -469,11 +555,89 @@
     }
 
     /**
+     * Resolves a Tall Foliage Clump-backed Material owning `(ts.id, col, row)` (either by direct
+     * material anchor `(m.tx, m.ty)`, material variations, or `grid_15` of an owned Dual-Grid autotile).
+     */
+    function findLinkedClumpMaterialForTile(ts, col, row) {
+        const fcs = window.TileWeaver.foliageClumpScatter;
+        if (!ts || !fcs || !Array.isArray(state.materials)) return null;
+        for (let i = 0; i < state.materials.length; i++) {
+            const m = state.materials[i];
+            if (!m || !fcs.materialHasScatterClumps(m) || m.tilesetId !== ts.id) continue;
+            if (m.tx === col && m.ty === row) return m;
+            if (Array.isArray(m.variations) && m.variations.some(v => v && v.tx === col && v.ty === row)) {
+                return m;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Tears down any stale `#object-inspector-transform` closures and renders a clean, unambiguous
+     * Neutral Empty State in the Right Inspector when no placed map object or dock template is selected (`RT-02`).
+     */
+    function renderInspectorNeutralEmptyState() {
+        document.getElementById('object-inspector-transform')?.remove();
+
+        const titleEl = document.getElementById('right-inspector-title');
+        const iconEl = document.getElementById('right-inspector-icon');
+        const coordsBadge = document.getElementById('live-prop-coords-badge');
+        const pixelBadge = document.getElementById('live-prop-pixel-badge');
+        const nameInput = document.getElementById('live-prop-name');
+        const previewCanvas = document.getElementById('live-prop-preview-canvas');
+
+        if (titleEl) titleEl.textContent = 'Inspector';
+        if (iconEl) iconEl.className = 'ph ph-cursor text-slate-400';
+        if (coordsBadge) coordsBadge.textContent = 'No Object Selected';
+        if (pixelBadge) pixelBadge.textContent = '—';
+        if (nameInput) {
+            nameInput.value = '';
+            nameInput.disabled = true;
+        }
+        if (previewCanvas) {
+            const ctx = previewCanvas.getContext('2d');
+            if (ctx && typeof ctx.clearRect === 'function') {
+                ctx.clearRect(0, 0, 64, 64);
+            }
+            if (previewCanvas.style) {
+                previewCanvas.style.cursor = 'default';
+            }
+        }
+
+        [
+            'prop-section-object-class',
+            'prop-section-ai-material',
+            'prop-section-high-grass',
+            'prop-section-tile-terrain',
+            'prop-section-tile-movement',
+            'prop-section-custom',
+            'btn-live-prop-replace-badge',
+            'live-prop-coll-actions'
+        ].forEach(id => {
+            document.getElementById(id)?.classList?.add('hidden');
+        });
+    }
+
+    /**
      * Populates live inspector form inputs with current tile/object's property attributes.
      */
     function renderLiveTilePropertiesForm() {
         const ref = getActivePropRef();
-        if (!ref) return;
+        if (!ref) {
+            renderInspectorNeutralEmptyState();
+            return;
+        }
+
+        const nameInputEl = document.getElementById('live-prop-name');
+        if (nameInputEl) nameInputEl.disabled = false;
+        document.getElementById('prop-section-high-grass')?.classList?.remove('hidden');
+        document.getElementById('prop-section-custom')?.classList?.remove('hidden');
+        const isEcoActive = (window.TileWeaver.dom && typeof window.TileWeaver.dom.isEcologicalProfileActive === 'function')
+            ? window.TileWeaver.dom.isEcologicalProfileActive()
+            : (state.projectProfile === 'ecological');
+        if (isEcoActive) {
+            document.getElementById('prop-section-ai-material')?.classList?.remove('hidden');
+        }
 
         const props = ref.props;
         const previewCanvas = document.getElementById('live-prop-preview-canvas');
@@ -484,9 +648,16 @@
         const tileMovementSection = document.getElementById('prop-section-tile-movement');
         const replaceBadge = document.getElementById('btn-live-prop-replace-badge');
         const collActions = document.getElementById('live-prop-coll-actions');
+        let previewSrcW = state.TILE_SIZE || 32;
+        let previewSrcH = ref.targetHeight || state.TILE_SIZE || 32;
+        let previewStretched = false;
+        let linkedClumpMat = null;
+        let linkedClumpMaxCanopy = 0;
 
         if (ref.isPlacedObject) {
             const obj = ref.obj;
+            previewSrcW = obj.width || state.TILE_SIZE || 32;
+            previewSrcH = obj.height || state.TILE_SIZE || 32;
             if (titleEl) titleEl.textContent = 'Object Properties';
             if (iconEl) iconEl.className = 'ph ph-bounding-box text-blue-400';
 
@@ -522,25 +693,24 @@
                     if (matchedTs) {
                         const localId = gid - (matchedTs.firstgid || 1);
                         if (matchedTs.isCollection && matchedTs.images) {
-                            const imgObj = (obj.imageId ? matchedTs.images.find(img => img.id === obj.imageId) : null) ||
-                                           (obj.localTileId !== undefined ? matchedTs.images.find(img => img.tileId === obj.localTileId) : null) ||
-                                           matchedTs.images.find(img => img.tileId === localId) ||
-                                           matchedTs.images.find(img => img.id === localId) ||
-                                           matchedTs.images[localId] ||
+                            const hasObjImgId = obj.imageId !== undefined && obj.imageId !== null && obj.imageId !== '';
+                            const hasExplicitTileIds = matchedTs.images.some(img => img && typeof img.tileId === 'number');
+                            const imgObj = (hasObjImgId ? matchedTs.images.find(img => img && (img.id === obj.imageId || String(img.id) === String(obj.imageId))) : null) ||
+                                           (obj.localTileId !== undefined ? matchedTs.images.find(img => img && img.tileId === obj.localTileId) : null) ||
+                                           matchedTs.images.find(img => img && img.tileId === localId) ||
+                                           matchedTs.images.find(img => img && (img.id === localId || String(img.id) === String(localId))) ||
+                                           (!hasExplicitTileIds ? matchedTs.images[localId] : null) ||
                                            matchedTs.images[0];
                             if (imgObj && imgObj.image && (imgObj.image.naturalWidth || imgObj.image.width)) {
-                                drawImageScaledToFit(ctx, imgObj.image, imgObj.width, imgObj.height);
+                                drawImageScaledToFit(ctx, imgObj.image, previewSrcW, previewSrcH);
                                 renderedImage = true;
                             } else if (imgObj && imgObj.dataUrl) {
                                 const tmp = new Image();
-                                const targetImageId = imgObj.id;
                                 tmp.onload = () => {
                                     imgObj.image = tmp;
                                     const curRef = getActivePropRef();
                                     if (curRef && curRef.isPlacedObject && curRef.obj && curRef.obj.id === obj.id) {
-                                        ctx.imageSmoothingEnabled = false;
-                                        ctx.clearRect(0, 0, 64, 64);
-                                        drawImageScaledToFit(ctx, tmp, tmp.width, tmp.height);
+                                        renderLiveTilePropertiesForm();
                                     }
                                 };
                                 tmp.src = imgObj.dataUrl;
@@ -562,6 +732,7 @@
                             const srcX = margin + tx * (tw + spacing);
                             const srcY = margin + ty * (th + spacing);
                             ctx.drawImage(matchedTs.image, srcX, srcY, tw, th, 0, 0, 64, 64);
+                            previewStretched = true;
                             renderedImage = true;
                         }
                     }
@@ -572,9 +743,10 @@
                     const ts = state.tilesets.find(t => t.id === obj.tilesetId);
                     if (ts) {
                         if (ts.isCollection && ts.images) {
-                            const imgObj = ts.images.find(img => img.id === obj.imageId) || ts.images[0];
+                            const hasObjImgId = obj.imageId !== undefined && obj.imageId !== null && obj.imageId !== '';
+                            const imgObj = (hasObjImgId ? ts.images.find(img => img && (img.id === obj.imageId || String(img.id) === String(obj.imageId))) : null) || ts.images[0];
                             if (imgObj && imgObj.image && (imgObj.image.naturalWidth || imgObj.image.width)) {
-                                drawImageScaledToFit(ctx, imgObj.image, imgObj.width, imgObj.height);
+                                drawImageScaledToFit(ctx, imgObj.image, previewSrcW, previewSrcH);
                                 renderedImage = true;
                             }
                         } else if (ts.image && ts.image.width > 0) {
@@ -583,6 +755,7 @@
                             const srcX = margin + (obj.tx || 0) * (state.TILE_SIZE + spacing);
                             const srcY = margin + (obj.ty || 0) * (state.TILE_SIZE + spacing);
                             ctx.drawImage(ts.image, srcX, srcY, state.TILE_SIZE, state.TILE_SIZE, 0, 0, 64, 64);
+                            previewStretched = true;
                             renderedImage = true;
                         }
                     }
@@ -617,6 +790,10 @@
 
             const ts = state.tilesets[state.activeTilesetIndex];
             const imgObj = ref.imgObj;
+            if (imgObj) {
+                previewSrcW = imgObj.width || (imgObj.image && (imgObj.image.naturalWidth || imgObj.image.width)) || state.TILE_SIZE || 32;
+                previewSrcH = imgObj.height || (imgObj.image && (imgObj.image.naturalHeight || imgObj.image.height)) || state.TILE_SIZE || 32;
+            }
             if (previewCanvas && imgObj) {
                 const ctx = previewCanvas.getContext('2d');
                 ctx.imageSmoothingEnabled = false;
@@ -633,9 +810,7 @@
                         imgObj.image = tmp;
                         const curRef = getActivePropRef();
                         if (curRef && curRef.isObjectTemplate && curRef.imgObj && curRef.imgObj.id === targetImageId) {
-                            ctx.imageSmoothingEnabled = false;
-                            ctx.clearRect(0, 0, 64, 64);
-                            drawImageScaledToFit(ctx, tmp, imgObj.width || tmp.width, imgObj.height || tmp.height);
+                            renderLiveTilePropertiesForm();
                         }
                     };
                     tmp.src = imgObj.dataUrl;
@@ -659,6 +834,19 @@
             document.getElementById('object-inspector-transform')?.remove();
 
             const ts = state.tilesets[state.activeTilesetIndex];
+            const fcs = window.TileWeaver.foliageClumpScatter;
+            linkedClumpMat = findLinkedClumpMaterialForTile(ts, activePropCol, activePropRow);
+            linkedClumpMaxCanopy = linkedClumpMat
+                ? fcs.resolveMaterialMaxCanopyPx(linkedClumpMat, state.tilesets, state.TILE_SIZE || 32)
+                : 0;
+            previewSrcW = (ts && ts.tilewidth) || state.TILE_SIZE || 32;
+            previewSrcH = linkedClumpMaxCanopy > 0
+                ? Math.max(160, linkedClumpMaxCanopy)
+                : ((ts && ts.tileheight) || state.TILE_SIZE || 32);
+            if (linkedClumpMaxCanopy > 0) {
+                previewSrcW = previewSrcH;
+            }
+            previewStretched = !linkedClumpMat;
             if (previewCanvas && ts && ts.image) {
                 const ctx = previewCanvas.getContext('2d');
                 ctx.imageSmoothingEnabled = false;
@@ -667,7 +855,20 @@
                 const spacing = ts.spacing || 0;
                 const srcX = margin + activePropCol * (state.TILE_SIZE + spacing);
                 const srcY = margin + activePropRow * (state.TILE_SIZE + spacing);
-                ctx.drawImage(ts.image, srcX, srcY, state.TILE_SIZE, state.TILE_SIZE, 0, 0, 64, 64);
+                if (linkedClumpMat) {
+                    const refFrameH = previewSrcH;
+                    const sc = 64 / refFrameH;
+                    const turfH = Math.max(8, Math.round((state.TILE_SIZE || 32) * sc));
+                    ctx.drawImage(ts.image, srcX, srcY, state.TILE_SIZE, state.TILE_SIZE, 0, 64 - turfH, 64, turfH);
+                    const cFrame = fcs.resolveClumpDrawableFrame(linkedClumpMat.scatterClumps[0], null, state.tilesets);
+                    if (cFrame && cFrame.image) {
+                        const cw = Math.max(8, Math.round(cFrame.width * sc));
+                        const ch = Math.max(8, Math.round(cFrame.height * sc));
+                        ctx.drawImage(cFrame.image, cFrame.sx, cFrame.sy, cFrame.sw, cFrame.sh, Math.round(32 - cw * 0.5), 64 - ch, cw, ch);
+                    }
+                } else {
+                    ctx.drawImage(ts.image, srcX, srcY, state.TILE_SIZE, state.TILE_SIZE, 0, 0, 64, 64);
+                }
             }
 
             const coordsBadge = document.getElementById('live-prop-coords-badge');
@@ -683,12 +884,61 @@
         setVal('live-prop-object-type', props.type || '');
         setVal('live-prop-ai-material', props.aiMaterial || '');
 
+        const effTargetH = Math.max(
+            4,
+            Math.round(linkedClumpMaxCanopy > 0 ? linkedClumpMaxCanopy : (previewSrcH || ref.targetHeight || state.TILE_SIZE || 32))
+        );
+        const maxInspectorDepth = linkedClumpMaxCanopy > 0
+            ? Math.min(252, linkedClumpMaxCanopy)
+            : (effTargetH > 64 ? Math.min(252, effTargetH) : Math.min(63, effTargetH));
+        const effIsBush = (linkedClumpMat && typeof linkedClumpMat.isBush === 'boolean')
+            ? linkedClumpMat.isBush
+            : Boolean(props.isBush);
+        const rawBushDepth = (linkedClumpMat && typeof linkedClumpMat.bushDepthPx === 'number' && linkedClumpMat.bushDepthPx > 0)
+            ? linkedClumpMat.bushDepthPx
+            : props.bushDepthPx;
+        const effBushDepth = rawBushDepth
+            ? Math.max(1, Math.min(maxInspectorDepth, Math.round(rawBushDepth)))
+            : computeDefaultBushDepthForHeight(effTargetH);
+        setChk('live-prop-chk-bush', effIsBush);
+        const bushDepthInput = document.getElementById('live-prop-bush-depth');
+        if (bushDepthInput) {
+            bushDepthInput.max = String(maxInspectorDepth);
+            bushDepthInput.value = String(Math.min(maxInspectorDepth, effBushDepth));
+        }
+        const bushDepthBadge = document.getElementById('live-prop-bush-depth-badge');
+        if (bushDepthBadge) {
+            bushDepthBadge.textContent = `${Math.min(maxInspectorDepth, effBushDepth)}px`;
+        }
+        const bushDepthControls = document.getElementById('live-prop-bush-depth-controls');
+        if (bushDepthControls && bushDepthControls.classList) {
+            if (effIsBush) bushDepthControls.classList.remove('hidden');
+            else bushDepthControls.classList.add('hidden');
+        }
+
+        if (previewCanvas && previewCanvas.style) {
+            previewCanvas.style.cursor = effIsBush ? 'ns-resize' : 'default';
+        }
+        if (previewCanvas && window.TileWeaver.horizonPreviewWidget && typeof window.TileWeaver.horizonPreviewWidget.renderOverlay === 'function') {
+            const pCtx = previewCanvas.getContext('2d');
+            if (pCtx) {
+                window.TileWeaver.horizonPreviewWidget.renderOverlay(pCtx, {
+                    isBush: effIsBush,
+                    bushDepthPx: Math.min(maxInspectorDepth, effBushDepth),
+                    maxDepthPx: maxInspectorDepth,
+                    referenceDummyHeightPx: effTargetH > 64 ? 160 : 0,
+                    srcW: previewSrcW,
+                    srcH: previewSrcH,
+                    stretched: previewStretched
+                });
+            }
+        }
+
         if (!ref.isPlacedObject && !ref.isObjectTemplate) {
             setVal('live-prop-terrain-type', props.terrainType || 'Meadow');
             setVal('live-prop-speed-mult', props.speedMult !== undefined ? props.speedMult : 1.0);
             setChk('live-prop-chk-ladder', props.isLadder);
             setChk('live-prop-chk-damage', props.isDamage);
-            setChk('live-prop-chk-bush', props.isBush);
             updatePassabilityPills(props.passable || 'passable');
         }
 
@@ -697,26 +947,47 @@
 
     /**
      * Saves current form inputs into active tileset or object's property storage.
-     * Synchronizes `obj.properties` array for Tiled TMJ export compatibility.
+     * Synchronizes `obj.properties` array and purges stale flat duplicate keys for Tiled TMJ & Native JSON compatibility.
      */
     function saveCurrentTileProperties(skipHistory = false) {
         const ts = state.tilesets[state.activeTilesetIndex];
-        const ref = getActivePropRef();
+        const ref = getActivePropRef({ hydrateLegacy: false });
         if (!ref) return;
 
         if (!skipHistory) {
             recordCoalescedPropertyHistory('edit_' + ref.key);
         }
 
-        const getVal = (id) => document.getElementById(id)?.value;
-        const getChk = (id) => document.getElementById(id)?.checked;
-
-        const newName = getVal('live-prop-name') || '';
+        const nameEl = document.getElementById('live-prop-name');
+        const objTypeEl = document.getElementById('live-prop-object-type');
+        const newName = nameEl ? (nameEl.value || '') : (ref.props.name || '');
         const aiMatEl = document.getElementById('live-prop-ai-material');
+        const bushEl = document.getElementById('live-prop-chk-bush');
+        const bushDepthEl = document.getElementById('live-prop-bush-depth');
+        let targetH = Math.max(4, ref.targetHeight || state.TILE_SIZE || 32);
+        const fcsSave = window.TileWeaver.foliageClumpScatter;
+        const linkedSaveMat = (!ref.isCollection && !ref.isPlacedObject && ts && fcsSave)
+            ? findLinkedClumpMaterialForTile(ts, ref.col !== undefined ? ref.col : activePropCol, ref.row !== undefined ? ref.row : activePropRow)
+            : null;
+        if (linkedSaveMat) {
+            targetH = fcsSave.resolveMaterialMaxCanopyPx(linkedSaveMat, state.tilesets, targetH);
+        }
+        const maxDepthForTarget = targetH > 64 ? Math.min(252, targetH) : Math.min(63, targetH);
+        const isBushChecked = bushEl ? !!bushEl.checked : !!ref.props.isBush;
+        const parsedDepth = (bushDepthEl && bushDepthEl.value !== '') ? parseInt(bushDepthEl.value, 10) : NaN;
+        const clampedDepthPx = Math.max(
+            1,
+            Math.min(
+                maxDepthForTarget,
+                !Number.isNaN(parsedDepth)
+                    ? parsedDepth
+                    : (ref.props.bushDepthPx || computeDefaultBushDepthForHeight(targetH))
+            )
+        );
 
         if (ref.isPlacedObject && ref.obj) {
             ref.obj.name = newName;
-            ref.obj.type = getVal('live-prop-object-type') || '';
+            ref.obj.type = objTypeEl ? (objTypeEl.value || '') : (ref.props.type || '');
             ref.obj.custom = ref.props.custom || {};
             if (aiMatEl) {
                 const newAiMat = aiMatEl.value || '';
@@ -727,51 +998,158 @@
                     delete ref.obj.aiMaterial;
                 }
             }
+            // Sparse persistence (`RT-11`) + `Placed Object > Template/Tile` precedence (`RT-08`):
+            // - When enabled: write `isBush = true` and `bushDepthPx`.
+            // - When unchecked on an object whose backing template/tile HAS `isBush === true`: persist explicit
+            //   `custom.isBush = false` override so the object does NOT snap back to the template's `isBush: true`!
+            // - When unchecked on a normal non-bush object (`!inheritedBush`): delete `isBush`/`bushDepthPx` so
+            //   non-bush Placed Objects emit 0 extra properties (`TEST 5` & `TEST 8` schema parity).
+            if (bushEl) {
+                if (isBushChecked) {
+                    ref.obj.custom.isBush = true;
+                    ref.obj.custom.bushDepthPx = clampedDepthPx;
+                } else {
+                    const hge = window.TileWeaver.highGrassEngine;
+                    const inheritedCfg = (hge && typeof hge.resolveObjectInheritedHighGrassConfig === 'function')
+                        ? hge.resolveObjectInheritedHighGrassConfig(ref.obj, state.tilesets, targetH)
+                        : { isBush: false };
+                    if (inheritedCfg && inheritedCfg.isBush) {
+                        ref.obj.custom.isBush = false;
+                    } else {
+                        delete ref.obj.custom.isBush;
+                    }
+                    delete ref.obj.custom.bushDepthPx;
+                    delete ref.obj.isBush;
+                    delete ref.obj.bushDepthPx;
+                }
+            }
             ref.obj.properties = Object.entries(ref.obj.custom).map(([name, value]) => ({
                 name,
                 type: typeof value === 'number' ? (Number.isInteger(value) ? 'int' : 'float') : typeof value === 'boolean' ? 'bool' : 'string',
                 value
             }));
+            state.highGrassRevision = (state.highGrassRevision || 0) + 1;
             drawMap();
         } else if (ref.isObjectTemplate && ref.imgObj) {
             ref.imgObj.name = newName;
-            ref.imgObj.type = getVal('live-prop-object-type') || '';
+            ref.imgObj.type = objTypeEl ? (objTypeEl.value || '') : (ref.props.type || '');
             if (!ref.imgObj.tileProperties) ref.imgObj.tileProperties = {};
-            ref.imgObj.tileProperties.name = newName;
-            ref.imgObj.tileProperties.type = ref.imgObj.type;
-            ref.imgObj.tileProperties.custom = ref.props.custom || {};
+            const tp = ref.imgObj.tileProperties;
+            tp.name = newName;
+            tp.type = ref.imgObj.type;
+            tp.custom = ref.props.custom || {};
+
+            // Purge flat non-reserved duplicate keys so deleted/renamed/edited custom attributes never resurrect
+            Object.keys(tp).forEach(k => {
+                if (!COLLECTION_META_KEYS.has(k)) {
+                    delete tp[k];
+                }
+            });
+
             if (aiMatEl) {
                 const newAiMat = aiMatEl.value || '';
                 if (newAiMat) {
-                    ref.imgObj.tileProperties.aiMaterial = newAiMat;
-                    delete ref.imgObj.tileProperties.custom.aiMaterial;
+                    ref.imgObj.aiMaterial = newAiMat;
+                    tp.aiMaterial = newAiMat;
+                    delete tp.custom.aiMaterial;
                 } else {
-                    delete ref.imgObj.tileProperties.aiMaterial;
-                    delete ref.imgObj.tileProperties.custom.aiMaterial;
+                    delete ref.imgObj.aiMaterial;
+                    delete tp.aiMaterial;
+                    delete tp.custom.aiMaterial;
                 }
+            }
+            if (bushEl) {
+                if (isBushChecked) {
+                    ref.imgObj.isBush = true;
+                    ref.imgObj.bushDepthPx = clampedDepthPx;
+                    tp.isBush = true;
+                    tp.bushDepthPx = clampedDepthPx;
+                } else {
+                    delete ref.imgObj.isBush;
+                    delete ref.imgObj.bushDepthPx;
+                    delete tp.isBush;
+                    delete tp.bushDepthPx;
+                }
+                delete tp.custom.isBush;
+                delete tp.custom.bushDepthPx;
             }
             if (ts) {
                 if (!ts.tileProperties) ts.tileProperties = {};
-                ts.tileProperties[ref.key] = ref.imgObj.tileProperties;
+                const prevTsEntry = ts.tileProperties[ref.key];
+                if (prevTsEntry && typeof prevTsEntry === 'object' && prevTsEntry !== tp) {
+                    Object.keys(prevTsEntry).forEach(k => {
+                        if (!COLLECTION_META_KEYS.has(k)) {
+                            delete prevTsEntry[k];
+                        }
+                    });
+                }
+                ts.tileProperties[ref.key] = tp;
             }
+            state.highGrassRevision = (state.highGrassRevision || 0) + 1;
             if (window.TileWeaver.tilesetManager && window.TileWeaver.tilesetManager.renderCollectionGallery) {
                 window.TileWeaver.tilesetManager.renderCollectionGallery(ts);
             }
+            if (state.showHighGrass || state.currentTool === 'walkDummy') {
+                drawMap();
+            }
         } else if (!ref.isCollection && ts) {
             const props = ref.props;
+            const terrainEl = document.getElementById('live-prop-terrain-type');
+            const speedEl = document.getElementById('live-prop-speed-mult');
+            const ladderEl = document.getElementById('live-prop-chk-ladder');
+            const damageEl = document.getElementById('live-prop-chk-damage');
+
             props.name = newName;
-            props.terrainType = getVal('live-prop-terrain-type') || 'Meadow';
-            props.speedMult = parseFloat(getVal('live-prop-speed-mult')) || 1.0;
-            props.isLadder = !!getChk('live-prop-chk-ladder');
-            props.isDamage = !!getChk('live-prop-chk-damage');
-            props.isBush = !!getChk('live-prop-chk-bush');
+            if (terrainEl) props.terrainType = terrainEl.value || 'Meadow';
+            else if (!props.terrainType) props.terrainType = 'Meadow';
+            if (speedEl) props.speedMult = parseFloat(speedEl.value) || 1.0;
+            else if (props.speedMult === undefined) props.speedMult = 1.0;
+            if (ladderEl) props.isLadder = !!ladderEl.checked;
+            if (damageEl) props.isDamage = !!damageEl.checked;
+            if (bushEl) {
+                props.isBush = isBushChecked;
+                props._bushExplicitlySet = true;
+            }
+            if (props.isBush) {
+                props.bushDepthPx = clampedDepthPx;
+            } else {
+                delete props.bushDepthPx;
+            }
+            if (!props.custom) props.custom = {};
+
+            // Purge flat non-reserved duplicate keys so deleted/renamed/edited custom attributes never resurrect
+            Object.keys(props).forEach(k => {
+                if (!TILE_KNOWN_KEYS.has(k)) {
+                    delete props[k];
+                }
+            });
+
             if (aiMatEl) {
-                props.aiMaterial = aiMatEl.value || '';
+                const newAiMat = aiMatEl.value || '';
+                props.aiMaterial = newAiMat;
+                if (!newAiMat && props.custom) {
+                    delete props.custom.aiMaterial;
+                }
             }
 
             if (!ts.tileProperties) ts.tileProperties = {};
             ts.tileProperties[ref.key] = props;
             if (ref.tileKey) ts.tileProperties[ref.tileKey] = props;
+            if (linkedSaveMat) {
+                linkedSaveMat.isBush = Boolean(props.isBush);
+                if (props.isBush) linkedSaveMat.bushDepthPx = clampedDepthPx;
+                else delete linkedSaveMat.bushDepthPx;
+                if (window.TileWeaver.terrainSwatches && typeof window.TileWeaver.terrainSwatches.syncMaterialAnchorTileAiProperty === 'function') {
+                    window.TileWeaver.terrainSwatches.syncMaterialAnchorTileAiProperty(linkedSaveMat);
+                }
+                if (window.TileWeaver.rendering && typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+                    window.TileWeaver.rendering.markAllChunksDirty();
+                }
+            }
+            state.highGrassRevision = (state.highGrassRevision || 0) + 1;
+            if (state.showHighGrass || state.currentTool === 'walkDummy' || linkedSaveMat) {
+                drawMap();
+            }
         }
     }
 
@@ -784,7 +1162,7 @@
         if (!container) return;
         container.innerHTML = '';
 
-        const keys = Object.keys(customObj);
+        const keys = Object.keys(customObj).filter(k => k !== 'isBush' && k !== 'bushDepthPx' && k !== 'aiMaterial');
         if (keys.length === 0) {
             container.innerHTML = '<span class="text-[11px] text-slate-500 italic p-1">No custom attributes added yet. Click "+ Add Key" above.</span>';
             return;
@@ -804,39 +1182,50 @@
 
             const keyInput = row.querySelector('.key-input');
             const valInput = row.querySelector('.val-input');
+            const delBtn = row.querySelector('.btn-del-prop');
 
-            keyInput.addEventListener('change', (e) => {
-                const newKey = e.target.value.trim();
-                if (newKey && newKey !== k) {
-                    recordCoalescedPropertyHistory('rename_prop_' + k + '_' + Date.now());
-                    const val = customObj[k];
+            if (keyInput) {
+                keyInput.addEventListener('change', (e) => {
+                    const newKey = e.target.value.trim();
+                    if (!newKey) {
+                        e.target.value = k;
+                        return;
+                    }
+                    if (newKey !== k) {
+                        recordCoalescedPropertyHistory('rename_prop_' + k + '_' + Date.now());
+                        const val = customObj[k];
+                        delete customObj[k];
+                        customObj[newKey] = val;
+                        saveCurrentTileProperties(true);
+                        renderCustomPropsRows(customObj);
+                    }
+                });
+            }
+
+            if (valInput) {
+                valInput.addEventListener('change', (e) => {
+                    recordCoalescedPropertyHistory('val_prop_' + k);
+                    let val = e.target.value;
+                    if (!isNaN(val) && val.trim() !== '') {
+                        val = Number(val);
+                    } else if (val.toLowerCase() === 'true') {
+                        val = true;
+                    } else if (val.toLowerCase() === 'false') {
+                        val = false;
+                    }
+                    customObj[k] = val;
+                    saveCurrentTileProperties(true);
+                });
+            }
+
+            if (delBtn) {
+                delBtn.addEventListener('click', () => {
+                    recordCoalescedPropertyHistory('del_prop_' + k + '_' + Date.now());
                     delete customObj[k];
-                    customObj[newKey] = val;
                     saveCurrentTileProperties(true);
                     renderCustomPropsRows(customObj);
-                }
-            });
-
-            valInput.addEventListener('change', (e) => {
-                recordCoalescedPropertyHistory('val_prop_' + k);
-                let val = e.target.value;
-                if (!isNaN(val) && val.trim() !== '') {
-                    val = Number(val);
-                } else if (val.toLowerCase() === 'true') {
-                    val = true;
-                } else if (val.toLowerCase() === 'false') {
-                    val = false;
-                }
-                customObj[k] = val;
-                saveCurrentTileProperties(true);
-            });
-
-            row.querySelector('.btn-del-prop').addEventListener('click', () => {
-                recordCoalescedPropertyHistory('del_prop_' + k + '_' + Date.now());
-                delete customObj[k];
-                saveCurrentTileProperties(true);
-                renderCustomPropsRows(customObj);
-            });
+                });
+            }
 
             container.appendChild(row);
         });

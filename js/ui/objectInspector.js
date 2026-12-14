@@ -167,6 +167,7 @@
         const objName = obj.name || `Object #${obj.id}`;
         layer.objects = layer.objects.filter(o => o && o.id !== obj.id);
         state.selectedObjectId = null;
+        state.highGrassRevision = (state.highGrassRevision || 0) + 1;
 
         if (window.TileWeaver.tileProperties && typeof window.TileWeaver.tileProperties.renderTilePropertiesForm === 'function') {
             window.TileWeaver.tileProperties.renderTilePropertiesForm();
@@ -194,7 +195,10 @@
         const { obj, layer } = ref;
         const maxW = (state.mapWidth || 30) * (state.TILE_SIZE || 32);
         const maxH = (state.mapHeight || 20) * (state.TILE_SIZE || 32);
-        const offset = 16;
+        const snapStep = (window.TileWeaver.rendering && typeof window.TileWeaver.rendering.getObjectSnapStep === 'function')
+            ? window.TileWeaver.rendering.getObjectSnapStep()
+            : (state.objectSnapStepMode === 'half' ? Math.max(1, Math.round((state.TILE_SIZE || 32) / 2)) : (state.TILE_SIZE || 32));
+        const offset = state.objectSnapToGrid ? snapStep : 16;
 
         const nextId = getNextObjectId();
         const clonedData = deepClonePropertyObject(obj);
@@ -210,6 +214,7 @@
         syncObjectProperties(duplicatedObj);
         layer.objects.push(duplicatedObj);
         state.selectedObjectId = duplicatedObj.id;
+        state.highGrassRevision = (state.highGrassRevision || 0) + 1;
 
         if (window.TileWeaver.tileProperties && typeof window.TileWeaver.tileProperties.renderTilePropertiesForm === 'function') {
             window.TileWeaver.tileProperties.renderTilePropertiesForm();
@@ -308,6 +313,7 @@
         activeLayer.objects.push(newObj);
         state.selectedObjectId = newObj.id;
         state.inspectorTargetMode = 'object';
+        state.highGrassRevision = (state.highGrassRevision || 0) + 1;
 
         if (window.TileWeaver.tileProperties) {
             if (typeof window.TileWeaver.tileProperties.ensureInspectorOpen === 'function') {
@@ -320,6 +326,80 @@
 
         drawMap();
         return newObj;
+    }
+
+    /**
+     * Snaps the currently selected object's `(x, y)` origin onto the active tile grid
+     * (preserving its natural sprite width and height) inside an undoable history snapshot.
+     *
+     * @returns {Object|null} Updated object reference or null.
+     */
+    function snapSelectedObjectToGrid() {
+        const ref = getSelectedObjectRef();
+        if (!ref || !ref.obj) {
+            showMessage("No object selected to snap.", "info");
+            return null;
+        }
+        if (ref.layer && ref.layer.locked) {
+            showMessage("Object layer is locked.", "warning");
+            return null;
+        }
+
+        const { obj } = ref;
+        const tileSize = Math.max(1, state.TILE_SIZE || 32);
+        const step = (window.TileWeaver.rendering && typeof window.TileWeaver.rendering.getObjectSnapStep === 'function')
+            ? window.TileWeaver.rendering.getObjectSnapStep()
+            : (state.objectSnapStepMode === 'half' ? Math.max(1, Math.round(tileSize / 2)) : tileSize);
+
+        const meta = (window.TileWeaver.viewport && typeof window.TileWeaver.viewport.resolveObjectAlignmentMeta === 'function')
+            ? window.TileWeaver.viewport.resolveObjectAlignmentMeta(obj)
+            : {
+                effectiveAlign: obj.point ? 'center' : (obj.gid ? (obj.alignment || 'bottomleft') : (obj.alignment || 'topleft')),
+                anchorOffX: 0,
+                anchorOffY: 0,
+                isPoint: Boolean(obj.point),
+                isVectorShape: Boolean(!obj.gid && !obj.point)
+            };
+
+        const snapped = (window.TileWeaver.rendering && typeof window.TileWeaver.rendering.snapObjectOriginToGrid === 'function')
+            ? window.TileWeaver.rendering.snapObjectOriginToGrid(
+                obj.x || 0,
+                obj.y || 0,
+                obj.width || tileSize,
+                obj.height || tileSize,
+                meta.effectiveAlign,
+                {
+                    mode: 'translate',
+                    step,
+                    anchorOffsetX: meta.anchorOffX,
+                    anchorOffsetY: meta.anchorOffY,
+                    isPoint: meta.isPoint,
+                    isVectorShape: meta.isVectorShape
+                }
+            )
+            : {
+                x: Math.round((obj.x || 0) / step) * step,
+                y: Math.round((obj.y || 0) / step) * step
+            };
+
+        if (obj.x !== snapped.x || obj.y !== snapped.y) {
+            pushHistoryState();
+            obj.x = snapped.x;
+            obj.y = snapped.y;
+            state.isDirty = true;
+            state.highGrassRevision = (state.highGrassRevision || 0) + 1;
+
+            const inputX = document.getElementById('obj-input-x');
+            const inputY = document.getElementById('obj-input-y');
+            if (inputX) inputX.value = String(obj.x);
+            if (inputY) inputY.value = String(obj.y);
+
+            drawMap();
+            showMessage(`Snapped '${obj.name || `Object #${obj.id}`}' to ${step}px grid (${obj.x}, ${obj.y})`, "info");
+        } else {
+            showMessage(`'${obj.name || `Object #${obj.id}`}' is already aligned to the ${step}px grid`, "info");
+        }
+        return obj;
     }
 
     /**
@@ -348,6 +428,9 @@
                         <i class="ph ph-bounding-box"></i> Transform (${shapeKind})
                     </span>
                     <div class="flex items-center gap-1">
+                        <button type="button" id="btn-snap-object-sidebar" title="Snap Object Position to Grid" class="px-1.5 py-0.5 bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-600/50 text-emerald-300 rounded text-[10px] font-bold transition-colors flex items-center gap-1">
+                            <i class="ph ph-magnet"></i> Snap
+                        </button>
                         <button type="button" id="btn-duplicate-object-sidebar" title="Duplicate Object" class="px-2 py-0.5 bg-blue-950/80 hover:bg-blue-900 border border-blue-600/50 text-blue-300 rounded text-[10px] font-bold transition-colors flex items-center gap-1">
                             <i class="ph ph-copy"></i> Duplicate
                         </button>
@@ -423,23 +506,27 @@
         document.getElementById('obj-input-x')?.addEventListener('change', (e) => {
             pushHistoryState();
             obj.x = parseFloat(e.target.value) || 0;
+            state.highGrassRevision = (state.highGrassRevision || 0) + 1;
             drawMap();
         });
         document.getElementById('obj-input-y')?.addEventListener('change', (e) => {
             pushHistoryState();
             obj.y = parseFloat(e.target.value) || 0;
+            state.highGrassRevision = (state.highGrassRevision || 0) + 1;
             drawMap();
         });
         document.getElementById('obj-input-w')?.addEventListener('change', (e) => {
             pushHistoryState();
             obj.width = Math.max(1, parseFloat(e.target.value) || 32);
             e.target.value = obj.width;
+            state.highGrassRevision = (state.highGrassRevision || 0) + 1;
             drawMap();
         });
         document.getElementById('obj-input-h')?.addEventListener('change', (e) => {
             pushHistoryState();
             obj.height = Math.max(1, parseFloat(e.target.value) || 32);
             e.target.value = obj.height;
+            state.highGrassRevision = (state.highGrassRevision || 0) + 1;
             drawMap();
         });
         document.getElementById('obj-input-rot')?.addEventListener('change', (e) => {
@@ -447,13 +534,16 @@
             const rawVal = parseFloat(e.target.value) || 0;
             obj.rotation = Math.round(((rawVal % 360) + 360) % 360);
             e.target.value = obj.rotation;
+            state.highGrassRevision = (state.highGrassRevision || 0) + 1;
             drawMap();
         });
         document.getElementById('obj-input-alignment')?.addEventListener('change', (e) => {
             pushHistoryState();
             obj.alignment = e.target.value;
+            state.highGrassRevision = (state.highGrassRevision || 0) + 1;
             drawMap();
         });
+        document.getElementById('btn-snap-object-sidebar')?.addEventListener('click', snapSelectedObjectToGrid);
         document.getElementById('btn-duplicate-object-sidebar')?.addEventListener('click', duplicateSelectedObject);
         document.getElementById('btn-delete-object-sidebar')?.addEventListener('click', deleteSelectedObject);
 
@@ -482,6 +572,7 @@
         getSelectedObjectRef,
         deleteSelectedObject,
         duplicateSelectedObject,
+        snapSelectedObjectToGrid,
         createObjectOnActiveLayer,
         renderObjectTransformFields,
         syncObjectProperties,

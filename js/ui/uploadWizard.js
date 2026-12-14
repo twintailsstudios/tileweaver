@@ -572,7 +572,9 @@
             }
 
             // 2. Create Tileset Object
-            const tsId = 'ts_' + (state.tilesetIdCounter++);
+            const tsId = (window.TileWeaver.stateModule && typeof window.TileWeaver.stateModule.generateUniqueTilesetId === 'function')
+                ? window.TileWeaver.stateModule.generateUniqueTilesetId('ts_')
+                : ('ts_' + (state.tilesetIdCounter++));
             const w = item.width || 32;
             const h = item.height || 32;
             const cols = Math.max(1, Math.floor(Math.max(0, w - 2 * margin + spacing) / step));
@@ -609,6 +611,9 @@
 
         if (window.TileWeaver.tilesetManager) {
             window.TileWeaver.tilesetManager.renderTilesetSelect();
+        }
+        if (window.TileWeaver.rendering && typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+            window.TileWeaver.rendering.markAllChunksDirty();
         }
         drawTileset();
         drawMap();
@@ -752,6 +757,9 @@
         state.activeTilesetIndex = state.tilesets.findIndex(t => t.id === targetColl.id);
         if (window.TileWeaver.tilesetManager) {
             window.TileWeaver.tilesetManager.renderTilesetSelect();
+        }
+        if (window.TileWeaver.rendering && typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+            window.TileWeaver.rendering.markAllChunksDirty();
         }
         drawTileset();
         drawMap();

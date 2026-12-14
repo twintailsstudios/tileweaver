@@ -23,10 +23,13 @@
     const { DEFAULT_TILE_SIZE, DEFAULT_MAP_WIDTH, DEFAULT_MAP_HEIGHT } = (root.TileWeaver.constants || root.TileWeaver.constants || {});
 
     /**
-     * Module-scoped pre-compiled regular expression for parsing sequential autotile IDs (e.g. 'at_1', 'at_24').
-     * @type {RegExp}
+     * Module-scoped pre-compiled regular expressions for parsing sequential state IDs.
      */
-    const AUTOTILE_ID_REGEX = /^at_(\d+)$/;
+    const AUTOTILE_ID_REGEX = /^(?:at|auto)_(\d+)$/;
+    const TILESET_ID_REGEX = /^ts_(?:coll_)?(\d+)$/;
+    const ASSET_ID_REGEX = /^asset_(\d+)(?:_|$)/;
+    const LAYER_ID_REGEX = /^layer_(\d+)$/;
+    const ANIM_ID_REGEX = /^anim_(\d+)$/;
 
     /**
      * Master State Object
@@ -85,6 +88,10 @@
         hoverPixelX: 0,
         /** Exact pixel Y coordinate under cursor for pixel-smooth object ghost previews */
         hoverPixelY: 0,
+        /** Persistent toggle for snapping placed, dragged, and resized objects to the tile grid */
+        objectSnapToGrid: false,
+        /** Grid snap granularity for object tools ('full' = 1x TILE_SIZE, 'half' = 0.5x TILE_SIZE) */
+        objectSnapStepMode: 'full',
 
         // --- Map Level Metadata Preservation ---
         tiledversion: '1.10.0',
@@ -153,6 +160,12 @@
         materials: [],
         /** Currently selected material swatch ID */
         activeMaterialId: null,
+        /** Currently active cell-exact Floor / Surface Variation Swatch ID (null when painting raw stamps or Dual-Grid terrains) */
+        activeSurfaceMaterialId: null,
+        /** Active brush radius for Floor / Surface Variation Swatches (1 = 1x1, 2 = 3x3, 3 = 5x5) */
+        surfaceBrushRadius: 1,
+        /** Monotonic stroke salt incremented per floor stroke / map re-roll for zero-flicker drag + dab-to-reroll */
+        surfaceStrokeSalt: 0,
         /** Active sidebar view tab ('tileset' or 'swatches') */
         activeSidebarTab: 'tileset',
         /** ID of currently selected autotile */
@@ -170,9 +183,9 @@
         terrainWizardMode: 'ground',
 
         // --- Dedicated Cliffside Sculpt & 2.5D Elevation State ---
-        /** Active cliff brush vertical wall height per elevation tier H in tiles (1, 2, or 3; Default: 2 tiles) */
+        /** Active cliff brush vertical wall height per elevation tier H in tiles (1..6; Default: 2 tiles) */
         cliffBrushHeight: 2,
-        /** Active cliff sculpt brush operation ('raise' | 'lower' | 'flatten') */
+        /** Active cliff sculpt brush operation ('raise' | 'lower' | 'flatten' | 'stairs' | 'ledge') */
         cliffSculptMode: 'raise',
         /** Multi-tier cliff edge geometry constraint ('terrace' auto-pushes step outward | 'sheer' merges into tall wall) */
         cliffEdgeMode: 'terrace',
@@ -186,6 +199,22 @@
         cliffTargetLayerMode: 'auto',
         /** Custom layer assignment routing object */
         cliffLayerConfig: { lipLayerId: null, faceLayerId: null, baseLayerId: null },
+
+        // --- 2.5D Interior Wallpaper Facade & Wall Portal State ---
+        /** Active wallpaper facade vertical drop height H in tiles (1..6; Default: 2 tiles) */
+        wallpaperBrushHeight: 2,
+        /** Live preview facade height inside Terrain Wizard's Wallpaper mode (1..6) */
+        wallpaperPreviewHeight: 2,
+        /** Active wallpaper sub-tool ('brush' | 'roomFill' | 'door' | 'arch' | 'window') */
+        wallpaperToolMode: 'brush',
+        /** Horizontal seam behavior where two different wallpaper styles meet ('trim' | 'seamless') */
+        wallpaperSeamMode: 'trim',
+        /** Whether newly placed 'window' portals project a translucent floor sunbeam */
+        wallpaperWindowSunbeam: true,
+        /** Sub-mode inside Terrain Wizard's Wall tab ('wall_9x3' | 'wallpaper') */
+        wallWizardSubMode: 'wall_9x3',
+        /** Monotonic revision counter incremented whenever layer.wallpapers or layer.wallPortals mutate */
+        wallpapersRevision: 0,
 
         // --- Stamp Selection & Transformation State ---
         /** Active tile stamp bounds selected on tileset palette viewer */
@@ -234,6 +263,10 @@
         showPassability: true,
         /** Toggle visibility of Region ID overlay colors */
         showRegions: true,
+        /** Toggle visibility of 16x16 High Grass / Wading sub-grid overlay */
+        showHighGrass: false,
+        /** Toggle mini character wading silhouette inside the 64x64 Live Properties preview canvas */
+        showHorizonDummyPreview: true,
         /** Toggle dimming of non-active layers (false = 100% WYSIWYG true map colors) */
         dimInactiveLayers: false,
         /** Active project schema profile ('standard' General RPG vs 'ecological' NPC AI) */
@@ -244,6 +277,25 @@
         terrainVerticesRevision: 0,
         /** Monotonic revision counter incremented whenever tilesets, autotiles, or materials mutate */
         structureRevision: 0,
+        /** Monotonic revision counter incremented whenever High Grass metadata or layer composition mutates */
+        highGrassRevision: 0,
+        /**
+         * Transient editor-only interactive Walk-Dummy state (decoupled from undo/redo history so testing
+         * character wading across grass, stairs, and cliff overhangs never pollutes the undo stack).
+         */
+        walkDummy: {
+            x: 160,
+            y: 160,
+            z: 0,
+            renderZ: 0,
+            arcOffsetY: 0,
+            preset: 'hero_32x48',
+            wadeStyle: 'crown',
+            collideWorld: false,
+            isDragging: false,
+            facing: 'south',
+            hopState: null
+        },
         /** Tracks whether unsaved edits exist since startup or last project export */
         isDirty: false,
 
@@ -280,6 +332,9 @@
             data: [],
             terrainVertices: [],
             elevationVertices: [],
+            cliffTransitions: [],
+            wallpapers: [],
+            wallPortals: [],
             objects: [],
             draworder: 'topdown'
         };
@@ -319,8 +374,9 @@
     }
 
     /**
-     * Normalizes a slot mapping entry into an array of tile variations [{ tx, ty, rate, weight, locked, isBase }, ...].
-     * Supports both single tile { tx, ty } and multi-tile variation arrays.
+     * Normalizes a slot mapping entry into an array of tile variations
+     * `[{ tx, ty, rate, weight, locked, isBase, phaseGroup }, ...]`.
+     * Supports both single tile `{ tx, ty }` and multi-tile variation arrays.
      */
     function getSlotVariations(mapping, slotKey) {
         if (!mapping || !mapping[slotKey]) return [];
@@ -334,7 +390,8 @@
                             rate: typeof v.rate === 'number' ? v.rate : (v.weight !== undefined ? v.weight : (idx === 0 ? 100 : 20)),
                             weight: typeof v.weight === 'number' ? v.weight : (v.rate || 100),
                             locked: !!v.locked,
-                            isBase: idx === 0
+                            isBase: idx === 0,
+                            phaseGroup: v.phaseGroup === 'B' ? 'B' : 'A'
                         }));
         } else if (typeof entry.tx === 'number' && typeof entry.ty === 'number') {
             vars = [{
@@ -343,7 +400,8 @@
                 rate: typeof entry.rate === 'number' ? entry.rate : (entry.weight || 100),
                 weight: typeof entry.weight === 'number' ? entry.weight : 100,
                 locked: false,
-                isBase: true
+                isBase: true,
+                phaseGroup: entry.phaseGroup === 'B' ? 'B' : 'A'
             }];
         }
 
@@ -351,6 +409,66 @@
             calculateVariationRates(vars);
         }
         return vars;
+    }
+
+    /**
+     * Normalizes a Floor / Surface Variation Swatch's `variations` array and synchronizes
+     * Smart-Anchor Base/Decorator percentage rates while preserving `phaseGroup` ('A' | 'B').
+     *
+     * @param {Array<Object>} rawVariations - Candidate variation entries `[{ tx, ty, rate, locked, phaseGroup }, ...]`.
+     * @param {{ tx: number, ty: number }} [fallbackTile] - Fallback anchor tile if `rawVariations` is empty.
+     * @returns {Array<Object>} Normalized variation objects summing to 100%.
+     */
+    function normalizeSurfaceVariations(rawVariations, fallbackTile) {
+        let vars = [];
+        if (Array.isArray(rawVariations) && rawVariations.length > 0) {
+            vars = rawVariations
+                .filter(v => v && typeof v.tx === 'number' && typeof v.ty === 'number')
+                .map((v, idx, arr) => ({
+                    tx: v.tx,
+                    ty: v.ty,
+                    rate: typeof v.rate === 'number'
+                        ? v.rate
+                        : (typeof v.weight === 'number' ? v.weight : (idx === 0 ? 100 : Math.round((100 / arr.length) * 100) / 100)),
+                    weight: typeof v.weight === 'number' ? v.weight : (typeof v.rate === 'number' ? v.rate : 100),
+                    locked: !!v.locked,
+                    isBase: idx === 0,
+                    phaseGroup: v.phaseGroup === 'B' ? 'B' : 'A'
+                }));
+        }
+        if (vars.length === 0 && fallbackTile && typeof fallbackTile.tx === 'number' && typeof fallbackTile.ty === 'number') {
+            vars = [{
+                tx: fallbackTile.tx,
+                ty: fallbackTile.ty,
+                rate: 100,
+                weight: 100,
+                locked: false,
+                isBase: true,
+                phaseGroup: 'A'
+            }];
+        }
+        if (vars.length > 0) {
+            calculateVariationRates(vars);
+        }
+        return vars;
+    }
+
+    /**
+     * Resolves the currently active cell-exact Floor / Surface Variation Swatch (`isSurface: true`),
+     * automatically clearing stale `state.activeSurfaceMaterialId` references if the swatch was deleted.
+     *
+     * @returns {Object|null} Active surface material object, or `null` when in raw stamp / Dual-Grid mode.
+     */
+    function getActiveSurfaceMaterial() {
+        if (!state.activeSurfaceMaterialId || !Array.isArray(state.materials)) return null;
+        for (let i = 0; i < state.materials.length; i++) {
+            const mat = state.materials[i];
+            if (mat && mat.isSurface && mat.id === state.activeSurfaceMaterialId) {
+                return mat;
+            }
+        }
+        state.activeSurfaceMaterialId = null;
+        return null;
     }
 
     /**
@@ -388,13 +506,170 @@
     }
 
     /**
+     * Generates a guaranteed globally unique tileset ID (e.g. 'ts_16' or 'ts_coll_16'),
+     * scanning `state.tilesets` so imported/sparse IDs never collide with newly added tilesets.
+     * @param {string} [prefix='ts_'] - Prefix ('ts_' for standard grid tilesets, 'ts_coll_' for collections).
+     * @returns {string} Unique tileset ID.
+     */
+    function generateUniqueTilesetId(prefix = 'ts_') {
+        let maxNum = 0;
+        const existingIds = new Set();
+        if (Array.isArray(state.tilesets)) {
+            for (let i = 0; i < state.tilesets.length; i++) {
+                const ts = state.tilesets[i];
+                if (!ts || ts.id === undefined || ts.id === null) continue;
+                const idStr = String(ts.id);
+                existingIds.add(idStr);
+                const m = idStr.match(TILESET_ID_REGEX);
+                if (m) {
+                    const n = parseInt(m[1], 10);
+                    if (n > maxNum) maxNum = n;
+                }
+            }
+        }
+        let nextNum = Math.max(state.tilesetIdCounter || 1, maxNum + 1);
+        while (
+            existingIds.has(prefix + nextNum) ||
+            existingIds.has('ts_' + nextNum) ||
+            existingIds.has('ts_coll_' + nextNum)
+        ) {
+            nextNum++;
+        }
+        state.tilesetIdCounter = nextNum + 1;
+        return prefix + nextNum;
+    }
+
+    /**
+     * Generates a guaranteed globally unique asset ID (`asset_<N>_<rand>`),
+     * scanning `state.assets` so counters stay monotonic across imports and undo snapshots.
+     * @returns {{ id: string, assetNum: number }}
+     */
+    function generateUniqueAssetId() {
+        let maxNum = 0;
+        const existingIds = new Set();
+        if (Array.isArray(state.assets)) {
+            for (let i = 0; i < state.assets.length; i++) {
+                const a = state.assets[i];
+                if (!a || a.id === undefined || a.id === null) continue;
+                const idStr = String(a.id);
+                existingIds.add(idStr);
+                const m = idStr.match(ASSET_ID_REGEX);
+                if (m) {
+                    const n = parseInt(m[1], 10);
+                    if (n > maxNum) maxNum = n;
+                }
+            }
+        }
+        const nextNum = Math.max(state.assetIdCounter || 1, maxNum + 1);
+        state.assetIdCounter = nextNum + 1;
+        let candidate = 'asset_' + nextNum + '_' + Math.random().toString(36).substring(2, 7);
+        while (existingIds.has(candidate)) {
+            candidate = 'asset_' + nextNum + '_' + Math.random().toString(36).substring(2, 7);
+        }
+        return { id: candidate, assetNum: nextNum };
+    }
+
+    /**
+     * Synchronizes all monotonic ID counters (`tilesetIdCounter`, `assetIdCounter`,
+     * `layerIdCounter`, `nextlayerid`, `nextobjectid`, `autotileCounter`, `animCounter`)
+     * against live state arrays so subsequent creations after map import or undo/redo never collide.
+     */
+    function syncStateIdCounters() {
+        let maxTsNum = 0;
+        if (Array.isArray(state.tilesets)) {
+            for (let i = 0; i < state.tilesets.length; i++) {
+                const ts = state.tilesets[i];
+                if (!ts || !ts.id) continue;
+                const m = String(ts.id).match(TILESET_ID_REGEX);
+                if (m) {
+                    const n = parseInt(m[1], 10);
+                    if (n > maxTsNum) maxTsNum = n;
+                }
+            }
+        }
+        state.tilesetIdCounter = Math.max(state.tilesetIdCounter || 1, maxTsNum + 1);
+
+        let maxAssetNum = 0;
+        if (Array.isArray(state.assets)) {
+            for (let i = 0; i < state.assets.length; i++) {
+                const a = state.assets[i];
+                if (!a || !a.id) continue;
+                const m = String(a.id).match(ASSET_ID_REGEX);
+                if (m) {
+                    const n = parseInt(m[1], 10);
+                    if (n > maxAssetNum) maxAssetNum = n;
+                }
+            }
+        }
+        state.assetIdCounter = Math.max(state.assetIdCounter || 1, maxAssetNum + 1);
+
+        let maxLayerNum = 0;
+        let maxObjNum = 0;
+        if (Array.isArray(state.mapLayers)) {
+            for (let i = 0; i < state.mapLayers.length; i++) {
+                const l = state.mapLayers[i];
+                if (!l) continue;
+                if (typeof l.id === 'number') {
+                    if (l.id > maxLayerNum) maxLayerNum = l.id;
+                } else if (l.id) {
+                    const m = String(l.id).match(LAYER_ID_REGEX);
+                    if (m) {
+                        const n = parseInt(m[1], 10);
+                        if (n > maxLayerNum) maxLayerNum = n;
+                    }
+                }
+                if (Array.isArray(l.objects)) {
+                    for (let oi = 0; oi < l.objects.length; oi++) {
+                        const oid = l.objects[oi] && l.objects[oi].id;
+                        if (typeof oid === 'number' && oid > maxObjNum) {
+                            maxObjNum = oid;
+                        }
+                    }
+                }
+            }
+        }
+        state.layerIdCounter = Math.max(state.layerIdCounter || 1, maxLayerNum + 1);
+        state.nextlayerid = Math.max(state.nextlayerid || 1, maxLayerNum + 1);
+        state.nextobjectid = Math.max(state.nextobjectid || 1, maxObjNum + 1);
+
+        let maxAutoNum = 0;
+        if (Array.isArray(state.autotiles)) {
+            for (let i = 0; i < state.autotiles.length; i++) {
+                const at = state.autotiles[i];
+                if (!at || !at.id) continue;
+                const m = String(at.id).match(AUTOTILE_ID_REGEX);
+                if (m) {
+                    const n = parseInt(m[1], 10);
+                    if (n > maxAutoNum) maxAutoNum = n;
+                }
+            }
+        }
+        state.autotileCounter = Math.max(state.autotileCounter || 1, maxAutoNum + 1);
+
+        let maxAnimNum = 0;
+        if (Array.isArray(state.animatedTiles)) {
+            for (let i = 0; i < state.animatedTiles.length; i++) {
+                const an = state.animatedTiles[i];
+                if (!an || !an.id) continue;
+                const m = String(an.id).match(ANIM_ID_REGEX);
+                if (m) {
+                    const n = parseInt(m[1], 10);
+                    if (n > maxAnimNum) maxAnimNum = n;
+                }
+            }
+        }
+        state.animCounter = Math.max(state.animCounter || 1, maxAnimNum + 1);
+    }
+
+    /**
      * Factory function: Creates a new collection tileset object.
      * @param {string} [name] - Name for the collection tileset.
      * @returns {Object} Collection tileset object.
      */
     function createNewCollectionTileset(name) {
-        const tsNum = state.tilesetIdCounter++;
-        const id = 'ts_coll_' + tsNum;
+        const id = generateUniqueTilesetId('ts_coll_');
+        const m = id.match(TILESET_ID_REGEX);
+        const tsNum = m ? parseInt(m[1], 10) : state.tilesetIdCounter;
         state.structureRevision = (state.structureRevision || 0) + 1;
         return {
             id: id,
@@ -467,7 +742,8 @@
      */
     function updateCollectionImage(tileset, imageId, newImgElement, dataUrl, filename) {
         if (!tileset || !tileset.isCollection || !tileset.images) return null;
-        const imgObj = tileset.images.find(img => img.id === imageId);
+        const imgIdStr = String(imageId);
+        const imgObj = tileset.images.find(img => img && (img.id === imageId || String(img.id) === imgIdStr));
         if (!imgObj) return null;
 
         const w = newImgElement ? (newImgElement.naturalWidth || newImgElement.width || imgObj.width) : imgObj.width;
@@ -496,24 +772,26 @@
      */
     function removeCollectionImage(tileset, imageId) {
         if (!tileset || !tileset.isCollection || !tileset.images) return;
-        const idx = tileset.images.findIndex(img => img.id === imageId);
+        const imgIdStr = String(imageId);
+        const idx = tileset.images.findIndex(img => img && (img.id === imageId || String(img.id) === imgIdStr));
         if (idx >= 0) {
             tileset.images.splice(idx, 1);
-            if (tileset.activeImageId === imageId) {
-                tileset.activeImageId = tileset.images.length > 0 ? tileset.images[0].id : null;
+            if (tileset.activeImageId === imageId || String(tileset.activeImageId) === imgIdStr) {
+                // WHY (RT-03): Disarm dock after deleting the active collection prop rather than silently arming `images[0]`.
+                tileset.activeImageId = null;
             }
             // Prune orphaned placed objects and tile cells referencing the deleted collection image
             if (Array.isArray(state.mapLayers)) {
                 state.mapLayers.forEach(layer => {
                     if (!layer) return;
                     if (layer.type === 'objectgroup' && Array.isArray(layer.objects)) {
-                        layer.objects = layer.objects.filter(obj => !(obj && obj.tilesetId === tileset.id && obj.imageId === imageId));
+                        layer.objects = layer.objects.filter(obj => !(obj && obj.tilesetId === tileset.id && (obj.imageId === imageId || String(obj.imageId) === imgIdStr)));
                     } else if (Array.isArray(layer.data)) {
                         for (let r = 0; r < layer.data.length; r++) {
                             const row = layer.data[r];
                             if (!Array.isArray(row)) continue;
                             for (let c = 0; c < row.length; c++) {
-                                if (row[c] && row[c].tilesetId === tileset.id && row[c].imageId === imageId) {
+                                if (row[c] && row[c].tilesetId === tileset.id && (row[c].imageId === imageId || String(row[c].imageId) === imgIdStr)) {
                                     row[c] = null;
                                 }
                             }
@@ -593,9 +871,15 @@
                         if (ts) {
                             let localTileId = 0;
                             if (ts.isCollection && ts.images) {
-                                let imgObj = obj.imageId ? ts.images.find(img => img.id === obj.imageId) : null;
+                                const hasImgId = obj.imageId !== undefined && obj.imageId !== null && obj.imageId !== '';
+                                let imgObj = hasImgId
+                                    ? ts.images.find(img => img && (img.id === obj.imageId || String(img.id) === String(obj.imageId)))
+                                    : null;
                                 if (!imgObj && obj.localTileId !== undefined) {
-                                    imgObj = ts.images.find(img => img.tileId === obj.localTileId) || ts.images[obj.localTileId];
+                                    imgObj = ts.images.find(img => img && img.tileId === obj.localTileId) || null;
+                                    if (!imgObj && !ts.images.some(im => im && typeof im.tileId === 'number')) {
+                                        imgObj = ts.images[obj.localTileId] || null;
+                                    }
                                 }
                                 if (imgObj) {
                                     obj.imageId = imgObj.id;
@@ -666,8 +950,7 @@
      * @returns {Object} Newly created AssetRecord.
      */
     function createNewAssetRecord(name, filename, imgElement, dataUrl = '', sizeBytes = 0, mimeType = 'image/png', tags = [], assignedTilesetIds = []) {
-        const assetNum = state.assetIdCounter++;
-        const id = 'asset_' + assetNum + '_' + Math.random().toString(36).substring(2, 7);
+        const { id, assetNum } = generateUniqueAssetId();
         const cleanName = name || (filename ? filename.replace(/\.[^/.]+$/, "") : `Asset ${assetNum}`);
         const cleanFilename = filename || `${cleanName}.png`;
         const w = imgElement ? (imgElement.naturalWidth || imgElement.width || 32) : 32;
@@ -756,18 +1039,31 @@
                         reconnectedCount++;
                     }
                 } else if (ts.isCollection && ts.images) {
+                    const isSpritesheetOnlyAsset = Array.isArray(assetRecord.tags) &&
+                        (assetRecord.tags.includes('spritesheet') || assetRecord.tags.includes('tileset')) &&
+                        !assetRecord.tags.includes('prop') &&
+                        !assetRecord.tags.includes('collection');
+
                     ts.images.forEach(imgObj => {
                         const rawImgFilename = imgObj.filename || `${imgObj.name}.png`;
                         const imgFilename = rawImgFilename.split('/').pop().split('\\').pop().toLowerCase();
                         const imgName = (imgObj.name || '').toLowerCase();
                         const imgBase = imgFilename.replace(/\.[^/.]+$/, "");
 
-                        const explicitImgLink = (imgObj.assetId && imgObj.assetId === assetRecord.id);
-                        const fuzzyImgMatch = (imgFilename === assetFilename) ||
-                                              (imgName === assetName) ||
-                                              (imgBase === assetBase);
+                        const explicitImgLink = Boolean(imgObj.assetId && imgObj.assetId === assetRecord.id);
+                        const sameIdentity = !assetFilename || !imgFilename ||
+                            (imgFilename === assetFilename) ||
+                            (imgName === assetName) ||
+                            (imgBase === assetBase) ||
+                            (Array.isArray(assetRecord.assignedTilesetIds) && assetRecord.assignedTilesetIds.includes(ts.id));
+                        const fuzzyImgMatch = !isSpritesheetOnlyAsset && (
+                            (imgFilename === assetFilename) ||
+                            (imgName === assetName) ||
+                            (imgBase === assetBase)
+                        );
 
-                        if ((explicitImgLink && imgObj.image !== assetRecord.image) || (fuzzyImgMatch && (imgObj.isMissing || !imgObj.image))) {
+                        const canApplyExplicit = explicitImgLink && imgObj.image !== assetRecord.image && (imgObj.isMissing || !imgObj.image || sameIdentity);
+                        if (canApplyExplicit || (fuzzyImgMatch && (imgObj.isMissing || !imgObj.image))) {
                             imgObj.image = assetRecord.image;
                             imgObj.dataUrl = assetRecord.dataUrl;
                             imgObj.assetId = assetRecord.id;
@@ -935,7 +1231,9 @@
         const linkedVertexVals = new Set();
         if (Array.isArray(state.materials)) {
             state.materials.forEach(mat => {
-                if (mat && linkedTilesetIds.has(mat.tilesetId) && typeof mat.vertexVal === 'number') {
+                if (!mat || typeof mat.vertexVal !== 'number') return;
+                const usesClumpTs = Array.isArray(mat.scatterClumps) && mat.scatterClumps.some(c => c && linkedTilesetIds.has(c.tilesetId));
+                if (linkedTilesetIds.has(mat.tilesetId) || usesClumpTs) {
                     linkedVertexVals.add(mat.vertexVal);
                 }
             });
@@ -997,6 +1295,15 @@
                             }
                         }
                     }
+                    if (countInLayer === 0 && Array.isArray(layer.wallpapers) && layer.wallpapers.length > 0 && result.autotiles.length > 0) {
+                        const linkedAtIds = new Set(result.autotiles.map(a => a.id));
+                        for (let wi = 0; wi < layer.wallpapers.length; wi++) {
+                            const wp = layer.wallpapers[wi];
+                            if (wp && wp.autotileId && linkedAtIds.has(wp.autotileId)) {
+                                countInLayer += Math.max(1, wp.height || 2);
+                            }
+                        }
+                    }
                 } else if (layer.type === 'objectgroup' && layer.objects) {
                     layer.objects.forEach(obj => {
                         if (obj.assetId === assetId || (obj.imageId && obj.imageId === assetId) || (obj.tilesetId && linkedTilesetIds.has(obj.tilesetId))) {
@@ -1027,6 +1334,7 @@
      */
     function syncAssetsFromExistingTilesets() {
         if (!state.assets) state.assets = [];
+        const normFileLower = (raw) => String(raw || '').split('/').pop().split('\\').pop().toLowerCase();
 
         if (state.tilesets && state.tilesets.length > 0) {
             state.tilesets.forEach(ts => {
@@ -1036,12 +1344,26 @@
                     ts.images.forEach(imgObj => {
                         if (imgObj.isMissing || !imgObj.image) return;
 
-                        let existing = state.assets.find(a => 
-                            a.id === imgObj.assetId || 
-                            a.id === imgObj.id || 
-                            (a.filename && a.filename.toLowerCase() === (imgObj.filename || '').toLowerCase()) ||
-                            (a.name === imgObj.name && a.width === imgObj.width && a.height === imgObj.height)
-                        );
+                        const imgFileLower = normFileLower(imgObj.filename);
+                        let existing = state.assets.find(a => {
+                            if (!a) return false;
+                            const aFileLower = normFileLower(a.filename);
+                            if (a.id === imgObj.assetId || a.id === imgObj.id) {
+                                const sameImgRef = Boolean(a.image && a.image === imgObj.image);
+                                const filesCompatible = !imgFileLower || !aFileLower || (aFileLower === imgFileLower);
+                                const dimsCompatible = !a.width || !imgObj.width || (a.width === imgObj.width && a.height === imgObj.height);
+                                if (sameImgRef || (filesCompatible && dimsCompatible)) {
+                                    return true;
+                                }
+                            }
+                            if (imgFileLower && aFileLower === imgFileLower && (!a.width || !imgObj.width || (a.width === imgObj.width && a.height === imgObj.height))) {
+                                return true;
+                            }
+                            if (a.name === imgObj.name && a.width === imgObj.width && a.height === imgObj.height) {
+                                return true;
+                            }
+                            return false;
+                        });
                         if (!existing) {
                             const rec = createNewAssetRecord(
                                 imgObj.name,
@@ -1053,7 +1375,14 @@
                                 ['prop', 'collection'],
                                 [ts.id]
                             );
-                            rec.id = imgObj.assetId || ('asset_' + imgObj.id);
+                            if (
+                                typeof imgObj.assetId === 'string' &&
+                                imgObj.assetId &&
+                                !/^asset_\d+$/.test(imgObj.assetId) &&
+                                !state.assets.some(a => a && a.id === imgObj.assetId)
+                            ) {
+                                rec.id = imgObj.assetId;
+                            }
                             imgObj.assetId = rec.id;
                             addAssetToState(rec);
                         } else {
@@ -1066,17 +1395,25 @@
                         }
                     });
                 } else if (!ts.isCollection && ts.image) {
-                    let existing = state.assets.find(a => 
-                        a.id === ts.assetId || 
-                        (a.filename && a.filename.toLowerCase() === (ts.filename || '').toLowerCase()) ||
-                        (a.name === ts.name && a.width === ts.image.width && a.height === ts.image.height)
-                    );
+                    const tsFileLower = normFileLower(ts.filename);
+                    let existing = state.assets.find(a => {
+                        if (!a) return false;
+                        const aFileLower = normFileLower(a.filename);
+                        if (a.id === ts.assetId) {
+                            const sameImgRef = Boolean(a.image && a.image === ts.image);
+                            const filesCompatible = !tsFileLower || !aFileLower || (aFileLower === tsFileLower);
+                            if (sameImgRef || filesCompatible) return true;
+                        }
+                        if (tsFileLower && aFileLower === tsFileLower) return true;
+                        if (a.name === ts.name && a.width === ts.image.width && a.height === ts.image.height) return true;
+                        return false;
+                    });
                     if (!existing) {
                         const rec = createNewAssetRecord(
                             ts.name,
                             ts.filename || `${ts.name}.png`,
                             ts.image,
-                            ts.image.src && ts.image.src.startsWith('data:') ? ts.image.src : '',
+                            ts.dataUrl || (ts.image.src && ts.image.src.startsWith('data:') ? ts.image.src : ''),
                             0,
                             'image/png',
                             ['tileset', 'spritesheet'],
@@ -1168,12 +1505,16 @@
         state.autotileCounter = Math.max(state.autotileCounter || 1, maxId + 1);
     }
 
+    state.getActiveSurfaceMaterial = getActiveSurfaceMaterial;
+
     // Expose state and initializers on universal root namespace
     root.TileWeaver.stateModule = {
         state,
         createNewLayerObject,
         initMapData,
         getSlotVariations,
+        normalizeSurfaceVariations,
+        getActiveSurfaceMaterial,
         calculateVariationRates,
         createNewCollectionTileset,
         addCollectionImage,
@@ -1188,6 +1529,9 @@
         getAssetById,
         getAssetUsage,
         syncAssetsFromExistingTilesets,
+        generateUniqueTilesetId,
+        generateUniqueAssetId,
+        syncStateIdCounters,
         generateUniqueAutotileId,
         sanitizeAutotileIds
     };

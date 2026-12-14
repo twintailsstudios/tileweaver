@@ -101,41 +101,150 @@
     }
 
     /**
-     * Synchronizes a material's `aiMaterial` tag onto its anchor tile entry in `tileset.tileProperties`
-     * so Tiled TMJ exports emit per-GID `aiMaterial` properties readable by `WorldMap.fromTiledJSON`.
+     * Synchronizes a material's `aiMaterial` and `isBush` / `bushDepthPx` tags onto its anchor & variation
+     * tile entries in `tileset.tileProperties` so Tiled TMJ exports emit accurate per-GID properties
+     * without ever polluting a shared `mat1` (`grid_0`) base ground tile when `mat` is `mat2` (`RT-07/RT-08`).
      *
      * @param {Object} mat - Material swatch object
      */
+    /**
+     * Deep-clones optional pure-JSON foliage clump scatter properties (`RT2-03` / `RT2-12`).
+     * Includes an inline JSON fallback so isolated unit tests that load `terrainSwatches.js`
+     * without `foliageClumpScatter.js` (`test_material_properties.js`) still preserve scatter configs!
+     */
+    function cloneScatterProps(meta) {
+        if (!meta || typeof meta !== 'object') return {};
+        const fcs = window.TileWeaver && window.TileWeaver.foliageClumpScatter;
+        if (fcs && typeof fcs.cloneMaterialScatterConfig === 'function') {
+            return fcs.cloneMaterialScatterConfig(meta);
+        }
+        const out = {};
+        if (Array.isArray(meta.scatterClumps) && meta.scatterClumps.length > 0) {
+            out.scatterClumps = JSON.parse(JSON.stringify(meta.scatterClumps));
+        }
+        if (typeof meta.canopyHeightPx === 'number' && meta.canopyHeightPx > 0) {
+            out.canopyHeightPx = Math.round(meta.canopyHeightPx);
+        }
+        if (meta.scatterDensity === 'sparse' || meta.scatterDensity === 'normal' || meta.scatterDensity === 'lush') {
+            out.scatterDensity = meta.scatterDensity;
+        }
+        if (typeof meta.edgeTaper === 'boolean') {
+            out.edgeTaper = meta.edgeTaper;
+        }
+        return out;
+    }
+
+    function resolveMaxDepthForMaterial(mat, baseTileH) {
+        const th = Math.max(4, Number(baseTileH) || (state && state.TILE_SIZE) || 32);
+        const fcs = window.TileWeaver && window.TileWeaver.foliageClumpScatter;
+        if (fcs && typeof fcs.materialHasScatterClumps === 'function' && fcs.materialHasScatterClumps(mat)) {
+            return fcs.resolveMaterialMaxCanopyPx(mat, state && state.tilesets, th);
+        }
+        if (mat && typeof mat.canopyHeightPx === 'number' && mat.canopyHeightPx > 63) {
+            return Math.min(252, Math.round(mat.canopyHeightPx));
+        }
+        return Math.min(63, th);
+    }
+
     function syncMaterialAnchorTileAiProperty(mat) {
         if (!mat || !state.tilesets) return;
         const ts = state.tilesets.find(t => t.id === mat.tilesetId);
         if (!ts || ts.isCollection) return;
-        const tx = typeof mat.tx === 'number' ? mat.tx : 0;
-        const ty = typeof mat.ty === 'number' ? mat.ty : 0;
-        const rawKey = `${tx}_${ty}`;
-        const tileKey = `tile_${tx}_${ty}`;
-        ts.tileProperties = ts.tileProperties || {};
-        const existing = ts.tileProperties[rawKey] || ts.tileProperties[tileKey];
-        if (!mat.aiMaterial) {
-            if (existing && existing.aiMaterial) {
-                existing.aiMaterial = '';
+
+        const hasExplicitBush = typeof mat.isBush === 'boolean';
+        const inferredBush = hasExplicitBush ? mat.isBush : (mat.aiMaterial === 'tall_grass' || mat.aiMaterial === 'bush');
+        const maxMatDepth = Math.max(63, resolveMaxDepthForMaterial(mat, ts.tileheight || state.TILE_SIZE || 32));
+        const defaultDepth = Math.max(1, Math.min(63, Math.round(((ts.tileheight || state.TILE_SIZE || 32) * 0.375))));
+        const effDepth = Math.max(1, Math.min(maxMatDepth, Math.round(Number(mat.bushDepthPx) || defaultDepth)));
+
+        // Collect anchor + owned interior variation coordinates (STRICTLY excluding shared `grid_0` when `mat` is `mat2`!)
+        const targetCoords = [];
+        const seenCoords = new Set();
+        const pushCoord = (cx, cy) => {
+            if (typeof cx !== 'number' || typeof cy !== 'number') return;
+            const k = `${cx}_${cy}`;
+            if (!seenCoords.has(k)) {
+                seenCoords.add(k);
+                targetCoords.push({ tx: cx, ty: cy });
             }
+        };
+        pushCoord(typeof mat.tx === 'number' ? mat.tx : 0, typeof mat.ty === 'number' ? mat.ty : 0);
+        if (Array.isArray(mat.variations)) {
+            mat.variations.forEach(v => { if (v) pushCoord(v.tx, v.ty); });
+        }
+
+        const matNameLower = String(mat.name || '').trim().toLowerCase();
+        const ownedAtIds = Array.isArray(mat.autotileIds) ? mat.autotileIds : [];
+        if (Array.isArray(state.autotiles)) {
+            state.autotiles.forEach(at => {
+                if (!at || at.tilesetId !== ts.id || !at.mapping) return;
+                if (at.isCliff || at.mode === 'cliff_6x5' || at.isWall || at.isWallpaper || at.mode === 'wallpaper') return;
+                if (at.mode === 'dualgrid' || at.mode === 'overlay_dualgrid') {
+                    if (!matNameLower) return;
+                    const isMat1 = at.mat1Name && String(at.mat1Name).trim().toLowerCase() === matNameLower;
+                    const isMat2 = at.mat2Name && String(at.mat2Name).trim().toLowerCase() === matNameLower;
+                    if (isMat2) {
+                        const raw15 = at.mapping.grid_15;
+                        const arr15 = Array.isArray(raw15) ? raw15 : (raw15 ? [raw15] : []);
+                        arr15.forEach(c => { if (c) pushCoord(c.tx, c.ty); });
+                    } else if (isMat1 && at.mode !== 'overlay_dualgrid') {
+                        const raw0 = at.mapping.grid_0;
+                        const arr0 = Array.isArray(raw0) ? raw0 : (raw0 ? [raw0] : []);
+                        arr0.forEach(c => { if (c) pushCoord(c.tx, c.ty); });
+                    }
+                } else if (ownedAtIds.includes(at.id) || (matNameLower && at.mat1Name && String(at.mat1Name).trim().toLowerCase() === matNameLower)) {
+                    // Single-material autotiles (`9slice`, `47tile`, `16tile`, `25tile`): propagate across all owned patch slots
+                    Object.values(at.mapping).forEach(rawSlot => {
+                        const arr = Array.isArray(rawSlot) ? rawSlot : (rawSlot ? [rawSlot] : []);
+                        arr.forEach(c => { if (c) pushCoord(c.tx, c.ty); });
+                    });
+                }
+            });
+        }
+
+        ts.tileProperties = ts.tileProperties || {};
+
+        if (!mat.aiMaterial && !hasExplicitBush) {
+            targetCoords.forEach(({ tx, ty }) => {
+                const existing = ts.tileProperties[`${tx}_${ty}`] || ts.tileProperties[`tile_${tx}_${ty}`];
+                if (existing && existing.aiMaterial) {
+                    existing.aiMaterial = '';
+                }
+            });
             return;
         }
-        const baseProps = existing || {
-            name: mat.name || '',
-            terrainType: 'Meadow',
-            passable: (mat.aiMaterial === 'water_source' || mat.aiMaterial === 'cliff_wall' || mat.aiMaterial === 'boulder') ? 'solid' : 'passable',
-            speedMult: 1.0,
-            isLadder: false,
-            isDamage: false,
-            isBush: mat.aiMaterial === 'tall_grass' || mat.aiMaterial === 'bush',
-            aiMaterial: mat.aiMaterial,
-            custom: {}
-        };
-        baseProps.aiMaterial = mat.aiMaterial;
-        ts.tileProperties[rawKey] = baseProps;
-        ts.tileProperties[tileKey] = baseProps;
+
+        targetCoords.forEach(({ tx, ty }) => {
+            const rawKey = `${tx}_${ty}`;
+            const tileKey = `tile_${tx}_${ty}`;
+            const existing = ts.tileProperties[rawKey] || ts.tileProperties[tileKey];
+            const baseProps = existing || {
+                name: mat.name || '',
+                terrainType: 'Meadow',
+                passable: (mat.aiMaterial === 'water_source' || mat.aiMaterial === 'cliff_wall' || mat.aiMaterial === 'boulder') ? 'solid' : 'passable',
+                speedMult: 1.0,
+                isLadder: false,
+                isDamage: false,
+                isBush: inferredBush,
+                aiMaterial: mat.aiMaterial || '',
+                custom: {}
+            };
+            if (mat.aiMaterial !== undefined) {
+                baseProps.aiMaterial = mat.aiMaterial || '';
+            }
+            if (hasExplicitBush || mat.aiMaterial === 'tall_grass' || mat.aiMaterial === 'bush') {
+                baseProps.isBush = inferredBush;
+                if (inferredBush) {
+                    baseProps.bushDepthPx = effDepth;
+                } else {
+                    delete baseProps.bushDepthPx;
+                }
+            }
+            ts.tileProperties[rawKey] = baseProps;
+            ts.tileProperties[tileKey] = baseProps;
+        });
+
+        state.highGrassRevision = (state.highGrassRevision || 0) + 1;
     }
 
     /**
@@ -231,21 +340,30 @@
 
         state.materials = state.materials || [];
         const existingMetaMap = new Map();
+        const existingSurfaceMaterials = [];
         state.materials.forEach(m => {
-            if (m && m.name) existingMetaMap.set(m.name.toLowerCase(), m);
+            if (!m) return;
+            if (m.isSurface) {
+                existingSurfaceMaterials.push(m);
+            } else if (m.name) {
+                existingMetaMap.set(m.name.toLowerCase(), m);
+            }
         });
 
         const matMap = new Map();
         let colorIdx = 0;
 
-        // Single-pass bucket classification for ground, cliff, and wall autotiles
+        // Single-pass bucket classification for ground, cliff, wall, and wallpaper facade autotiles
         const groundAutotiles = [];
         const cliffAutotiles = [];
         const wallAutotiles = [];
+        const wallpaperAutotiles = [];
 
         for (const at of (state.autotiles || [])) {
             if (!at) continue;
-            if (at.isWall || at.mode === '16tile' || at.mode === 'wall_9x3' || at.mode === 'wall') {
+            if (at.isWallpaper || at.mode === 'wallpaper') {
+                wallpaperAutotiles.push(at);
+            } else if (at.isWall || at.mode === '16tile' || at.mode === 'wall_9x3' || at.mode === 'wall') {
                 wallAutotiles.push(at);
             } else if (at.isCliff || at.mode === 'cliff_6x5') {
                 cliffAutotiles.push(at);
@@ -273,6 +391,9 @@
                     color: (meta1 && meta1.color) ? meta1.color : (at.mat1Color || MATERIAL_COLORS[colorIdx++ % MATERIAL_COLORS.length]),
                     priority: (meta1 && typeof meta1.priority === 'number') ? meta1.priority : undefined,
                     aiMaterial: (meta1 && meta1.aiMaterial !== undefined) ? meta1.aiMaterial : inferDefaultAiMaterial(name1, false, false),
+                    isBush: (meta1 && typeof meta1.isBush === 'boolean') ? meta1.isBush : undefined,
+                    bushDepthPx: (meta1 && typeof meta1.bushDepthPx === 'number') ? meta1.bushDepthPx : undefined,
+                    ...cloneScatterProps(meta1),
                     isStandalone: !!(meta1 && meta1.isStandalone),
                     tilesetId: tsId,
                     tx: tile1 ? tile1.tx : 0,
@@ -305,6 +426,9 @@
                         ? meta2.priority
                         : (typeof at.mat2Priority === 'number' ? at.mat2Priority : undefined),
                     aiMaterial: (meta2 && meta2.aiMaterial !== undefined) ? meta2.aiMaterial : inferDefaultAiMaterial(name2, false, false),
+                    isBush: (meta2 && typeof meta2.isBush === 'boolean') ? meta2.isBush : undefined,
+                    bushDepthPx: (meta2 && typeof meta2.bushDepthPx === 'number') ? meta2.bushDepthPx : undefined,
+                    ...cloneScatterProps(meta2),
                     isStandalone: !!(meta2 && meta2.isStandalone),
                     tilesetId: tsId,
                     tx: tile2 ? tile2.tx : 0,
@@ -421,6 +545,47 @@
             }
         });
 
+        // Step 3B: Register 2.5D Interior Wallpaper Facade Autotiles inside unified `🧱 Walls` category (`isWall: true, isWallpaper: true`)
+        const wpMod = window.TileWeaver.wallpaperFacade;
+        wallpaperAutotiles.forEach(at => {
+            if (wpMod && typeof wpMod.stampWallpaperAutotileProperties === 'function') {
+                wpMod.stampWallpaperAutotileProperties(at);
+            }
+            const m = at.mapping || {};
+            let name1 = (at.mat1Name || at.name || 'Wallpaper Facade').trim();
+            let key1 = 'wp::' + at.id;
+            if (matMap.has(name1.toLowerCase())) {
+                const collide = matMap.get(name1.toLowerCase());
+                if (collide && !collide.isWallpaper) {
+                    name1 = `${name1} (Facade)`;
+                }
+            }
+            const raw1 = m['top_c'] || m['mid_c'] || m['bot_c'] || m['h1_c'] || Object.values(m)[0];
+            const tile1 = Array.isArray(raw1) ? raw1[0] : raw1;
+            const meta1 = (state.materials || []).find(em => em && em.isWallpaper && (
+                em.id === `wall_${at.id}` || (Array.isArray(em.autotileIds) && em.autotileIds.includes(at.id))
+            )) || existingMetaMap.get(name1.toLowerCase());
+            const tsId = (state.tilesets.some(t => t.id === at.tilesetId) ? at.tilesetId : defaultTsId) || at.tilesetId;
+
+            matMap.set(key1, {
+                id: (meta1 && meta1.isWallpaper) ? meta1.id : `wall_${at.id}`,
+                name: name1,
+                color: (meta1 && meta1.isWallpaper && meta1.color) ? meta1.color : '#a855f7',
+                priority: (meta1 && typeof meta1.priority === 'number') ? meta1.priority : undefined,
+                aiMaterial: (meta1 && meta1.aiMaterial !== undefined)
+                    ? meta1.aiMaterial
+                    : ((typeof at.aiMaterial === 'string' && at.aiMaterial) ? at.aiMaterial : inferDefaultAiMaterial(name1, false, true)),
+                tilesetId: tsId,
+                tx: tile1 ? tile1.tx : 0,
+                ty: tile1 ? tile1.ty : 0,
+                autotileIds: [at.id],
+                isCliff: false,
+                isWall: true,
+                isWallpaper: true,
+                type: 'wallpaper'
+            });
+        });
+
         // Step 4: Preserve pure standalone ecological swatches not backed by an autotile
         const activeAtIds = new Set((state.autotiles || []).filter(Boolean).map(a => a.id));
         existingMetaMap.forEach((meta, key) => {
@@ -429,11 +594,54 @@
                 if (!hasLinkedAt || meta.autotileIds.some(id => activeAtIds.has(id))) {
                     matMap.set(key, {
                         ...meta,
+                        ...cloneScatterProps(meta),
                         aiMaterial: meta.aiMaterial !== undefined ? meta.aiMaterial : inferDefaultAiMaterial(meta.name, !!meta.isCliff, !!meta.isWall),
                         autotileIds: Array.isArray(meta.autotileIds) ? meta.autotileIds.filter(id => activeAtIds.has(id)) : []
                     });
                 }
             }
+        });
+
+        // Step 4B: Preserve cell-exact Floor & Surface Variation Swatches (`isSurface: true`, zero dummy Dual-Grid autotiles!)
+        const activeTsIds = new Set((state.tilesets || []).filter(Boolean).map(t => t.id));
+        const normVarsFn = window.TileWeaver.stateModule && window.TileWeaver.stateModule.normalizeSurfaceVariations;
+        existingSurfaceMaterials.forEach((surf, sIdx) => {
+            if (!surf) return;
+            const resolvedTsId = (surf.tilesetId && (activeTsIds.size === 0 || activeTsIds.has(surf.tilesetId)))
+                ? surf.tilesetId
+                : (defaultTsId || surf.tilesetId || 'ts_1');
+            const normVars = typeof normVarsFn === 'function'
+                ? normVarsFn(surf.variations, { tx: surf.tx || 0, ty: surf.ty || 0 })
+                : (Array.isArray(surf.variations) && surf.variations.length > 0
+                    ? surf.variations
+                    : [{ tx: surf.tx || 0, ty: surf.ty || 0, rate: 100, weight: 100, locked: false, isBase: true, phaseGroup: 'A' }]);
+            const surfId = surf.id || ('mat_surface_' + (sIdx + 1));
+            matMap.set('surface::' + surfId, {
+                ...surf,
+                id: surfId,
+                name: surf.name || `Floor Swatch ${sIdx + 1}`,
+                color: surf.color || '#d97706',
+                tilesetId: resolvedTsId,
+                tx: normVars[0] ? normVars[0].tx : (surf.tx || 0),
+                ty: normVars[0] ? normVars[0].ty : (surf.ty || 0),
+                isSurface: true,
+                isStandalone: false,
+                isCliff: false,
+                isWall: false,
+                isWallpaper: false,
+                type: 'surface',
+                tags: Array.isArray(surf.tags) && surf.tags.length > 0 ? surf.tags.slice() : ['floor'],
+                autotileIds: [],
+                distributionMode: surf.distributionMode === 'organic' ? 'organic' : 'uniform',
+                patternMode: (surf.patternMode === 'checkerboard' || surf.patternMode === 'running_bond') ? surf.patternMode : 'free',
+                avoidAdjacentDuplicates: surf.avoidAdjacentDuplicates !== false,
+                allowFlipH: Boolean(surf.allowFlipH),
+                allowFlipV: Boolean(surf.allowFlipV),
+                allowRotate90: Boolean(surf.allowRotate90),
+                variations: normVars,
+                aiMaterial: surf.aiMaterial !== undefined ? surf.aiMaterial : '',
+                ...cloneScatterProps(surf)
+            });
         });
 
         // Convert Map to array and assign integer vertex values (0, 1, 2, ...) and priorities
@@ -443,7 +651,7 @@
                 mat.priority = idx;
             }
             if (typeof mat.aiMaterial !== 'string') {
-                mat.aiMaterial = inferDefaultAiMaterial(mat.name, !!mat.isCliff, !!mat.isWall);
+                mat.aiMaterial = mat.isSurface ? '' : inferDefaultAiMaterial(mat.name, !!mat.isCliff, !!mat.isWall);
             }
             return mat;
         });
@@ -452,9 +660,16 @@
         state.swatchSearchQuery = state.swatchSearchQuery || '';
         state.swatchDensityMode = state.swatchDensityMode || 'rich';
         state.materialCategoryFilter = state.materialCategoryFilter || 'all';
-        state.swatchAccordionState = state.swatchAccordionState || { ground: true, cliff: true, wall: true };
+        state.swatchAccordionState = state.swatchAccordionState || { ground: true, floor: true, cliff: true, wall: true };
+        if (state.swatchAccordionState.floor === undefined) {
+            state.swatchAccordionState.floor = true;
+        }
         state.pinnedMaterialIds = state.pinnedMaterialIds || [];
         state.recentMaterialIds = state.recentMaterialIds || [];
+
+        if (state.activeSurfaceMaterialId && !state.materials.some(m => m && m.isSurface && m.id === state.activeSurfaceMaterialId)) {
+            state.activeSurfaceMaterialId = null;
+        }
 
         // Set default activeMaterialId if unset or invalid
         if (state.materials.length > 0 && (!state.activeMaterialId || !state.materials.some(m => m.id === state.activeMaterialId))) {
@@ -494,6 +709,7 @@
      */
     function selectMaterialSwatch(materialId) {
         state.activeMaterialId = materialId;
+        state.selectedTerrainMaterialId = materialId;
         const mat = state.materials ? state.materials.find(m => m.id === materialId) : null;
 
         if (mat) {
@@ -504,6 +720,46 @@
             if (state.recentMaterialIds.length > 8) {
                 state.recentMaterialIds = state.recentMaterialIds.slice(0, 8);
             }
+
+            if (mat.isSurface) {
+                state.activeSurfaceMaterialId = mat.id;
+                if (mat.tilesetId && Array.isArray(state.tilesets)) {
+                    const tsIdx = state.tilesets.findIndex(t => t && t.id === mat.tilesetId);
+                    if (tsIdx !== -1) {
+                        state.activeTilesetIndex = tsIdx;
+                        if (window.TileWeaver.tilesetManager && typeof window.TileWeaver.tilesetManager.renderTilesetSelect === 'function') {
+                            window.TileWeaver.tilesetManager.renderTilesetSelect();
+                        }
+                    }
+                }
+                if (Array.isArray(mat.variations) && mat.variations.length > 0) {
+                    mat.tx = mat.variations[0].tx;
+                    mat.ty = mat.variations[0].ty;
+                }
+                state.selectedStamp = { col: mat.tx || 0, row: mat.ty || 0, width: 1, height: 1 };
+                const varCount = Array.isArray(mat.variations) && mat.variations.length > 0 ? mat.variations.length : 1;
+                showMessage(`Selected '${mat.name}' Floor Swatch (${varCount} ${varCount === 1 ? 'tile' : 'variations'}) — paint with Brush [P], Bucket [B], Rect [R], or Line [L]!`, 'success');
+
+                renderTerrainSwatchesUI();
+                renderSwatchRibbonHUD();
+
+                if (!['paint', 'bucket', 'rect', 'line'].includes(state.currentTool)) {
+                    if (window.TileWeaver.tools && typeof window.TileWeaver.tools.selectTool === 'function') {
+                        window.TileWeaver.tools.selectTool('paint');
+                    }
+                } else {
+                    if (window.TileWeaver.viewport && typeof window.TileWeaver.viewport.updateContextualHUD === 'function') {
+                        window.TileWeaver.viewport.updateContextualHUD(state.currentTool);
+                    }
+                    if (window.TileWeaver.rendering) {
+                        if (typeof window.TileWeaver.rendering.drawTileset === 'function') window.TileWeaver.rendering.drawTileset();
+                        if (typeof window.TileWeaver.rendering.drawMap === 'function') window.TileWeaver.rendering.drawMap();
+                    }
+                }
+                return;
+            }
+
+            state.activeSurfaceMaterialId = null;
 
             if (mat.autotileIds && mat.autotileIds.length > 0) {
                 state.activeAutotileId = mat.autotileIds[0];
@@ -524,7 +780,15 @@
                     }
 
                     if (at.mapping) {
-                        if (at.isWall || at.mode === '16tile' || at.mode === 'wall_9x3' || at.mode === 'wall') {
+                        if (at.isWallpaper || at.mode === 'wallpaper') {
+                            const raw = at.mapping['top_c'] || at.mapping['mid_c'] || at.mapping['bot_c'] || at.mapping['h1_c'] || Object.values(at.mapping)[0];
+                            const tile = Array.isArray(raw) ? raw[0] : raw;
+                            if (tile) {
+                                mat.tx = tile.tx;
+                                mat.ty = tile.ty;
+                                mat.tilesetId = at.tilesetId;
+                            }
+                        } else if (at.isWall || at.mode === '16tile' || at.mode === 'wall_9x3' || at.mode === 'wall') {
                             const raw = at.mapping['post'] || at.mapping['solid'] || at.mapping['pipeH'] || at.mapping['cross'] || Object.values(at.mapping)[0];
                             const tile = Array.isArray(raw) ? raw[0] : raw;
                             if (tile) {
@@ -561,7 +825,9 @@
 
             state.terrainStrokeValue = mat.vertexVal;
 
-            if (mat.isWall) {
+            if (mat.isWallpaper) {
+                showMessage(`Selected '${mat.name}' Wallpaper Facade! Selected Wallpaper Tool [W] — drag along walls or Room Fill.`, "success");
+            } else if (mat.isWall) {
                 showMessage(`Selected '${mat.name}' Wall Swatch! Selected Autotile Tool [A] — paint on map.`, "success");
             } else {
                 showMessage(`Selected '${mat.name}' Terrain Swatch (Priority ${mat.priority})!`, "info");
@@ -571,13 +837,18 @@
         renderTerrainSwatchesUI();
         renderSwatchRibbonHUD();
 
-        // Switch tool: Autotile [A] for Wall, Cliff Sculpt [C] for 6x5 Cliffs, Terrain [T] for Ground
+        // Switch tool: Wallpaper [W] for Facades, Autotile [A] for Wall Caps, Cliff Sculpt [C] for 6x5 Cliffs, Terrain [T] for Ground
         const primaryAt = (mat && Array.isArray(mat.autotileIds) && mat.autotileIds.length > 0 && Array.isArray(state.autotiles))
             ? state.autotiles.find(a => a && a.id === mat.autotileIds[0])
             : null;
         const isCliff6x5 = Boolean(mat && mat.isCliff && primaryAt && primaryAt.mode === 'cliff_6x5');
+        const isWallpaperMat = Boolean(mat && (mat.isWallpaper || (primaryAt && (primaryAt.isWallpaper || primaryAt.mode === 'wallpaper'))));
 
-        if (mat && mat.isWall) {
+        if (isWallpaperMat) {
+            if (state.currentTool !== 'wallpaper') {
+                window.TileWeaver.tools.selectTool('wallpaper');
+            }
+        } else if (mat && mat.isWall) {
             window.TileWeaver.tools.selectTool('autotile');
         } else if (isCliff6x5) {
             if (state.currentTool !== 'cliff') {
@@ -635,29 +906,34 @@
 
         const btnAll = document.getElementById('btn-swatch-filter-all');
         const btnGround = document.getElementById('btn-swatch-filter-ground');
+        const btnFloor = document.getElementById('btn-swatch-filter-floor');
         const btnCliff = document.getElementById('btn-swatch-filter-cliff');
         const btnWall = document.getElementById('btn-swatch-filter-wall');
 
         if (btnAll) btnAll.className = (cat === 'all') ? activeClass : inactiveClass;
         if (btnGround) btnGround.className = (cat === 'ground') ? activeClass : inactiveClass;
+        if (btnFloor) btnFloor.className = (cat === 'floor') ? activeClass : inactiveClass;
         if (btnCliff) btnCliff.className = (cat === 'cliff') ? activeClass : inactiveClass;
         if (btnWall) btnWall.className = (cat === 'wall') ? activeClass : inactiveClass;
 
         // Update live counts
         const allMats = state.materials || [];
-        const groundCount = allMats.filter(m => !m.isCliff && !m.isWall).length;
+        const groundCount = allMats.filter(m => !m.isCliff && !m.isWall && !m.isSurface).length;
+        const floorCount = allMats.filter(m => !!m.isSurface).length;
         const cliffCount = allMats.filter(m => !!m.isCliff).length;
         const wallCount = allMats.filter(m => !!m.isWall).length;
 
         const elTotal = document.getElementById('swatch-total-count-badge');
         const elAll = document.getElementById('count-swatch-filter-all');
         const elGround = document.getElementById('count-swatch-filter-ground');
+        const elFloor = document.getElementById('count-swatch-filter-floor');
         const elCliff = document.getElementById('count-swatch-filter-cliff');
         const elWall = document.getElementById('count-swatch-filter-wall');
 
         if (elTotal) elTotal.textContent = allMats.length;
         if (elAll) elAll.textContent = `(${allMats.length})`;
         if (elGround) elGround.textContent = `(${groundCount})`;
+        if (elFloor) elFloor.textContent = `(${floorCount})`;
         if (elCliff) elCliff.textContent = `(${cliffCount})`;
         if (elWall) elWall.textContent = `(${wallCount})`;
     }
@@ -688,7 +964,11 @@
             primaryAT = state.autotiles.find(a => a.id === mat.autotileIds[0]);
             if (primaryAT && primaryAT.mapping) {
                 thumbTsId = primaryAT.tilesetId || thumbTsId;
-                if (primaryAT.isWall || primaryAT.mode === '16tile' || primaryAT.mode === 'wall_9x3' || primaryAT.mode === 'wall') {
+                if (primaryAT.isWallpaper || primaryAT.mode === 'wallpaper') {
+                    const raw = primaryAT.mapping['top_c'] || primaryAT.mapping['mid_c'] || primaryAT.mapping['bot_c'] || Object.values(primaryAT.mapping)[0];
+                    const t = Array.isArray(raw) ? raw[0] : raw;
+                    if (t) { thumbTx = t.tx; thumbTy = t.ty; }
+                } else if (primaryAT.isWall || primaryAT.mode === '16tile' || primaryAT.mode === 'wall_9x3' || primaryAT.mode === 'wall') {
                     const raw = primaryAT.mapping['post'] || primaryAT.mapping['solid'] || primaryAT.mapping['pipeH'] || primaryAT.mapping['cross'] || Object.values(primaryAT.mapping)[0];
                     const t = Array.isArray(raw) ? raw[0] : raw;
                     if (t) { thumbTx = t.tx; thumbTy = t.ty; }
@@ -873,6 +1153,62 @@
         const spacing = ts.spacing || 0;
         const step = state.TILE_SIZE + spacing;
 
+        // --- 0. 2.5D WALLPAPER FACADE 2-TILE COMPOSITE (Crown Molding + Wainscot/Baseboard) ---
+        if ((mat.isWallpaper || (primaryAT && (primaryAT.isWallpaper || primaryAT.mode === 'wallpaper'))) && primaryAT && primaryAT.mapping) {
+            const m = primaryAT.mapping;
+            const crownRaw = m['top_c'] || m['h1_c'] || m['mid_c'] || { tx: thumbTx, ty: thumbTy };
+            const baseRaw = m['bot_c'] || m['mid_c'] || m['h1_c'] || { tx: thumbTx, ty: thumbTy };
+            const crownTile = Array.isArray(crownRaw) ? crownRaw[0] : crownRaw;
+            const baseTile = Array.isArray(baseRaw) ? baseRaw[0] : baseRaw;
+            const halfH = Math.floor(height / 2);
+            const halfTile = Math.floor(state.TILE_SIZE / 2);
+
+            if (crownTile) {
+                const cSx = margin + crownTile.tx * step;
+                const cSy = margin + crownTile.ty * step;
+                ctx.drawImage(ts.image, cSx, cSy, state.TILE_SIZE, halfTile, 0, 0, width, halfH);
+            }
+            if (baseTile) {
+                const bSx = margin + baseTile.tx * step;
+                const bSy = margin + baseTile.ty * step + halfTile;
+                ctx.drawImage(ts.image, bSx, bSy, state.TILE_SIZE, state.TILE_SIZE - halfTile, 0, halfH, width, height - halfH);
+            }
+            ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+            ctx.fillRect(0, halfH - 1, width, 1);
+            return;
+        }
+
+        // --- 0B. FLOOR / SURFACE VARIATION SWATCH 2x2 MOSAIC ---
+        if (mat.isSurface) {
+            const vars = Array.isArray(mat.variations) && mat.variations.length > 0
+                ? mat.variations
+                : [{ tx: thumbTx, ty: thumbTy }];
+            if (vars.length >= 2) {
+                const halfW = Math.floor(width / 2);
+                const halfH = Math.floor(height / 2);
+                const quads = [
+                    { v: vars[0], dx: 0, dy: 0, dw: halfW, dh: halfH },
+                    { v: vars[1 % vars.length], dx: halfW, dy: 0, dw: width - halfW, dh: halfH },
+                    { v: vars[2 % vars.length], dx: 0, dy: halfH, dw: halfW, dh: height - halfH },
+                    { v: vars[(vars.length >= 4 ? 3 : 0)], dx: halfW, dy: halfH, dw: width - halfW, dh: height - halfH }
+                ];
+                for (let qi = 0; qi < 4; qi++) {
+                    const q = quads[qi];
+                    const qSx = margin + (q.v.tx || 0) * step;
+                    const qSy = margin + (q.v.ty || 0) * step;
+                    ctx.drawImage(ts.image, qSx, qSy, state.TILE_SIZE, state.TILE_SIZE, q.dx, q.dy, q.dw, q.dh);
+                }
+                ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+                ctx.fillRect(halfW, 0, 1, height);
+                ctx.fillRect(0, halfH, width, 1);
+            } else {
+                const fSx = margin + (vars[0].tx || 0) * step;
+                const fSy = margin + (vars[0].ty || 0) * step;
+                ctx.drawImage(ts.image, fSx, fSy, state.TILE_SIZE, state.TILE_SIZE, 0, 0, width, height);
+            }
+            return;
+        }
+
         // --- 1. WALL MATERIAL COMPOSITE ---
         if (mat.isWall && primaryAT && primaryAT.mapping) {
             const m = primaryAT.mapping;
@@ -1050,8 +1386,8 @@
         }
 
         // Ground Material Priority Reordering
-        if (!srcMat.isCliff && !srcMat.isWall && !tgtMat.isCliff && !tgtMat.isWall) {
-            const groundMats = state.materials.filter(m => !m.isCliff && !m.isWall).sort((a, b) => (b.priority || 0) - (a.priority || 0));
+        if (!srcMat.isCliff && !srcMat.isWall && !srcMat.isSurface && !tgtMat.isCliff && !tgtMat.isWall && !tgtMat.isSurface) {
+            const groundMats = state.materials.filter(m => !m.isCliff && !m.isWall && !m.isSurface).sort((a, b) => (b.priority || 0) - (a.priority || 0));
             const srcIdx = groundMats.findIndex(m => m.id === sourceMatId);
             if (srcIdx === -1) return;
 
@@ -1202,10 +1538,10 @@
             const slotEl = document.createElement('div');
             let activeClass = '';
             if (isActive) {
-                activeClass = mat.isWall ? 'active-wall' : (mat.isCliff ? 'active-cliff' : 'active-ground');
+                activeClass = mat.isWallpaper ? 'active-wallpaper' : (mat.isWall ? 'active-wall' : ((mat.isCliff || mat.isSurface) ? 'active-cliff' : 'active-ground'));
             }
             slotEl.className = `ribbon-slot ${activeClass}`;
-            slotEl.title = `[${idx + 1}] ${mat.name} (${mat.isWall ? 'Wall' : (mat.isCliff ? 'Cliff' : 'Ground')}) - Click or press '${idx + 1}'`;
+            slotEl.title = `[${idx + 1}] ${mat.name} (${mat.isSurface ? 'Floor' : (mat.isWallpaper ? 'Facade' : (mat.isWall ? 'Wall' : (mat.isCliff ? 'Cliff' : 'Ground')))}) - Click or press '${idx + 1}'`;
 
             // Hotkey Badge [1]
             const hotkeyBadge = document.createElement('span');
@@ -1253,7 +1589,7 @@
         const card = document.createElement('div');
         let activeClass = '';
         if (isActive) {
-            activeClass = mat.isWall ? 'active-wall' : (mat.isCliff ? 'active-cliff' : 'active-ground');
+            activeClass = mat.isWallpaper ? 'active-wallpaper' : (mat.isWall ? 'active-wall' : ((mat.isCliff || mat.isSurface) ? 'active-cliff' : 'active-ground'));
         }
         card.className = `swatch-card-v2 group ${activeClass}`;
 
@@ -1278,7 +1614,31 @@
         const aiPillHTML = (showEco && mat.aiMaterial)
             ? `<span class="px-1 py-0.5 rounded bg-emerald-950/90 text-emerald-300 font-bold border border-emerald-500/40 text-[9px]" title="NPC AI Material: ${escapeHtml(mat.aiMaterial)}">AI:${escapeHtml(mat.aiMaterial)}</span>`
             : '';
-        if (mat.isWall) {
+        if (mat.isSurface) {
+            const varCount = Array.isArray(mat.variations) && mat.variations.length > 0 ? mat.variations.length : 1;
+            const phaseLabel = mat.patternMode === 'checkerboard'
+                ? '· Checker'
+                : (mat.patternMode === 'running_bond' ? '· Stagger' : '');
+            badgeHTML = `
+                <div class="flex items-center gap-1 text-[9px] text-slate-400 font-mono flex-wrap leading-none">
+                    <span class="px-1 py-0.5 rounded bg-amber-950 text-amber-300 font-bold border border-amber-500/40 flex items-center gap-0.5 text-[9px]">
+                        <i class="ph ph-squares-four text-[9px]"></i> Floor · ${varCount} ${varCount === 1 ? 'Tile' : 'Vars'}
+                    </span>
+                    <span class="text-amber-400/90 font-mono text-[9px]">[P/B/R]${phaseLabel}</span>
+                    ${aiPillHTML}
+                </div>
+            `;
+        } else if (mat.isWallpaper) {
+            badgeHTML = `
+                <div class="flex items-center gap-1 text-[9px] text-slate-400 font-mono flex-wrap leading-none">
+                    <span class="px-1 py-0.5 rounded bg-purple-950 text-purple-300 font-bold border border-purple-500/40 flex items-center gap-0.5 text-[9px]">
+                        <i class="ph ph-paint-roller text-[9px]"></i> Facade
+                    </span>
+                    <span class="text-purple-400/90 font-mono text-[9px]">[W] Tool</span>
+                    ${aiPillHTML}
+                </div>
+            `;
+        } else if (mat.isWall) {
             badgeHTML = `
                 <div class="flex items-center gap-1 text-[9px] text-slate-400 font-mono flex-wrap leading-none">
                     <span class="px-1 py-0.5 rounded bg-blue-950 text-blue-300 font-bold border border-blue-500/30 flex items-center gap-0.5 text-[9px]">
@@ -1333,15 +1693,27 @@
 
         const editWizBtn = document.createElement('button');
         editWizBtn.type = 'button';
-        editWizBtn.title = `Edit '${mat.name}' Transitions in Terrain Wizard`;
-        editWizBtn.className = "swatch-hover-action p-0.5 rounded bg-slate-800 hover:bg-teal-900/80 text-teal-300 hover:text-white border border-slate-700 hover:border-teal-500 transition-all text-[11px] shrink-0";
-        editWizBtn.innerHTML = `<i class="ph ph-magic-wand"></i>`;
-        editWizBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            if (window.TileWeaver.autotileWizard && typeof window.TileWeaver.autotileWizard.openTerrainWizardForMaterial === 'function') {
-                window.TileWeaver.autotileWizard.openTerrainWizardForMaterial(mat.id);
-            }
-        });
+        if (mat.isSurface) {
+            editWizBtn.title = `Tune '${mat.name}' Variations, Anti-Clumping & Pattern Rules`;
+            editWizBtn.className = "swatch-hover-action p-0.5 rounded bg-slate-800 hover:bg-amber-900/80 text-amber-300 hover:text-white border border-slate-700 hover:border-amber-500 transition-all text-[11px] shrink-0";
+            editWizBtn.innerHTML = `<i class="ph ph-sliders"></i>`;
+            editWizBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                if (window.TileWeaver.materialProperties && typeof window.TileWeaver.materialProperties.openMaterialPropertiesModal === 'function') {
+                    window.TileWeaver.materialProperties.openMaterialPropertiesModal(mat.id);
+                }
+            });
+        } else {
+            editWizBtn.title = `Edit '${mat.name}' Transitions in Terrain Wizard`;
+            editWizBtn.className = "swatch-hover-action p-0.5 rounded bg-slate-800 hover:bg-teal-900/80 text-teal-300 hover:text-white border border-slate-700 hover:border-teal-500 transition-all text-[11px] shrink-0";
+            editWizBtn.innerHTML = `<i class="ph ph-magic-wand"></i>`;
+            editWizBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                if (window.TileWeaver.autotileWizard && typeof window.TileWeaver.autotileWizard.openTerrainWizardForMaterial === 'function') {
+                    window.TileWeaver.autotileWizard.openTerrainWizardForMaterial(mat.id);
+                }
+            });
+        }
 
         const actionBtn = document.createElement('button');
         actionBtn.type = 'button';
@@ -1387,7 +1759,7 @@
         const row = document.createElement('div');
         let activeClass = '';
         if (isActive) {
-            activeClass = mat.isWall ? 'active-wall' : (mat.isCliff ? 'active-cliff' : 'active-ground');
+            activeClass = mat.isWallpaper ? 'active-wallpaper' : (mat.isWall ? 'active-wall' : (mat.isCliff ? 'active-cliff' : 'active-ground'));
         }
         row.className = `swatch-card-compact group ${activeClass}`;
 
@@ -1451,7 +1823,7 @@
         const chip = document.createElement('div');
         let activeClass = '';
         if (isActive) {
-            activeClass = mat.isWall ? 'active-wall' : (mat.isCliff ? 'active-cliff' : 'active-ground');
+            activeClass = mat.isWallpaper ? 'active-wallpaper' : (mat.isWall ? 'active-wall' : (mat.isCliff ? 'active-cliff' : 'active-ground'));
         }
         chip.className = `swatch-chip group ${activeClass}`;
         chip.title = `${mat.name} (Priority ${mat.priority || 0})`;
@@ -1552,16 +1924,19 @@
             const aiMatch = (mat.aiMaterial || '').toLowerCase().includes(searchQuery);
             const ts = state.tilesets.find(t => t.id === mat.tilesetId);
             const tsMatch = ts && ts.name ? ts.name.toLowerCase().includes(searchQuery) : false;
-            const typeMatch = (mat.isWall && 'wall fence'.includes(searchQuery)) ||
+            const typeMatch = (mat.isSurface && 'floor floors surface indoor wood plank stone checker variation'.includes(searchQuery)) ||
+                              (mat.isWallpaper && 'wallpaper facade interior 2.5d wall'.includes(searchQuery)) ||
+                              (mat.isWall && 'wall fence'.includes(searchQuery)) ||
                               (mat.isCliff && 'cliff mountain 3d'.includes(searchQuery)) ||
-                              (!mat.isWall && !mat.isCliff && 'ground terrain dualgrid'.includes(searchQuery));
+                              (!mat.isWall && !mat.isCliff && !mat.isSurface && 'ground terrain dualgrid'.includes(searchQuery));
             return nameMatch || idMatch || aiMatch || tsMatch || typeMatch;
         });
 
-        // Apply Category Tab Filter ('all' | 'ground' | 'cliff' | 'wall')
+        // Apply Category Tab Filter ('all' | 'ground' | 'floor' | 'cliff' | 'wall')
         const catFilter = state.materialCategoryFilter || 'all';
         const filteredMaterials = matchingMaterials.filter(mat => {
-            if (catFilter === 'ground') return !mat.isCliff && !mat.isWall;
+            if (catFilter === 'ground') return !mat.isCliff && !mat.isWall && !mat.isSurface;
+            if (catFilter === 'floor') return !!mat.isSurface;
             if (catFilter === 'cliff') return !!mat.isCliff;
             if (catFilter === 'wall') return !!mat.isWall;
             return true;
@@ -1584,12 +1959,14 @@
             return;
         }
 
-        // Group into 3 Categories
-        const groundMats = filteredMaterials.filter(m => !m.isCliff && !m.isWall).sort((a, b) => (b.priority || 0) - (a.priority || 0));
+        // Group into 4 Categories (Ground, Floors & Surfaces, Cliffs, Walls)
+        const groundMats = filteredMaterials.filter(m => !m.isCliff && !m.isWall && !m.isSurface).sort((a, b) => (b.priority || 0) - (a.priority || 0));
+        const floorMats = filteredMaterials.filter(m => !!m.isSurface);
         const cliffMats = filteredMaterials.filter(m => !!m.isCliff);
         const wallMats = filteredMaterials.filter(m => !!m.isWall);
 
-        state.swatchAccordionState = state.swatchAccordionState || { ground: true, cliff: true, wall: true };
+        state.swatchAccordionState = state.swatchAccordionState || { ground: true, floor: true, cliff: true, wall: true };
+        if (state.swatchAccordionState.floor === undefined) state.swatchAccordionState.floor = true;
         const mode = state.swatchDensityMode || 'rich';
 
         // DocumentFragment for batched DOM attachment if supported in runtime/environment
@@ -1648,6 +2025,12 @@
             if (groundSection) container.appendChild(groundSection);
         }
 
+        // Render Floors & Surfaces Group (Only shown when floor swatches exist or 'floor' filter is explicitly active)
+        if ((catFilter === 'all' && floorMats.length > 0) || catFilter === 'floor') {
+            const floorSection = createAccordionSection('floor', 'ph ph-squares-four', '🪵 Floors & Surfaces', floorMats.length, floorMats, 'text-amber-300');
+            if (floorSection) container.appendChild(floorSection);
+        }
+
         // Render Cliff Group
         if (catFilter === 'all' || catFilter === 'cliff') {
             const cliffSection = createAccordionSection('cliff', 'ph ph-mountains', 'Cliffside Elevations', cliffMats.length, cliffMats, 'text-amber-400');
@@ -1676,10 +2059,20 @@
 
         const nameEl = document.getElementById('swatch-ctx-name');
         const typeEl = document.getElementById('swatch-ctx-type');
+        const editWizItem = document.getElementById('btn-ctx-edit-wizard');
         if (nameEl) nameEl.textContent = mat.name;
         if (typeEl) {
-            typeEl.textContent = mat.isWall ? '16-Tile Wall' : (mat.isCliff ? '3D Cliff' : `Ground (Pri ${mat.priority || 0})`);
-            typeEl.className = mat.isWall ? 'text-blue-400 font-mono text-[9px]' : (mat.isCliff ? 'text-amber-400 font-mono text-[9px]' : 'text-teal-400 font-mono text-[9px]');
+            const varCount = Array.isArray(mat.variations) && mat.variations.length > 0 ? mat.variations.length : 1;
+            typeEl.textContent = mat.isSurface
+                ? `Floor (${varCount} ${varCount === 1 ? 'Tile' : 'Vars'})`
+                : (mat.isWallpaper ? '2.5D Facade' : (mat.isWall ? '16-Tile Wall' : (mat.isCliff ? '3D Cliff' : `Ground (Pri ${mat.priority || 0})`)));
+            typeEl.className = mat.isSurface
+                ? 'text-amber-300 font-mono text-[9px]'
+                : (mat.isWallpaper ? 'text-purple-400 font-mono text-[9px]' : (mat.isWall ? 'text-blue-400 font-mono text-[9px]' : (mat.isCliff ? 'text-amber-400 font-mono text-[9px]' : 'text-teal-400 font-mono text-[9px]')));
+        }
+        if (editWizItem && editWizItem.classList) {
+            if (mat.isSurface) editWizItem.classList.add('hidden');
+            else editWizItem.classList.remove('hidden');
         }
 
         // Update Pin/Unpin Label in Context Menu
@@ -1726,11 +2119,24 @@
         const colorInput = document.getElementById('quick-mat-color');
         const priInput = document.getElementById('quick-mat-priority');
         const aiSelect = document.getElementById('quick-mat-ai-material');
+        const bushChk = document.getElementById('quick-mat-chk-bush');
+        const bushDepthInput = document.getElementById('quick-mat-bush-depth');
 
         if (nameInput) nameInput.value = mat.name || '';
         if (colorInput) colorInput.value = mat.color || '#22c55e';
         if (priInput) priInput.value = mat.priority || 0;
         if (aiSelect) aiSelect.value = mat.aiMaterial || '';
+        const maxQuickDepth = Math.max(63, resolveMaxDepthForMaterial(mat, state.TILE_SIZE || 32));
+        const defaultDepth = Math.max(1, Math.min(63, Math.round((state.TILE_SIZE || 32) * 0.375)));
+        if (bushChk) {
+            bushChk.checked = typeof mat.isBush === 'boolean'
+                ? mat.isBush
+                : (mat.aiMaterial === 'tall_grass' || mat.aiMaterial === 'bush');
+        }
+        if (bushDepthInput) {
+            bushDepthInput.max = String(maxQuickDepth);
+            bushDepthInput.value = String(mat.bushDepthPx || defaultDepth);
+        }
 
         if (drawer) drawer.classList.remove('hidden');
     }
@@ -1763,6 +2169,8 @@
         const colorInput = document.getElementById('quick-mat-color');
         const priInput = document.getElementById('quick-mat-priority');
         const aiSelect = document.getElementById('quick-mat-ai-material');
+        const bushChk = document.getElementById('quick-mat-chk-bush');
+        const bushDepthInput = document.getElementById('quick-mat-bush-depth');
 
         const newName = (nameInput ? nameInput.value : '').trim();
         const newColor = colorInput ? colorInput.value : mat.color;
@@ -1776,12 +2184,23 @@
         if (newName && newName !== mat.name) {
             const oldName = mat.name;
             mat.name = newName;
-            // Update autotile material names if linked
+            // Update autotile material names if linked (scoped strictly to `mat.autotileIds` for standalone Wallpaper facades!)
             if (state.autotiles) {
-                state.autotiles.forEach(at => {
-                    if (at.mat1Name && at.mat1Name.toLowerCase() === oldName.toLowerCase()) at.mat1Name = newName;
-                    if (at.mat2Name && at.mat2Name.toLowerCase() === oldName.toLowerCase()) at.mat2Name = newName;
-                });
+                if (mat.isWallpaper) {
+                    const wpIdSet = new Set(Array.isArray(mat.autotileIds) ? mat.autotileIds : []);
+                    state.autotiles.forEach(at => {
+                        if (at && wpIdSet.has(at.id)) {
+                            at.name = newName;
+                            at.mat1Name = newName;
+                        }
+                    });
+                } else {
+                    state.autotiles.forEach(at => {
+                        if (!at || at.isWallpaper || at.mode === 'wallpaper') return;
+                        if (at.mat1Name && at.mat1Name.toLowerCase() === oldName.toLowerCase()) at.mat1Name = newName;
+                        if (at.mat2Name && at.mat2Name.toLowerCase() === oldName.toLowerCase()) at.mat2Name = newName;
+                    });
+                }
             }
         }
 
@@ -1789,14 +2208,38 @@
         mat.priority = newPri;
         if (aiSelect) {
             mat.aiMaterial = aiSelect.value || '';
-            syncMaterialAnchorTileAiProperty(mat);
+            if (mat.isWallpaper && Array.isArray(mat.autotileIds) && window.TileWeaver.wallpaperFacade) {
+                mat.autotileIds.forEach(atId => {
+                    const at = (state.autotiles || []).find(a => a && a.id === atId);
+                    if (at) {
+                        at.aiMaterial = mat.aiMaterial;
+                        window.TileWeaver.wallpaperFacade.stampWallpaperAutotileProperties(at);
+                    }
+                });
+            } else {
+                syncMaterialAnchorTileAiProperty(mat);
+            }
             if (mat.aiMaterial && window.TileWeaver.dom && typeof window.TileWeaver.dom.autoDetectEcologicalProfile === 'function') {
                 window.TileWeaver.dom.autoDetectEcologicalProfile();
             }
         }
 
+        if (bushChk && !mat.isCliff && !mat.isWall && !mat.isWallpaper) {
+            const maxQuickDepth = Math.max(63, resolveMaxDepthForMaterial(mat, state.TILE_SIZE || 32));
+            const defaultDepth = Math.max(1, Math.min(63, Math.round((state.TILE_SIZE || 32) * 0.375)));
+            const parsedDepth = (bushDepthInput && bushDepthInput.value !== '') ? parseInt(bushDepthInput.value, 10) : NaN;
+            mat.isBush = Boolean(bushChk.checked);
+            if (mat.isBush) {
+                mat.bushDepthPx = Math.max(1, Math.min(maxQuickDepth, !Number.isNaN(parsedDepth) ? parsedDepth : (mat.bushDepthPx || defaultDepth)));
+            } else {
+                delete mat.bushDepthPx;
+            }
+            syncMaterialAnchorTileAiProperty(mat);
+        }
+
         state.terrainVerticesRevision = (state.terrainVerticesRevision || 0) + 1;
         state.structureRevision = (state.structureRevision || 0) + 1;
+        state.highGrassRevision = (state.highGrassRevision || 0) + 1;
 
         closeQuickPropertiesDrawer();
         renderTerrainSwatchesUI();
@@ -1833,41 +2276,73 @@
         const cloneMat = {
             id: cloneId,
             name: cloneName,
-            color: mat.color || '#22c55e',
+            color: mat.color || (mat.isSurface ? '#d97706' : '#22c55e'),
             priority: (mat.priority || 0) + 1,
             vertexVal: nextVertexVal,
             tilesetId: mat.tilesetId,
             tx: mat.tx || 0,
             ty: mat.ty || 0,
             aiMaterial: mat.aiMaterial || '',
+            isBush: typeof mat.isBush === 'boolean' ? mat.isBush : undefined,
+            bushDepthPx: typeof mat.bushDepthPx === 'number' ? mat.bushDepthPx : undefined,
+            ...cloneScatterProps(mat),
             isCliff: !!mat.isCliff,
             isWall: !!mat.isWall,
-            isStandalone: true,
+            isWallpaper: !!mat.isWallpaper,
+            isSurface: !!mat.isSurface,
+            isStandalone: !mat.isSurface,
             autotileIds: []
         };
 
-        // Clone underlying autotile if standalone
-        if (mat.autotileIds && mat.autotileIds.length > 0) {
+        if (mat.isSurface) {
+            cloneMat.type = 'surface';
+            cloneMat.tags = Array.isArray(mat.tags) ? mat.tags.slice() : ['floor'];
+            cloneMat.distributionMode = mat.distributionMode || 'uniform';
+            cloneMat.patternMode = mat.patternMode || 'free';
+            cloneMat.avoidAdjacentDuplicates = mat.avoidAdjacentDuplicates !== false;
+            cloneMat.allowFlipH = Boolean(mat.allowFlipH);
+            cloneMat.allowFlipV = Boolean(mat.allowFlipV);
+            cloneMat.allowRotate90 = Boolean(mat.allowRotate90);
+            cloneMat.variations = Array.isArray(mat.variations)
+                ? JSON.parse(JSON.stringify(mat.variations))
+                : [{ tx: mat.tx || 0, ty: mat.ty || 0, rate: 100, weight: 100, locked: false, isBase: true, phaseGroup: 'A' }];
+        }
+
+        // Clone underlying autotile if standalone non-surface material
+        if (!mat.isSurface && mat.autotileIds && mat.autotileIds.length > 0) {
             const originalAT = state.autotiles.find(a => a.id === mat.autotileIds[0]);
             if (originalAT) {
+                const cloneAtId = (window.TileWeaver.stateModule && typeof window.TileWeaver.stateModule.generateUniqueAutotileId === 'function')
+                    ? window.TileWeaver.stateModule.generateUniqueAutotileId()
+                    : ('at_' + (state.autotileCounter ? (state.autotileCounter++) : Date.now()));
                 const cloneAT = {
-                    id: 'at_' + Date.now(),
-                    name: `${cloneName} Autotile`,
+                    id: cloneAtId,
+                    name: mat.isWallpaper ? cloneName : `${cloneName} Autotile`,
                     mode: originalAT.mode,
                     tilesetId: originalAT.tilesetId,
                     mat1Name: cloneName,
                     mat2Name: originalAT.mat2Name,
+                    aiMaterial: originalAT.aiMaterial || mat.aiMaterial || '',
                     isWall: !!originalAT.isWall,
+                    isWallpaper: !!originalAT.isWallpaper,
                     isCliff: !!originalAT.isCliff,
                     mapping: JSON.parse(JSON.stringify(originalAT.mapping || {}))
                 };
                 state.autotiles.push(cloneAT);
                 cloneMat.autotileIds.push(cloneAT.id);
+                if (cloneAT.isWallpaper) {
+                    cloneMat.id = `wall_${cloneAT.id}`;
+                    if (window.TileWeaver.wallpaperFacade && typeof window.TileWeaver.wallpaperFacade.stampWallpaperAutotileProperties === 'function') {
+                        window.TileWeaver.wallpaperFacade.stampWallpaperAutotileProperties(cloneAT);
+                    }
+                }
             }
         }
 
         state.materials.push(cloneMat);
+        syncMaterialAnchorTileAiProperty(cloneMat);
         state.structureRevision = (state.structureRevision || 0) + 1;
+        state.highGrassRevision = (state.highGrassRevision || 0) + 1;
         renderTerrainSwatchesUI();
         renderSwatchRibbonHUD();
         selectMaterialSwatch(cloneMat.id);
@@ -1905,12 +2380,18 @@
         if (nameEl) nameEl.textContent = mat.name;
         if (colorDot) colorDot.style.backgroundColor = mat.color || '#22c55e';
         if (badgeEl) {
+            const isSurf = !!mat.isSurface;
+            const isWp = !!mat.isWallpaper;
             const isCliff = !!mat.isCliff;
             const isWall = !!mat.isWall;
-            badgeEl.textContent = isWall ? 'Wall' : (isCliff ? 'Cliff' : 'Ground');
-            badgeEl.className = isWall ? 'text-[9px] px-1.5 py-0.2 rounded bg-blue-950 text-blue-300 font-mono border border-blue-700' :
-                (isCliff ? 'text-[9px] px-1.5 py-0.2 rounded bg-amber-950 text-amber-300 font-mono border border-amber-700' :
-                'text-[9px] px-1.5 py-0.2 rounded bg-teal-950 text-teal-300 font-mono border border-teal-700');
+            badgeEl.textContent = isSurf ? 'Floor' : (isWp ? 'Facade' : (isWall ? 'Wall' : (isCliff ? 'Cliff' : 'Ground')));
+            badgeEl.className = isSurf
+                ? 'text-[9px] px-1.5 py-0.2 rounded bg-amber-950 text-amber-300 font-mono border border-amber-700'
+                : (isWp
+                    ? 'text-[9px] px-1.5 py-0.2 rounded bg-purple-950 text-purple-300 font-mono border border-purple-700'
+                    : (isWall ? 'text-[9px] px-1.5 py-0.2 rounded bg-blue-950 text-blue-300 font-mono border border-blue-700' :
+                        (isCliff ? 'text-[9px] px-1.5 py-0.2 rounded bg-amber-950 text-amber-300 font-mono border border-amber-700' :
+                        'text-[9px] px-1.5 py-0.2 rounded bg-teal-950 text-teal-300 font-mono border border-teal-700')));
         }
 
         // Draw preview thumbnail
@@ -1926,18 +2407,52 @@
 
         // Dependency Telemetry Analysis
         const matNameLower = mat.name.toLowerCase();
-        const linkedAutotiles = (state.autotiles || []).filter(at => {
-            const m1Match = at.mat1Name && at.mat1Name.toLowerCase() === matNameLower;
-            const m2Match = at.mat2Name && at.mat2Name.toLowerCase() === matNameLower;
-            return m1Match || m2Match;
-        });
+        const matAtSet = new Set(Array.isArray(mat.autotileIds) ? mat.autotileIds : []);
+        const linkedAutotiles = mat.isWallpaper
+            ? (state.autotiles || []).filter(at => at && matAtSet.has(at.id))
+            : (state.autotiles || []).filter(at => {
+                if (!at || at.isWallpaper) return false;
+                const m1Match = at.mat1Name && at.mat1Name.toLowerCase() === matNameLower;
+                const m2Match = at.mat2Name && at.mat2Name.toLowerCase() === matNameLower;
+                return m1Match || m2Match;
+            });
 
         let paintedVertexCount = 0;
+        let paintedWallpaperCount = 0;
+        let paintedSurfaceCellsCount = 0;
         let affectedLayersCount = 0;
         const targetVal = mat.vertexVal;
 
         (state.mapLayers || []).forEach(layer => {
-            if (layer && layer.terrainVertices && Array.isArray(layer.terrainVertices)) {
+            if (!layer) return;
+            if (mat.isSurface) {
+                let layerSurfHits = 0;
+                if (Array.isArray(layer.data)) {
+                    for (let r = 0; r < layer.data.length; r++) {
+                        const rowArr = layer.data[r];
+                        if (!Array.isArray(rowArr)) continue;
+                        for (let c = 0; c < rowArr.length; c++) {
+                            if (rowArr[c] && rowArr[c].surfaceMaterialId === mat.id) layerSurfHits++;
+                        }
+                    }
+                }
+                if (layerSurfHits > 0) {
+                    paintedSurfaceCellsCount += layerSurfHits;
+                    affectedLayersCount++;
+                }
+            } else if (mat.isWallpaper) {
+                let layerWpHits = 0;
+                if (Array.isArray(layer.wallpapers)) {
+                    for (let i = 0; i < layer.wallpapers.length; i++) {
+                        const wp = layer.wallpapers[i];
+                        if (wp && matAtSet.has(wp.autotileId)) layerWpHits++;
+                    }
+                }
+                if (layerWpHits > 0) {
+                    paintedWallpaperCount += layerWpHits;
+                    affectedLayersCount++;
+                }
+            } else if (layer.terrainVertices && Array.isArray(layer.terrainVertices)) {
                 let layerHasVertex = false;
                 for (let r = 0; r < layer.terrainVertices.length; r++) {
                     const row = layer.terrainVertices[r];
@@ -1954,18 +2469,34 @@
         });
 
         if (summaryEl) {
-            summaryEl.innerHTML = `Linked to <strong class="text-white">${linkedAutotiles.length} autotile transition${linkedAutotiles.length === 1 ? '' : 's'}</strong> and painted on <strong class="text-white">${paintedVertexCount} map ${paintedVertexCount === 1 ? 'vertex' : 'vertices'}</strong> across ${affectedLayersCount} layer${affectedLayersCount === 1 ? '' : 's'}.`;
+            if (mat.isSurface) {
+                const varCount = Array.isArray(mat.variations) && mat.variations.length > 0 ? mat.variations.length : 1;
+                summaryEl.innerHTML = `Configured with <strong class="text-white">${varCount} tile variation${varCount === 1 ? '' : 's'}</strong> and painted across <strong class="text-white">${paintedSurfaceCellsCount} floor cell${paintedSurfaceCellsCount === 1 ? '' : 's'}</strong> on ${affectedLayersCount} layer${affectedLayersCount === 1 ? '' : 's'}.`;
+            } else if (mat.isWallpaper) {
+                summaryEl.innerHTML = `Linked to <strong class="text-white">${linkedAutotiles.length} wallpaper facade${linkedAutotiles.length === 1 ? '' : 's'}</strong> and painted across <strong class="text-white">${paintedWallpaperCount} wall column${paintedWallpaperCount === 1 ? '' : 's'}</strong> on ${affectedLayersCount} layer${affectedLayersCount === 1 ? '' : 's'}.`;
+            } else {
+                summaryEl.innerHTML = `Linked to <strong class="text-white">${linkedAutotiles.length} autotile transition${linkedAutotiles.length === 1 ? '' : 's'}</strong> and painted on <strong class="text-white">${paintedVertexCount} map ${paintedVertexCount === 1 ? 'vertex' : 'vertices'}</strong> across ${affectedLayersCount} layer${affectedLayersCount === 1 ? '' : 's'}.`;
+            }
         }
 
-        // Populate Replacement Materials Select (All materials except the deleted one)
+        // Populate Replacement Materials Select (preferring matching material category first!)
         const reassignSelect = document.getElementById('select-delete-replacement-material');
         if (reassignSelect) {
             reassignSelect.innerHTML = '';
-            const otherMaterials = state.materials.filter(m => m.id !== materialId);
+            const rawOthers = state.materials.filter(m => m.id !== materialId);
+            const otherMaterials = mat.isSurface
+                ? rawOthers.filter(m => m && m.isSurface).concat(rawOthers.filter(m => m && !m.isSurface))
+                : (mat.isWallpaper
+                    ? rawOthers.filter(m => m && m.isWallpaper).concat(rawOthers.filter(m => m && !m.isWallpaper))
+                    : rawOthers);
             otherMaterials.forEach(m => {
                 const opt = document.createElement('option');
                 opt.value = m.id;
-                opt.textContent = `${m.name} (Vertex: ${m.vertexVal}, Priority: ${m.priority})`;
+                opt.textContent = m.isSurface
+                    ? `${m.name} (Floor Swatch · ${(m.variations && m.variations.length) || 1} Vars)`
+                    : (m.isWallpaper
+                        ? `${m.name} (Wallpaper Facade)`
+                        : `${m.name} (Vertex: ${m.vertexVal}, Priority: ${m.priority})`);
                 reassignSelect.appendChild(opt);
             });
             if (otherMaterials.length > 0) {
@@ -2059,8 +2590,10 @@
         }
 
         // 1. Vertex Sweep across all map layers (accounting for contiguous vertexVal downward shift when row[c] > deletedVal!)
+        // Note: Floor Swatches (`mat.isSurface`) never paint `terrainVertices`, so we ONLY shift `row[c] > deletedVal` for them!
         let modifiedVerticesCount = 0;
-        const adjustedReplacementVal = (strategy === 'reassign' && replacementMat)
+        let modifiedSurfaceCellsCount = 0;
+        const adjustedReplacementVal = (strategy === 'reassign' && replacementMat && !mat.isSurface)
             ? (replacementVal > deletedVal ? replacementVal - 1 : replacementVal)
             : 0;
 
@@ -2070,7 +2603,7 @@
                     const row = layer.terrainVertices[r];
                     if (!row || !Array.isArray(row)) continue;
                     for (let c = 0; c < row.length; c++) {
-                        if (row[c] === deletedVal) {
+                        if (!mat.isSurface && row[c] === deletedVal) {
                             row[c] = adjustedReplacementVal;
                             modifiedVerticesCount++;
                         } else if (typeof row[c] === 'number' && row[c] > deletedVal) {
@@ -2081,15 +2614,109 @@
             }
         });
 
+        // 1B. Cell-Exact Floor Swatch Reassignment or Clearing across `layer.data`
+        if (mat.isSurface && Array.isArray(state.mapLayers)) {
+            const surfEng = window.TileWeaver.surfaceVariationEngine;
+            const compositor = window.TileWeaver.overlayCompositor;
+            state.surfaceStrokeSalt = ((state.surfaceStrokeSalt || 0) + 1) >>> 0;
+            const nextSalt = state.surfaceStrokeSalt;
+
+            state.mapLayers.forEach(layer => {
+                if (!layer || layer.type === 'objectgroup' || !Array.isArray(layer.data)) return;
+                const hits = [];
+                for (let r = 0; r < layer.data.length; r++) {
+                    const rowArr = layer.data[r];
+                    if (!Array.isArray(rowArr)) continue;
+                    for (let c = 0; c < rowArr.length; c++) {
+                        if (rowArr[c] && rowArr[c].surfaceMaterialId === materialId) {
+                            hits.push(c, r);
+                        }
+                    }
+                }
+                if (hits.length === 0) return;
+
+                if (strategy === 'reassign' && replacementMat && replacementMat.isSurface) {
+                    for (let i = 0; i < hits.length; i += 2) {
+                        const c = hits[i], r = hits[i + 1];
+                        layer.data[r][c] = Object.assign({}, layer.data[r][c], { tx: -9999, ty: -9999 });
+                    }
+                    for (let i = 0; i < hits.length; i += 2) {
+                        const c = hits[i], r = hits[i + 1];
+                        layer.data[r][c] = (surfEng && typeof surfEng.buildSurfaceCellForLayer === 'function')
+                            ? surfEng.buildSurfaceCellForLayer(layer, c, r, replacementMat, nextSalt)
+                            : { tx: replacementMat.tx || 0, ty: replacementMat.ty || 0, tilesetId: replacementMat.tilesetId, surfaceMaterialId: replacementMat.id };
+                        modifiedSurfaceCellsCount++;
+                    }
+                } else {
+                    for (let i = 0; i < hits.length; i += 2) {
+                        const c = hits[i], r = hits[i + 1];
+                        const remOvs = (compositor && typeof compositor.composeCellOverlays === 'function')
+                            ? compositor.composeCellOverlays(layer, c, r, null)
+                            : [];
+                        layer.data[r][c] = remOvs.length > 0 ? {
+                            tx: -1,
+                            ty: -1,
+                            isOverlayOnly: true,
+                            tilesetId: remOvs[0].tilesetId,
+                            autotileId: remOvs[0].autotileId,
+                            overlays: remOvs
+                        } : null;
+                        modifiedSurfaceCellsCount++;
+                    }
+                }
+            });
+        }
+
         // 2. Surgical Autotile Pruning (Only remove autotiles referencing this material; leave partner & independent transitions intact!)
+        const deletedAtIdSet = new Set(Array.isArray(mat.autotileIds) ? mat.autotileIds : []);
         const initialAutotileCount = (state.autotiles || []).length;
-        state.autotiles = (state.autotiles || []).filter(at => {
-            const m1Match = at.mat1Name && at.mat1Name.toLowerCase() === matNameLower;
-            const m2Match = at.mat2Name && at.mat2Name.toLowerCase() === matNameLower;
-            // Prune if this autotile is dependent on deleted material
-            return !(m1Match || m2Match);
-        });
+        if (!mat.isSurface) {
+            state.autotiles = (state.autotiles || []).filter(at => {
+                if (!at) return false;
+                if (mat.isWallpaper && deletedAtIdSet.has(at.id)) return false;
+                const m1Match = !mat.isWallpaper && at.mat1Name && at.mat1Name.toLowerCase() === matNameLower && !at.isWallpaper;
+                const m2Match = !mat.isWallpaper && at.mat2Name && at.mat2Name.toLowerCase() === matNameLower && !at.isWallpaper;
+                return !(m1Match || m2Match);
+            });
+        }
         const prunedAutotilesCount = initialAutotileCount - state.autotiles.length;
+
+        // 2B. Prune or reassign `layer.wallpapers` & `layer.wallPortals` referencing a deleted wallpaper autotile
+        if (mat.isWallpaper && deletedAtIdSet.size > 0 && Array.isArray(state.mapLayers)) {
+            const replacementWpAtId = (strategy === 'reassign' && replacementMat && replacementMat.isWallpaper && Array.isArray(replacementMat.autotileIds))
+                ? replacementMat.autotileIds[0]
+                : '';
+            state.mapLayers.forEach((layer, lIdx) => {
+                if (!layer || layer.type === 'objectgroup') return;
+                let touchedLayer = false;
+                if (Array.isArray(layer.wallpapers) && layer.wallpapers.length > 0) {
+                    if (replacementWpAtId) {
+                        layer.wallpapers.forEach(wp => {
+                            if (wp && deletedAtIdSet.has(wp.autotileId)) {
+                                wp.autotileId = replacementWpAtId;
+                                touchedLayer = true;
+                            }
+                        });
+                    } else {
+                        const prevLen = layer.wallpapers.length;
+                        layer.wallpapers = layer.wallpapers.filter(wp => wp && !deletedAtIdSet.has(wp.autotileId));
+                        if (layer.wallpapers.length !== prevLen) touchedLayer = true;
+                    }
+                }
+                if (Array.isArray(layer.wallPortals) && layer.wallPortals.length > 0) {
+                    layer.wallPortals.forEach(pt => {
+                        if (pt && deletedAtIdSet.has(pt.autotileId)) {
+                            pt.autotileId = replacementWpAtId;
+                            touchedLayer = true;
+                        }
+                    });
+                }
+                if (touchedLayer && window.TileWeaver.wallpaperFacade && typeof window.TileWeaver.wallpaperFacade.refreshLayerWallpaperCells === 'function') {
+                    window.TileWeaver.wallpaperFacade.refreshLayerWallpaperCells(layer, lIdx);
+                }
+            });
+            state.wallpapersRevision = (state.wallpapersRevision || 0) + 1;
+        }
 
         // 3. Remove from state.materials and compact contiguous vertexVal indices
         const matIdx = state.materials.findIndex(m => m.id === materialId);
@@ -2130,8 +2757,18 @@
             state.terrainStrokeValue = 0;
         }
 
+        if (state.activeSurfaceMaterialId === materialId) {
+            state.activeSurfaceMaterialId = (strategy === 'reassign' && replacementMat && replacementMat.isSurface)
+                ? replacementMat.id
+                : null;
+        }
+        if (window.TileWeaver.viewport && typeof window.TileWeaver.viewport.updateContextualHUD === 'function') {
+            window.TileWeaver.viewport.updateContextualHUD(state.currentTool);
+        }
+
         state.terrainVerticesRevision = (state.terrainVerticesRevision || 0) + 1;
         state.structureRevision = (state.structureRevision || 0) + 1;
+        state.highGrassRevision = (state.highGrassRevision || 0) + 1;
 
         renderTerrainSwatchesUI();
         renderSwatchRibbonHUD();
@@ -2146,7 +2783,13 @@
             }
         }
 
-        if (strategy === 'reassign' && replacementMat) {
+        if (mat.isSurface) {
+            if (strategy === 'reassign' && replacementMat && replacementMat.isSurface) {
+                showMessage(`Deleted Floor Swatch '${mat.name}'. Reassigned ${modifiedSurfaceCellsCount} floor cells to '${replacementMat.name}'.`, 'success');
+            } else {
+                showMessage(`Deleted Floor Swatch '${mat.name}'. Cleared ${modifiedSurfaceCellsCount} painted floor cells.`, 'info');
+            }
+        } else if (strategy === 'reassign' && replacementMat) {
             showMessage(`Deleted material '${mat.name}'. Reassigned ${modifiedVerticesCount} vertices to '${replacementMat.name}' and pruned ${prunedAutotilesCount} linked transitions.`, "success");
         } else {
             showMessage(`Deleted material '${mat.name}'. Cleared ${modifiedVerticesCount} vertices and pruned ${prunedAutotilesCount} linked transitions.`, "info");
@@ -2157,10 +2800,271 @@
         executeMaterialDeletion(materialId, strategy, replacementMatId);
     }
 
+    /** Active creation mode inside `#modal-new-material` ('surface' | 'ground') */
+    let newMaterialCreatorMode = 'surface';
+    /** Ordered array of `{ tx, ty }` tiles selected inside `#modal-new-material` */
+    let newMaterialSelectedTiles = [];
+    let isDraggingNewMatPicker = false;
+    let newMatDragStartCol = -1;
+    let newMatDragStartRow = -1;
+    let newMatHoverCol = -1;
+    let newMatHoverRow = -1;
+
     /**
-     * Opens the Standalone Material Creator Modal.
+     * Switches `#modal-new-material` between `'surface'` (Floor Variation Swatch) and `'ground'` (Dual-Grid Ground).
+     * @param {'surface' | 'ground'} mode
      */
-    function openNewMaterialModal() {
+    function setNewMaterialCreatorMode(mode) {
+        newMaterialCreatorMode = mode === 'ground' ? 'ground' : 'surface';
+        const isSurf = newMaterialCreatorMode === 'surface';
+
+        const titleEl = document.getElementById('new-mat-modal-title');
+        const btnSurf = document.getElementById('btn-new-mat-mode-surface');
+        const btnGround = document.getElementById('btn-new-mat-mode-ground');
+        const priGroup = document.getElementById('new-mat-priority-group');
+        const surfPanel = document.getElementById('new-mat-surface-variations-panel');
+        const confirmBtn = document.getElementById('btn-confirm-new-mat');
+        const nameInput = document.getElementById('new-mat-name');
+        const previewHelp = document.getElementById('new-mat-preview-help');
+
+        if (titleEl) {
+            titleEl.className = isSurf
+                ? 'text-sm font-bold text-amber-400 flex items-center gap-2'
+                : 'text-sm font-bold text-emerald-400 flex items-center gap-2';
+            titleEl.innerHTML = isSurf
+                ? '<i class="ph ph-squares-four text-lg"></i> Create Floor Variation Swatch'
+                : '<i class="ph ph-plus-circle text-lg"></i> Create Standalone Dual-Grid Material';
+        }
+        if (btnSurf) {
+            btnSurf.className = isSurf
+                ? 'text-left p-2.5 rounded-lg border-2 border-amber-500 bg-amber-950/30 transition-all flex flex-col gap-0.5 shadow-sm'
+                : 'text-left p-2.5 rounded-lg border border-slate-700 bg-slate-950 hover:border-slate-600 transition-all flex flex-col gap-0.5';
+        }
+        if (btnGround) {
+            btnGround.className = !isSurf
+                ? 'text-left p-2.5 rounded-lg border-2 border-emerald-500 bg-emerald-950/30 transition-all flex flex-col gap-0.5 shadow-sm'
+                : 'text-left p-2.5 rounded-lg border border-slate-700 bg-slate-950 hover:border-slate-600 transition-all flex flex-col gap-0.5';
+        }
+        if (priGroup && priGroup.classList) {
+            if (isSurf) priGroup.classList.add('hidden');
+            else priGroup.classList.remove('hidden');
+        }
+        if (surfPanel && surfPanel.classList) {
+            if (isSurf) surfPanel.classList.remove('hidden');
+            else surfPanel.classList.add('hidden');
+        }
+        if (confirmBtn) {
+            confirmBtn.className = isSurf
+                ? 'px-4 py-1.5 bg-amber-600 hover:bg-amber-500 text-white rounded font-bold transition-colors shadow'
+                : 'px-4 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded font-bold transition-colors shadow';
+            confirmBtn.textContent = isSurf ? 'Create Floor Swatch' : 'Create Ground Material';
+        }
+        if (nameInput && (/^(Floor Swatch|Material) \d+$/.test(nameInput.value.trim()) || !nameInput.value.trim())) {
+            const floorCount = (state.materials || []).filter(m => m && m.isSurface).length;
+            nameInput.value = isSurf ? `Floor Swatch ${floorCount + 1}` : `Material ${(state.materials || []).length + 1}`;
+        }
+        if (previewHelp) {
+            previewHelp.textContent = isSurf
+                ? 'Paint rooms with Brush [P], Bucket [B], Rect [R], or Line [L]—randomized variations & anti-clumping apply automatically with zero wall bleed!'
+                : 'Uses currently selected tile stamp as a 4-corner Dual-Grid outdoor ground material.';
+        }
+
+        renderNewMaterialPickerAndPreview();
+    }
+
+    /**
+     * Renders the interactive tileset variation picker and 2x2 preview mosaic inside `#modal-new-material`.
+     */
+    function renderNewMaterialPickerAndPreview() {
+        const activeTs = state.tilesets[state.activeTilesetIndex] || state.tilesets.find(t => !t.isCollection) || state.tilesets[0];
+        const coordsSpan = document.getElementById('new-mat-tile-coords');
+        const countBadge = document.getElementById('new-mat-var-count-badge');
+        const previewCanvas = document.getElementById('new-mat-preview-canvas');
+        const pickerCanvas = document.getElementById('new-mat-tileset-picker-canvas');
+
+        const stamp = state.selectedStamp || { col: 0, row: 0, width: 1, height: 1 };
+        if (newMaterialSelectedTiles.length === 0) {
+            newMaterialSelectedTiles.push({ tx: stamp.col || 0, ty: stamp.row || 0 });
+        }
+
+        const count = newMaterialCreatorMode === 'surface' ? newMaterialSelectedTiles.length : 1;
+        if (countBadge) {
+            countBadge.textContent = `${count} ${count === 1 ? 'Tile' : 'Variations'}`;
+        }
+        if (coordsSpan) {
+            const first = newMaterialSelectedTiles[0] || { tx: 0, ty: 0 };
+            coordsSpan.textContent = count > 1
+                ? `${count} Variations (Anchor ${first.tx}, ${first.ty}) on ${activeTs ? activeTs.name : 'Tileset'}`
+                : `Tile (${first.tx}, ${first.ty}) on ${activeTs ? activeTs.name : 'Tileset'}`;
+        }
+
+        if (!activeTs || !activeTs.image) return;
+        const margin = activeTs.margin || 0;
+        const spacing = activeTs.spacing || 0;
+        const tileSize = state.TILE_SIZE || 32;
+        const step = tileSize + spacing;
+
+        // 1. Render 32x32 Preview Mosaic
+        if (previewCanvas && typeof previewCanvas.getContext === 'function') {
+            const ctx = previewCanvas.getContext('2d');
+            if (ctx) {
+                ctx.clearRect(0, 0, 32, 32);
+                ctx.imageSmoothingEnabled = false;
+                if (newMaterialCreatorMode === 'surface' && newMaterialSelectedTiles.length >= 2) {
+                    const tiles = newMaterialSelectedTiles;
+                    const qList = [
+                        { t: tiles[0], dx: 0, dy: 0 },
+                        { t: tiles[1 % tiles.length], dx: 16, dy: 0 },
+                        { t: tiles[2 % tiles.length], dx: 0, dy: 16 },
+                        { t: tiles[tiles.length >= 4 ? 3 : 0], dx: 16, dy: 16 }
+                    ];
+                    qList.forEach(q => {
+                        ctx.drawImage(activeTs.image, margin + q.t.tx * step, margin + q.t.ty * step, tileSize, tileSize, q.dx, q.dy, 16, 16);
+                    });
+                    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+                    ctx.fillRect(16, 0, 1, 32);
+                    ctx.fillRect(0, 16, 32, 1);
+                } else {
+                    const t0 = newMaterialSelectedTiles[0] || { tx: stamp.col || 0, ty: stamp.row || 0 };
+                    ctx.drawImage(activeTs.image, margin + t0.tx * step, margin + t0.ty * step, tileSize, tileSize, 0, 0, 32, 32);
+                }
+            }
+        }
+
+        // 2. Render Interactive Multi-Tile Picker Canvas
+        if (pickerCanvas && typeof pickerCanvas.getContext === 'function' && newMaterialCreatorMode === 'surface' && activeTs.image.width > 0) {
+            if (pickerCanvas.width !== activeTs.image.width || pickerCanvas.height !== activeTs.image.height) {
+                pickerCanvas.width = activeTs.image.width;
+                pickerCanvas.height = activeTs.image.height;
+            }
+            const pCtx = pickerCanvas.getContext('2d');
+            if (pCtx) {
+                pCtx.clearRect(0, 0, pickerCanvas.width, pickerCanvas.height);
+                pCtx.imageSmoothingEnabled = false;
+                pCtx.drawImage(activeTs.image, 0, 0);
+
+                newMaterialSelectedTiles.forEach((t, idx) => {
+                    const sx = margin + t.tx * step;
+                    const sy = margin + t.ty * step;
+                    pCtx.fillStyle = idx === 0 ? 'rgba(245, 158, 11, 0.36)' : 'rgba(20, 184, 166, 0.34)';
+                    pCtx.fillRect(sx, sy, tileSize, tileSize);
+                    pCtx.strokeStyle = idx === 0 ? '#fbbf24' : '#2dd4bf';
+                    pCtx.lineWidth = 2;
+                    pCtx.strokeRect(sx + 1, sy + 1, tileSize - 2, tileSize - 2);
+                });
+
+                if (isDraggingNewMatPicker && newMatDragStartCol >= 0 && newMatHoverCol >= 0) {
+                    const minC = Math.max(0, Math.min(newMatDragStartCol, newMatHoverCol));
+                    const maxC = Math.max(0, Math.max(newMatDragStartCol, newMatHoverCol));
+                    const minR = Math.max(0, Math.min(newMatDragStartRow, newMatHoverRow));
+                    const maxR = Math.max(0, Math.max(newMatDragStartRow, newMatHoverRow));
+                    pCtx.fillStyle = 'rgba(245, 158, 11, 0.25)';
+                    pCtx.fillRect(margin + minC * step, margin + minR * step, (maxC - minC + 1) * step - spacing, (maxR - minR + 1) * step - spacing);
+                    pCtx.strokeStyle = '#f59e0b';
+                    pCtx.lineWidth = 2;
+                    pCtx.strokeRect(margin + minC * step, margin + minR * step, (maxC - minC + 1) * step - spacing, (maxR - minR + 1) * step - spacing);
+                }
+            }
+        }
+    }
+
+    /**
+     * Wires click-to-toggle & box-drag listeners on `#new-mat-tileset-picker-canvas` once.
+     */
+    function bindNewMaterialPickerCanvas() {
+        const pickerCanvas = document.getElementById('new-mat-tileset-picker-canvas');
+        if (!pickerCanvas || pickerCanvas._twBound) return;
+        pickerCanvas._twBound = true;
+
+        const getCoords = (e) => {
+            const activeTs = state.tilesets[state.activeTilesetIndex] || state.tilesets.find(t => !t.isCollection) || state.tilesets[0];
+            if (!activeTs || !activeTs.image) return { tx: -1, ty: -1 };
+            const rect = pickerCanvas.getBoundingClientRect();
+            const margin = activeTs.margin || 0;
+            const spacing = activeTs.spacing || 0;
+            const tileSize = state.TILE_SIZE || 32;
+            const step = tileSize + spacing;
+            const maxCols = activeTs.columns || Math.max(1, Math.floor((activeTs.image.width - 2 * margin + spacing) / step));
+            const maxRows = Math.max(1, Math.floor((activeTs.image.height - 2 * margin + spacing) / step));
+            const tx = Math.floor((e.clientX - rect.left - margin) / step);
+            const ty = Math.floor((e.clientY - rect.top - margin) / step);
+            if (tx < 0 || ty < 0 || tx >= maxCols || ty >= maxRows) return { tx: -1, ty: -1 };
+            return { tx, ty };
+        };
+
+        pickerCanvas.addEventListener('mousedown', (e) => {
+            const { tx, ty } = getCoords(e);
+            if (tx < 0 || ty < 0) return;
+            isDraggingNewMatPicker = true;
+            newMatDragStartCol = tx;
+            newMatDragStartRow = ty;
+            newMatHoverCol = tx;
+            newMatHoverRow = ty;
+            renderNewMaterialPickerAndPreview();
+        });
+
+        pickerCanvas.addEventListener('mousemove', (e) => {
+            if (!isDraggingNewMatPicker) return;
+            const { tx, ty } = getCoords(e);
+            if (tx >= 0 && ty >= 0 && (tx !== newMatHoverCol || ty !== newMatHoverRow)) {
+                newMatHoverCol = tx;
+                newMatHoverRow = ty;
+                renderNewMaterialPickerAndPreview();
+            }
+        });
+
+        pickerCanvas.addEventListener('mouseup', (e) => {
+            if (!isDraggingNewMatPicker) return;
+            const { tx, ty } = getCoords(e);
+            const endCol = tx >= 0 ? tx : newMatHoverCol;
+            const endRow = ty >= 0 ? ty : newMatHoverRow;
+            const minC = Math.max(0, Math.min(newMatDragStartCol, endCol));
+            const maxC = Math.max(0, Math.max(newMatDragStartCol, endCol));
+            const minR = Math.max(0, Math.min(newMatDragStartRow, endRow));
+            const maxR = Math.max(0, Math.max(newMatDragStartRow, endRow));
+
+            if (minC === maxC && minR === maxR) {
+                const existingIdx = newMaterialSelectedTiles.findIndex(t => t.tx === minC && t.ty === minR);
+                if (existingIdx >= 0) {
+                    if (newMaterialSelectedTiles.length > 1) {
+                        newMaterialSelectedTiles.splice(existingIdx, 1);
+                    }
+                } else {
+                    newMaterialSelectedTiles.push({ tx: minC, ty: minR });
+                }
+            } else {
+                for (let r = minR; r <= maxR; r++) {
+                    for (let c = minC; c <= maxC; c++) {
+                        if (!newMaterialSelectedTiles.some(t => t.tx === c && t.ty === r)) {
+                            newMaterialSelectedTiles.push({ tx: c, ty: r });
+                        }
+                    }
+                }
+            }
+
+            isDraggingNewMatPicker = false;
+            newMatHoverCol = -1;
+            newMatHoverRow = -1;
+            renderNewMaterialPickerAndPreview();
+        });
+
+        pickerCanvas.addEventListener('mouseleave', () => {
+            if (isDraggingNewMatPicker) {
+                isDraggingNewMatPicker = false;
+                newMatHoverCol = -1;
+                newMatHoverRow = -1;
+                renderNewMaterialPickerAndPreview();
+            }
+        });
+    }
+
+    /**
+     * Opens the Floor Variation Swatch & Standalone Material Creator Modal,
+     * pre-populating all tiles inside the active `state.selectedStamp` selection rectangle.
+     *
+     * @param {'surface' | 'ground'} [defaultMode='surface']
+     */
+    function openNewMaterialModal(defaultMode = 'surface') {
         const modal = document.getElementById('modal-new-material');
         if (!modal) return;
 
@@ -2168,73 +3072,159 @@
         const priorityInput = document.getElementById('new-mat-priority');
         const colorInput = document.getElementById('new-mat-color');
         const aiSelect = document.getElementById('new-mat-ai-material');
-        const coordsSpan = document.getElementById('new-mat-tile-coords');
-        const canvas = document.getElementById('new-mat-preview-canvas');
+        const presetSelect = document.getElementById('select-new-mat-weight-preset');
 
-        const activeTs = state.tilesets[state.activeTilesetIndex] || state.tilesets[0];
-        const stamp = state.selectedStamp || { col: 0, row: 0 };
-        const tx = stamp.col || 0;
-        const ty = stamp.row || 0;
-
-        if (nameInput) nameInput.value = `Material ${state.materials.length + 1}`;
-        if (priorityInput) priorityInput.value = state.materials.length;
-        if (aiSelect) aiSelect.value = '';
-        if (colorInput) {
-            const colors = ['#22c55e', '#d97706', '#06b6d4', '#a855f7', '#ec4899', '#eab308', '#3b82f6', '#14b8a6'];
-            colorInput.value = colors[state.materials.length % colors.length];
-        }
-        if (coordsSpan) coordsSpan.textContent = `Tile (${tx}, ${ty}) on ${activeTs ? activeTs.name : 'Tileset'}`;
-
-        if (canvas && typeof canvas.getContext === 'function' && activeTs && activeTs.image) {
-            const ctx = canvas.getContext('2d');
-            if (ctx) {
-                ctx.clearRect(0, 0, 32, 32);
-                ctx.imageSmoothingEnabled = false;
-                const margin = activeTs.margin || 0;
-                const spacing = activeTs.spacing || 0;
-                const step = state.TILE_SIZE + spacing;
-                const sx = margin + tx * step;
-                const sy = margin + ty * step;
-                ctx.drawImage(activeTs.image, sx, sy, state.TILE_SIZE, state.TILE_SIZE, 0, 0, 32, 32);
+        const stamp = state.selectedStamp || { col: 0, row: 0, width: 1, height: 1 };
+        const sw = Math.max(1, Math.min(16, stamp.width || 1));
+        const sh = Math.max(1, Math.min(16, stamp.height || 1));
+        newMaterialSelectedTiles = [];
+        for (let dr = 0; dr < sh; dr++) {
+            for (let dc = 0; dc < sw; dc++) {
+                newMaterialSelectedTiles.push({ tx: (stamp.col || 0) + dc, ty: (stamp.row || 0) + dr });
             }
         }
 
+        const modeToUse = (defaultMode === 'ground') ? 'ground' : 'surface';
+        const floorCount = (state.materials || []).filter(m => m && m.isSurface).length;
+        if (nameInput) {
+            nameInput.value = modeToUse === 'surface'
+                ? `Floor Swatch ${floorCount + 1}`
+                : `Material ${(state.materials || []).length + 1}`;
+        }
+        if (priorityInput) priorityInput.value = (state.materials || []).length;
+        if (aiSelect) aiSelect.value = '';
+        if (presetSelect) presetSelect.value = 'equal';
+        if (colorInput) {
+            const colors = ['#d97706', '#b45309', '#22c55e', '#06b6d4', '#a855f7', '#ec4899', '#eab308', '#3b82f6'];
+            colorInput.value = colors[(state.materials || []).length % colors.length];
+        }
+
+        bindNewMaterialPickerCanvas();
+        setNewMaterialCreatorMode(modeToUse);
         modal.classList.remove('hidden');
     }
 
     /**
-     * Closes the Standalone Material Creator Modal.
+     * Closes the Material Creator Modal.
      */
     function closeNewMaterialModal() {
         document.getElementById('modal-new-material')?.classList.add('hidden');
     }
 
     /**
-     * Confirms standalone material creation.
+     * Confirms creation of either a cell-exact Floor Variation Swatch (`isSurface: true`)
+     * or a Standalone Dual-Grid Ground Material.
      */
     function confirmCreateNewMaterial() {
         const nameInput = document.getElementById('new-mat-name');
         const priorityInput = document.getElementById('new-mat-priority');
         const colorInput = document.getElementById('new-mat-color');
         const aiSelect = document.getElementById('new-mat-ai-material');
+        const presetSelect = document.getElementById('select-new-mat-weight-preset');
 
-        const name = (nameInput ? nameInput.value : '').trim() || `Material ${state.materials.length + 1}`;
-        const priority = parseInt(priorityInput ? priorityInput.value : '0') || 0;
-        const color = (colorInput ? colorInput.value : '') || '#22c55e';
+        const isSurf = newMaterialCreatorMode !== 'ground';
+        const floorCount = (state.materials || []).filter(m => m && m.isSurface).length;
+        const defaultName = isSurf ? `Floor Swatch ${floorCount + 1}` : `Material ${(state.materials || []).length + 1}`;
+        const name = (nameInput ? nameInput.value : '').trim() || defaultName;
+        const priority = parseInt(priorityInput ? priorityInput.value : '0', 10) || 0;
+        const color = (colorInput ? colorInput.value : '') || (isSurf ? '#d97706' : '#22c55e');
         const explicitAi = aiSelect ? (aiSelect.value || '') : '';
-        const aiMaterial = explicitAi || inferDefaultAiMaterial(name, false, false);
+        const weightPreset = presetSelect ? (presetSelect.value || 'equal') : 'equal';
 
         // Capture pre-mutation snapshot for lossless 1-step Undo
         if (window.TileWeaver.history && window.TileWeaver.history.pushHistoryState) {
             window.TileWeaver.history.pushHistoryState();
         }
 
-        const activeTs = state.tilesets[state.activeTilesetIndex] || state.tilesets[0];
+        const activeTs = state.tilesets[state.activeTilesetIndex] || state.tilesets.find(t => !t.isCollection) || state.tilesets[0];
         const tsId = activeTs ? activeTs.id : 'ts_1';
-        const stamp = state.selectedStamp || { col: 0, row: 0 };
+        const stamp = state.selectedStamp || { col: 0, row: 0, width: 1, height: 1 };
+
+        if (isSurf) {
+            // Build multi-tile variation list from picker (or directly from `state.selectedStamp` if invoked headless!)
+            let picked = newMaterialSelectedTiles.length > 0 ? newMaterialSelectedTiles.slice() : [];
+            if (picked.length === 0) {
+                const sw = Math.max(1, Math.min(16, stamp.width || 1));
+                const sh = Math.max(1, Math.min(16, stamp.height || 1));
+                for (let dr = 0; dr < sh; dr++) {
+                    for (let dc = 0; dc < sw; dc++) {
+                        picked.push({ tx: (stamp.col || 0) + dc, ty: (stamp.row || 0) + dr });
+                    }
+                }
+            }
+
+            const total = picked.length;
+            const rawVariations = picked.map((pt, idx) => {
+                let rate = 100;
+                if (total > 1) {
+                    if (weightPreset === 'anchor') {
+                        const decShare = parseFloat((30 / (total - 1)).toFixed(2));
+                        rate = idx === 0 ? Math.max(0, 100 - decShare * (total - 1)) : decShare;
+                    } else {
+                        const eqShare = parseFloat((100 / total).toFixed(2));
+                        rate = idx === 0 ? Math.max(0, 100 - eqShare * (total - 1)) : eqShare;
+                    }
+                }
+                return {
+                    tx: pt.tx,
+                    ty: pt.ty,
+                    rate,
+                    weight: rate,
+                    locked: false,
+                    isBase: idx === 0,
+                    phaseGroup: 'A'
+                };
+            });
+
+            const normFn = window.TileWeaver.stateModule && window.TileWeaver.stateModule.normalizeSurfaceVariations;
+            const variations = typeof normFn === 'function' ? normFn(rawVariations, picked[0]) : rawVariations;
+            const matKey = name.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'floor';
+
+            const newFloorMat = {
+                id: 'mat_' + matKey + '_' + Date.now(),
+                name,
+                color,
+                priority,
+                vertexVal: state.materials.length,
+                tilesetId: tsId,
+                tx: variations[0].tx,
+                ty: variations[0].ty,
+                isSurface: true,
+                isStandalone: false,
+                isCliff: false,
+                isWall: false,
+                isWallpaper: false,
+                type: 'surface',
+                tags: ['floor'],
+                autotileIds: [],
+                distributionMode: 'uniform',
+                patternMode: 'free',
+                avoidAdjacentDuplicates: true,
+                allowFlipH: false,
+                allowFlipV: false,
+                allowRotate90: false,
+                variations,
+                aiMaterial: explicitAi
+            };
+
+            state.materials.push(newFloorMat);
+            newMaterialSelectedTiles = [];
+            state.structureRevision = (state.structureRevision || 0) + 1;
+            syncMaterialAnchorTileAiProperty(newFloorMat);
+            if (explicitAi && window.TileWeaver.dom && typeof window.TileWeaver.dom.autoDetectEcologicalProfile === 'function') {
+                window.TileWeaver.dom.autoDetectEcologicalProfile();
+            }
+            closeNewMaterialModal();
+            renderTerrainSwatchesUI();
+            renderSwatchRibbonHUD();
+            selectMaterialSwatch(newFloorMat.id);
+            showMessage(`Created Floor Swatch '${name}' with ${variations.length} variation${variations.length === 1 ? '' : 's'}!`, 'success');
+            return;
+        }
+
         const tx = stamp.col || 0;
         const ty = stamp.row || 0;
-
+        const aiMaterial = explicitAi || inferDefaultAiMaterial(name, false, false);
         const matKey = name.toLowerCase().replace(/\s+/g, '_');
         const nextVertexVal = state.materials.length;
 
@@ -2267,6 +3257,7 @@
         };
 
         state.materials.push(newMat);
+        newMaterialSelectedTiles = [];
         state.structureRevision = (state.structureRevision || 0) + 1;
         syncMaterialAnchorTileAiProperty(newMat);
         if (explicitAi && window.TileWeaver.dom && typeof window.TileWeaver.dom.autoDetectEcologicalProfile === 'function') {
@@ -2351,6 +3342,15 @@
         const tgtMat = state.materials.find(m => m.id === tgtId);
         if (!srcMat || !tgtMat) return;
 
+        if (Boolean(srcMat.isWallpaper) !== Boolean(tgtMat.isWallpaper)) {
+            showMessage("Wallpaper Facade materials can only be swapped with another Wallpaper Facade material.", "warning");
+            return;
+        }
+        if (Boolean(srcMat.isSurface) !== Boolean(tgtMat.isSurface)) {
+            showMessage("Floor / Surface Swatches can only be swapped with another Floor / Surface Swatch.", "warning");
+            return;
+        }
+
         if (window.TileWeaver.history && window.TileWeaver.history.pushHistoryState) {
             window.TileWeaver.history.pushHistoryState();
         }
@@ -2360,36 +3360,108 @@
         let replaceCount = 0;
 
         const layersToUpdate = scope === 'all_layers' ? state.mapLayers : [state.mapLayers[state.activeLayerIndex]];
-        layersToUpdate.forEach(layer => {
-            if (layer && layer.terrainVertices && Array.isArray(layer.terrainVertices)) {
-                for (let r = 0; r < layer.terrainVertices.length; r++) {
-                    const row = layer.terrainVertices[r];
-                    if (!row || !Array.isArray(row)) continue;
-                    for (let c = 0; c < row.length; c++) {
-                        if (row[c] === srcVal) {
-                            row[c] = tgtVal;
-                            replaceCount++;
+        if (srcMat.isSurface && tgtMat.isSurface) {
+            const surfEng = window.TileWeaver.surfaceVariationEngine;
+            state.surfaceStrokeSalt = ((state.surfaceStrokeSalt || 0) + 1) >>> 0;
+            const nextSalt = state.surfaceStrokeSalt;
+            layersToUpdate.forEach(layer => {
+                if (!layer || layer.type === 'objectgroup' || !Array.isArray(layer.data)) return;
+                const hits = [];
+                for (let r = 0; r < layer.data.length; r++) {
+                    const rowArr = layer.data[r];
+                    if (!Array.isArray(rowArr)) continue;
+                    for (let c = 0; c < rowArr.length; c++) {
+                        if (rowArr[c] && rowArr[c].surfaceMaterialId === srcMat.id) {
+                            hits.push(c, r);
                         }
                     }
                 }
-            }
-        });
-
-        if (updateAutotiles && state.autotiles) {
-            const srcNameLower = srcMat.name.toLowerCase();
-            state.autotiles.forEach(at => {
-                if (at.mat1Name && at.mat1Name.toLowerCase() === srcNameLower) {
-                    at.mat1Name = tgtMat.name;
+                for (let i = 0; i < hits.length; i += 2) {
+                    const c = hits[i], r = hits[i + 1];
+                    layer.data[r][c] = Object.assign({}, layer.data[r][c], { tx: -9999, ty: -9999 });
                 }
-                if (at.mat2Name && at.mat2Name.toLowerCase() === srcNameLower) {
-                    at.mat2Name = tgtMat.name;
+                for (let i = 0; i < hits.length; i += 2) {
+                    const c = hits[i], r = hits[i + 1];
+                    layer.data[r][c] = (surfEng && typeof surfEng.buildSurfaceCellForLayer === 'function')
+                        ? surfEng.buildSurfaceCellForLayer(layer, c, r, tgtMat, nextSalt)
+                        : { tx: tgtMat.tx || 0, ty: tgtMat.ty || 0, tilesetId: tgtMat.tilesetId, surfaceMaterialId: tgtMat.id };
+                    replaceCount++;
                 }
             });
-            syncMaterialsFromAutotiles();
+        } else if (srcMat.isWallpaper && tgtMat.isWallpaper) {
+            const srcAtIdSet = new Set(Array.isArray(srcMat.autotileIds) ? srcMat.autotileIds : []);
+            const tgtWpAtId = (Array.isArray(tgtMat.autotileIds) && tgtMat.autotileIds[0]) || '';
+            if (srcAtIdSet.size > 0 && tgtWpAtId) {
+                layersToUpdate.forEach(layer => {
+                    if (!layer || layer.type === 'objectgroup') return;
+                    let layerMutated = false;
+                    if (Array.isArray(layer.wallpapers)) {
+                        for (let i = 0; i < layer.wallpapers.length; i++) {
+                            const wp = layer.wallpapers[i];
+                            if (wp && srcAtIdSet.has(wp.autotileId)) {
+                                wp.autotileId = tgtWpAtId;
+                                replaceCount++;
+                                layerMutated = true;
+                            }
+                        }
+                    }
+                    if (Array.isArray(layer.wallPortals)) {
+                        for (let i = 0; i < layer.wallPortals.length; i++) {
+                            const pt = layer.wallPortals[i];
+                            if (pt && srcAtIdSet.has(pt.autotileId)) {
+                                pt.autotileId = tgtWpAtId;
+                                layerMutated = true;
+                            }
+                        }
+                    }
+                    if (layerMutated && window.TileWeaver.wallpaperFacade && typeof window.TileWeaver.wallpaperFacade.refreshLayerWallpaperCells === 'function') {
+                        const lIdx = Array.isArray(state.mapLayers) ? state.mapLayers.indexOf(layer) : -1;
+                        window.TileWeaver.wallpaperFacade.refreshLayerWallpaperCells(layer, lIdx);
+                    }
+                });
+                state.wallpapersRevision = (state.wallpapersRevision || 0) + 1;
+            }
+        } else {
+            layersToUpdate.forEach(layer => {
+                if (layer && layer.terrainVertices && Array.isArray(layer.terrainVertices)) {
+                    for (let r = 0; r < layer.terrainVertices.length; r++) {
+                        const row = layer.terrainVertices[r];
+                        if (!row || !Array.isArray(row)) continue;
+                        for (let c = 0; c < row.length; c++) {
+                            if (row[c] === srcVal) {
+                                row[c] = tgtVal;
+                                replaceCount++;
+                            }
+                        }
+                    }
+                }
+            });
+
+            if (updateAutotiles && state.autotiles) {
+                const srcNameLower = srcMat.name.toLowerCase();
+                state.autotiles.forEach(at => {
+                    if (!at || at.isWallpaper || at.mode === 'wallpaper') return;
+                    if (at.mat1Name && at.mat1Name.toLowerCase() === srcNameLower) {
+                        at.mat1Name = tgtMat.name;
+                    }
+                    if (at.mat2Name && at.mat2Name.toLowerCase() === srcNameLower) {
+                        at.mat2Name = tgtMat.name;
+                    }
+                });
+                syncMaterialsFromAutotiles();
+            }
+        }
+
+        if (state.activeSurfaceMaterialId === srcId) {
+            state.activeSurfaceMaterialId = tgtMat.isSurface ? tgtMat.id : null;
+        }
+        if (window.TileWeaver.viewport && typeof window.TileWeaver.viewport.updateContextualHUD === 'function') {
+            window.TileWeaver.viewport.updateContextualHUD(state.currentTool);
         }
 
         state.terrainVerticesRevision = (state.terrainVerticesRevision || 0) + 1;
         state.structureRevision = (state.structureRevision || 0) + 1;
+        state.highGrassRevision = (state.highGrassRevision || 0) + 1;
 
         closeSwapMaterialModal();
         renderTerrainSwatchesUI();
@@ -2404,7 +3476,12 @@
             }
         }
 
-        showMessage(`Swapped '${srcMat.name}' with '${tgtMat.name}' across ${replaceCount} vertices!`, "success");
+        const unitLabel = srcMat.isSurface
+            ? `floor cell${replaceCount === 1 ? '' : 's'}`
+            : (srcMat.isWallpaper
+                ? `wall column${replaceCount === 1 ? '' : 's'}`
+                : `${replaceCount === 1 ? 'vertex' : 'vertices'}`);
+        showMessage(`Swapped '${srcMat.name}' with '${tgtMat.name}' across ${replaceCount} ${unitLabel}!`, "success");
     }
 
     /**
@@ -2501,7 +3578,12 @@
             const matId = activeContextMenuMaterialId;
             closeSwatchContextMenu();
             if (matId) {
-                openQuickPropertiesDrawer(matId);
+                const mat = getMaterialById(matId);
+                if (mat && mat.isSurface && window.TileWeaver.materialProperties && typeof window.TileWeaver.materialProperties.openMaterialPropertiesModal === 'function') {
+                    window.TileWeaver.materialProperties.openMaterialPropertiesModal(matId);
+                } else {
+                    openQuickPropertiesDrawer(matId);
+                }
             }
         });
 
@@ -2540,7 +3622,9 @@
         });
 
         // New Material Button & Modal Listeners
-        document.getElementById('btn-swatch-add-material')?.addEventListener('click', openNewMaterialModal);
+        document.getElementById('btn-swatch-add-material')?.addEventListener('click', () => openNewMaterialModal('surface'));
+        document.getElementById('btn-new-mat-mode-surface')?.addEventListener('click', () => setNewMaterialCreatorMode('surface'));
+        document.getElementById('btn-new-mat-mode-ground')?.addEventListener('click', () => setNewMaterialCreatorMode('ground'));
         document.getElementById('btn-close-new-mat')?.addEventListener('click', closeNewMaterialModal);
         document.getElementById('btn-cancel-new-mat')?.addEventListener('click', closeNewMaterialModal);
         document.getElementById('btn-confirm-new-mat')?.addEventListener('click', confirmCreateNewMaterial);
@@ -2560,6 +3644,7 @@
         // Category Filter Buttons
         document.getElementById('btn-swatch-filter-all')?.addEventListener('click', () => setMaterialCategoryFilter('all'));
         document.getElementById('btn-swatch-filter-ground')?.addEventListener('click', () => setMaterialCategoryFilter('ground'));
+        document.getElementById('btn-swatch-filter-floor')?.addEventListener('click', () => setMaterialCategoryFilter('floor'));
         document.getElementById('btn-swatch-filter-cliff')?.addEventListener('click', () => setMaterialCategoryFilter('cliff'));
         document.getElementById('btn-swatch-filter-wall')?.addEventListener('click', () => setMaterialCategoryFilter('wall'));
 
@@ -2609,6 +3694,8 @@
         getMaterialById,
         getMaterialByVertexValue,
         openNewMaterialModal,
+        setNewMaterialCreatorMode,
+        confirmCreateNewMaterial,
         openSwapMaterialModal,
         confirmPerformMaterialSwap,
         duplicateMaterial,

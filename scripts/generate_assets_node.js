@@ -160,3 +160,21 @@ const cliff6x5Canvas = createHighlandCliff6x5Canvas();
 verifyHighlandCliff6x5Canvas(cliff6x5Canvas);
 fs.writeFileSync(path.join(assetsDir, 'highland_cliff_6x5.png'), cliff6x5Canvas.toBuffer('image/png'));
 console.log('Saved assets/highland_cliff_6x5.png');
+
+const { createManorWallpaper6x5Canvas, verifyManorWallpaper6x5Canvas } = require('./generate_wallpaper_6x5_tileset.js');
+const wp6x5Canvas = createManorWallpaper6x5Canvas();
+verifyManorWallpaper6x5Canvas(wp6x5Canvas);
+fs.writeFileSync(path.join(assetsDir, 'manor_wallpaper_6x5.png'), wp6x5Canvas.toBuffer('image/png'));
+console.log('Saved assets/manor_wallpaper_6x5.png');
+
+const { createTallGrassOverlay6x3Canvas, verifyTallGrassOverlay6x3Canvas } = require('./generate_tall_grass_6x3_tileset.js');
+const tallGrass6x3Canvas = createTallGrassOverlay6x3Canvas();
+verifyTallGrassOverlay6x3Canvas(tallGrass6x3Canvas);
+fs.writeFileSync(path.join(assetsDir, 'tall_grass_overlay_6x3.png'), tallGrass6x3Canvas.toBuffer('image/png'));
+console.log('Saved assets/tall_grass_overlay_6x3.png');
+
+const { createTallGrassClumpsStripCanvas, verifyTallGrassClumpsStripCanvas } = require('./generate_tall_grass_clumps_strip.js');
+const tallGrassClumpsCanvas = createTallGrassClumpsStripCanvas();
+verifyTallGrassClumpsStripCanvas(tallGrassClumpsCanvas);
+fs.writeFileSync(path.join(assetsDir, 'tall_grass_clumps_64x112.png'), tallGrassClumpsCanvas.toBuffer('image/png'));
+console.log('Saved assets/tall_grass_clumps_64x112.png');

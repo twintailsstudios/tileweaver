@@ -137,8 +137,16 @@
             dimInactiveLayers: !!state.dimInactiveLayers,
             cliffBrushHeight: state.cliffBrushHeight || 2,
             cliffEdgeMode: state.cliffEdgeMode || 'terrace',
+            wallpaperBrushHeight: state.wallpaperBrushHeight || 2,
+            wallpaperSeamMode: state.wallpaperSeamMode || 'trim',
+            wallpaperWindowSunbeam: state.wallpaperWindowSunbeam !== false,
             nextlayerid: state.nextlayerid || 1,
             nextobjectid: state.nextobjectid || 1,
+            tilesetIdCounter: state.tilesetIdCounter || 1,
+            assetIdCounter: state.assetIdCounter || 1,
+            layerIdCounter: state.layerIdCounter || 1,
+            autotileCounter: state.autotileCounter || 1,
+            animCounter: state.animCounter || 1,
             tilesets: Array.isArray(state.tilesets) ? state.tilesets.map(cloneTilesetSnapshot) : undefined,
             materials: Array.isArray(state.materials) ? clonePlainData(state.materials) : undefined,
             autotiles: Array.isArray(state.autotiles) ? clonePlainData(state.autotiles) : undefined,
@@ -179,6 +187,9 @@
                         }
                     }
                 }
+                const cliffTransitions = Array.isArray(l.cliffTransitions) ? clonePlainData(l.cliffTransitions) : [];
+                const wallpapers = Array.isArray(l.wallpapers) ? clonePlainData(l.wallpapers) : [];
+                const wallPortals = Array.isArray(l.wallPortals) ? clonePlainData(l.wallPortals) : [];
                 const objects = Array.isArray(l.objects) ? clonePlainData(l.objects) : [];
                 return {
                     id: l.id,
@@ -200,6 +211,9 @@
                     compactData,
                     compactVertices,
                     compactElevationVertices,
+                    cliffTransitions,
+                    wallpapers,
+                    wallPortals,
                     objects
                 };
             }),
@@ -280,6 +294,9 @@
             cells: new Map(),             // key: `${layerId}:${r}:${c}` -> { layerId, r, c, prev, next }
             vertices: new Map(),          // key: `${layerId}:${r}:${c}` -> { layerId, r, c, prev, next }
             elevationVertices: new Map(), // key: `${layerId}:${r}:${c}` -> { layerId, r, c, prev, next }
+            cliffTransitions: new Map(),  // key: `${layerId}` -> { layerId, prev, next }
+            wallpapers: new Map(),        // key: `${layerId}` -> { layerId, prev, next }
+            wallPortals: new Map(),       // key: `${layerId}` -> { layerId, prev, next }
             passability: new Map(),       // key: `${r}:${c}` -> { r, c, prev, next }
             region: new Map(),            // key: `${r}:${c}` -> { r, c, prev, next }
             layerFlags: new Map()         // key: `${layerId}` -> { layerId, prevDual, nextDual }
@@ -369,6 +386,60 @@
         }
     }
 
+    /**
+     * Records a `layer.cliffTransitions` array mutation inside the active stroke transaction.
+     */
+    function recordCliffTransitionsDelta(layerOrIdx, prevList, nextList) {
+        const layer = resolveHistoryLayer(layerOrIdx);
+        if (!activeTransaction || !layer) return;
+        const existing = activeTransaction.cliffTransitions.get(layer.id);
+        if (existing) {
+            if (nextList !== undefined) existing.next = clonePlainData(nextList);
+        } else {
+            activeTransaction.cliffTransitions.set(layer.id, {
+                layerId: layer.id,
+                prev: clonePlainData(Array.isArray(prevList) ? prevList : (layer.cliffTransitions || [])),
+                next: nextList !== undefined ? clonePlainData(nextList) : undefined
+            });
+        }
+    }
+
+    /**
+     * Records a `layer.wallpapers` anchor list mutation inside the active stroke transaction.
+     */
+    function recordWallpapersDelta(layerOrIdx, prevList, nextList) {
+        const layer = resolveHistoryLayer(layerOrIdx);
+        if (!activeTransaction || !layer) return;
+        const existing = activeTransaction.wallpapers.get(layer.id);
+        if (existing) {
+            if (nextList !== undefined) existing.next = clonePlainData(nextList);
+        } else {
+            activeTransaction.wallpapers.set(layer.id, {
+                layerId: layer.id,
+                prev: clonePlainData(Array.isArray(prevList) ? prevList : (layer.wallpapers || [])),
+                next: nextList !== undefined ? clonePlainData(nextList) : undefined
+            });
+        }
+    }
+
+    /**
+     * Records a `layer.wallPortals` array mutation inside the active stroke transaction.
+     */
+    function recordWallPortalsDelta(layerOrIdx, prevList, nextList) {
+        const layer = resolveHistoryLayer(layerOrIdx);
+        if (!activeTransaction || !layer) return;
+        const existing = activeTransaction.wallPortals.get(layer.id);
+        if (existing) {
+            if (nextList !== undefined) existing.next = clonePlainData(nextList);
+        } else {
+            activeTransaction.wallPortals.set(layer.id, {
+                layerId: layer.id,
+                prev: clonePlainData(Array.isArray(prevList) ? prevList : (layer.wallPortals || [])),
+                next: nextList !== undefined ? clonePlainData(nextList) : undefined
+            });
+        }
+    }
+
     function recordPassabilityDelta(col, row, prevVal, nextVal) {
         if (!activeTransaction) return;
         if (nextVal !== undefined && prevVal === nextVal) return;
@@ -436,6 +507,39 @@
             if (ed.prev !== ed.next) finalElevVertices.push(ed);
         });
 
+        const finalCliffTransitions = [];
+        tx.cliffTransitions.forEach(td => {
+            if (td.next === undefined) {
+                const l = layerById.get(td.layerId);
+                td.next = clonePlainData((l && Array.isArray(l.cliffTransitions)) ? l.cliffTransitions : []);
+            }
+            if (JSON.stringify(td.prev) !== JSON.stringify(td.next)) {
+                finalCliffTransitions.push(td);
+            }
+        });
+
+        const finalWallpapers = [];
+        tx.wallpapers.forEach(wd => {
+            if (wd.next === undefined) {
+                const l = layerById.get(wd.layerId);
+                wd.next = clonePlainData((l && Array.isArray(l.wallpapers)) ? l.wallpapers : []);
+            }
+            if (JSON.stringify(wd.prev) !== JSON.stringify(wd.next)) {
+                finalWallpapers.push(wd);
+            }
+        });
+
+        const finalWallPortals = [];
+        tx.wallPortals.forEach(pd => {
+            if (pd.next === undefined) {
+                const l = layerById.get(pd.layerId);
+                pd.next = clonePlainData((l && Array.isArray(l.wallPortals)) ? l.wallPortals : []);
+            }
+            if (JSON.stringify(pd.prev) !== JSON.stringify(pd.next)) {
+                finalWallPortals.push(pd);
+            }
+        });
+
         const finalPassability = [];
         tx.passability.forEach(pd => {
             if (pd.next === undefined) {
@@ -452,7 +556,7 @@
             if (rd.prev !== rd.next) finalRegion.push(rd);
         });
 
-        const hasChanges = finalCells.length > 0 || finalVertices.length > 0 || finalElevVertices.length > 0 || finalPassability.length > 0 || finalRegion.length > 0;
+        const hasChanges = finalCells.length > 0 || finalVertices.length > 0 || finalElevVertices.length > 0 || finalCliffTransitions.length > 0 || finalWallpapers.length > 0 || finalWallPortals.length > 0 || finalPassability.length > 0 || finalRegion.length > 0;
         if (!hasChanges) return false;
 
         const entry = {
@@ -461,6 +565,9 @@
             cells: finalCells,
             vertices: finalVertices,
             elevationVertices: finalElevVertices,
+            cliffTransitions: finalCliffTransitions,
+            wallpapers: finalWallpapers,
+            wallPortals: finalWallPortals,
             passability: finalPassability,
             region: finalRegion,
             layerFlags: Array.from(tx.layerFlags.values())
@@ -530,6 +637,47 @@
             state.elevationVerticesRevision = (state.elevationVerticesRevision || 0) + 1;
         }
 
+        if (Array.isArray(entry.cliffTransitions) && entry.cliffTransitions.length > 0) {
+            for (let i = 0; i < entry.cliffTransitions.length; i++) {
+                const td = entry.cliffTransitions[i];
+                const layer = layerById.get(td.layerId);
+                if (layer) {
+                    layer.cliffTransitions = clonePlainData(isUndo ? td.prev : td.next) || [];
+                }
+            }
+            state.elevationVerticesRevision = (state.elevationVerticesRevision || 0) + 1;
+        }
+
+        let mutatedWallpapersOrPortals = false;
+        if (Array.isArray(entry.wallpapers) && entry.wallpapers.length > 0) {
+            for (let i = 0; i < entry.wallpapers.length; i++) {
+                const wd = entry.wallpapers[i];
+                const layer = layerById.get(wd.layerId);
+                if (layer) {
+                    layer.wallpapers = clonePlainData(isUndo ? wd.prev : wd.next) || [];
+                    mutatedWallpapersOrPortals = true;
+                }
+            }
+        }
+
+        if (Array.isArray(entry.wallPortals) && entry.wallPortals.length > 0) {
+            for (let i = 0; i < entry.wallPortals.length; i++) {
+                const pd = entry.wallPortals[i];
+                const layer = layerById.get(pd.layerId);
+                if (layer) {
+                    layer.wallPortals = clonePlainData(isUndo ? pd.prev : pd.next) || [];
+                    mutatedWallpapersOrPortals = true;
+                }
+            }
+        }
+
+        if (mutatedWallpapersOrPortals) {
+            state.wallpapersRevision = (state.wallpapersRevision || 0) + 1;
+            if (root.TileWeaver.rendering && typeof root.TileWeaver.rendering.markAllChunksDirty === 'function') {
+                root.TileWeaver.rendering.markAllChunksDirty();
+            }
+        }
+
         if (Array.isArray(entry.cells)) {
             for (let i = 0; i < entry.cells.length; i++) {
                 const cd = entry.cells[i];
@@ -560,6 +708,8 @@
                 }
             }
         }
+
+        state.highGrassRevision = (state.highGrassRevision || 0) + 1;
 
         if (onRestoreCallback) {
             onRestoreCallback();
@@ -625,13 +775,24 @@
         state.TILE_SIZE = savedState.TILE_SIZE;
         if (savedState.nextlayerid !== undefined) state.nextlayerid = savedState.nextlayerid;
         if (savedState.nextobjectid !== undefined) state.nextobjectid = savedState.nextobjectid;
+        if (savedState.tilesetIdCounter !== undefined) state.tilesetIdCounter = savedState.tilesetIdCounter;
+        if (savedState.assetIdCounter !== undefined) state.assetIdCounter = savedState.assetIdCounter;
+        if (savedState.layerIdCounter !== undefined) state.layerIdCounter = savedState.layerIdCounter;
+        if (savedState.autotileCounter !== undefined) state.autotileCounter = savedState.autotileCounter;
+        if (savedState.animCounter !== undefined) state.animCounter = savedState.animCounter;
         if (savedState.projectProfile !== undefined) state.projectProfile = savedState.projectProfile;
         if (savedState.dimInactiveLayers !== undefined) state.dimInactiveLayers = savedState.dimInactiveLayers;
         if (savedState.cliffBrushHeight !== undefined) {
             state.cliffBrushHeight = savedState.cliffBrushHeight;
-            state.cliffPreviewHeight = Math.min(3, savedState.cliffBrushHeight);
+            state.cliffPreviewHeight = Math.min(6, savedState.cliffBrushHeight);
         }
         if (savedState.cliffEdgeMode !== undefined) state.cliffEdgeMode = savedState.cliffEdgeMode;
+        if (savedState.wallpaperBrushHeight !== undefined) {
+            state.wallpaperBrushHeight = savedState.wallpaperBrushHeight;
+            state.wallpaperPreviewHeight = Math.min(6, savedState.wallpaperBrushHeight);
+        }
+        if (savedState.wallpaperSeamMode !== undefined) state.wallpaperSeamMode = savedState.wallpaperSeamMode;
+        if (savedState.wallpaperWindowSunbeam !== undefined) state.wallpaperWindowSunbeam = savedState.wallpaperWindowSunbeam;
 
         if (Array.isArray(savedState.tilesets)) {
             state.tilesets = savedState.tilesets.map(cloneTilesetSnapshot);
@@ -660,6 +821,8 @@
                         ...l,
                         type: l.type || (objects.length > 0 ? 'objectgroup' : 'tilelayer'),
                         draworder: l.draworder || 'topdown',
+                        wallpapers: Array.isArray(l.wallpapers) ? clonePlainData(l.wallpapers) : [],
+                        wallPortals: Array.isArray(l.wallPortals) ? clonePlainData(l.wallPortals) : [],
                         objects
                     };
                 }
@@ -723,6 +886,9 @@
                     data,
                     terrainVertices,
                     elevationVertices,
+                    cliffTransitions: Array.isArray(l.cliffTransitions) ? clonePlainData(l.cliffTransitions) : [],
+                    wallpapers: Array.isArray(l.wallpapers) ? clonePlainData(l.wallpapers) : [],
+                    wallPortals: Array.isArray(l.wallPortals) ? clonePlainData(l.wallPortals) : [],
                     objects
                 };
                 if (l.mode !== undefined) restoredLayer.mode = l.mode;
@@ -779,10 +945,17 @@
             state.activeLayerIndex = Math.max(0, Math.min(state.mapLayers.length - 1, state.activeLayerIndex));
         }
 
+        if (savedState.activeTilesetIndex !== undefined) {
+            state.activeTilesetIndex = savedState.activeTilesetIndex;
+        }
         if (!state.tilesets || state.tilesets.length === 0) {
             state.activeTilesetIndex = 0;
         } else {
             state.activeTilesetIndex = Math.max(0, Math.min(state.tilesets.length - 1, state.activeTilesetIndex));
+        }
+
+        if (root.TileWeaver.stateModule && typeof root.TileWeaver.stateModule.syncStateIdCounters === 'function') {
+            root.TileWeaver.stateModule.syncStateIdCounters();
         }
 
         if (state.activeAutotileId && Array.isArray(state.autotiles) && !state.autotiles.some(a => a && a.id === state.activeAutotileId)) {
@@ -818,7 +991,9 @@
 
         state.terrainVerticesRevision = (state.terrainVerticesRevision || 0) + 1;
         state.elevationVerticesRevision = (state.elevationVerticesRevision || 0) + 1;
+        state.wallpapersRevision = (state.wallpapersRevision || 0) + 1;
         state.structureRevision = (state.structureRevision || 0) + 1;
+        state.highGrassRevision = (state.highGrassRevision || 0) + 1;
 
         if (root.TileWeaver.rendering && typeof root.TileWeaver.rendering.markAllChunksDirty === 'function') {
             root.TileWeaver.rendering.markAllChunksDirty();
@@ -893,6 +1068,9 @@
         recordCellDelta,
         recordVertexDelta,
         recordElevationDelta,
+        recordCliffTransitionsDelta,
+        recordWallpapersDelta,
+        recordWallPortalsDelta,
         recordPassabilityDelta,
         recordRegionDelta,
         commitHistoryTransaction,

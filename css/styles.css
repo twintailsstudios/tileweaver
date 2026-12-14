@@ -304,6 +304,11 @@ textarea:focus-visible,
     background-color: #0f172a !important;
     box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.4), 0 4px 12px rgba(59, 130, 246, 0.15) !important;
 }
+.swatch-card-v2.active-wallpaper, .swatch-card-compact.active-wallpaper, .swatch-chip.active-wallpaper {
+    border-color: #a855f7 !important;
+    background-color: #0f172a !important;
+    box-shadow: 0 0 0 2px rgba(168, 85, 247, 0.45), 0 4px 12px rgba(168, 85, 247, 0.18) !important;
+}
 
 /* Drag-and-Drop Priority Stack Styles */
 .swatch-card-v2[draggable="true"], .swatch-card-compact[draggable="true"] {
@@ -393,6 +398,8 @@ textarea:focus-visible,
     top: 12px;
     left: 50%;
     transform: translateX(-50%);
+    max-width: calc(100% - 24px);
+    width: max-content;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -400,6 +407,9 @@ textarea:focus-visible,
     z-index: 30;
     pointer-events: none;
     transition: opacity 0.18s cubic-bezier(0.16, 1, 0.3, 1), transform 0.18s ease;
+}
+.viewport-hud-stack > * {
+    max-width: 100%;
 }
 
 .viewport-hud-stack.ribbon-fade {
@@ -452,6 +462,11 @@ textarea:focus-visible,
     border-color: #3b82f6 !important;
     background-color: rgba(15, 23, 42, 0.95) !important;
     box-shadow: 0 0 0 1.5px rgba(59, 130, 246, 0.5) !important;
+}
+.ribbon-slot.active-wallpaper {
+    border-color: #a855f7 !important;
+    background-color: rgba(15, 23, 42, 0.95) !important;
+    box-shadow: 0 0 0 1.5px rgba(168, 85, 247, 0.55) !important;
 }
 .ribbon-hotkey-badge {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;

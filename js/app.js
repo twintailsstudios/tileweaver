@@ -42,6 +42,7 @@
         // 1. Resilient Namespace Destructuring with Safe Fallbacks across all 14 Subsystems
         const { initMapData, syncAssetsFromExistingTilesets } = window.TileWeaver.stateModule || {};
         const { setHistoryRestoreCallback, updateHistoryButtons } = window.TileWeaver.history || {};
+        const { invalidateClumpFrameCache } = window.TileWeaver.foliageClumpScatter || {};
         const { initRenderingElements, resizeCanvases, drawMap, drawTileset, startAnimationLoop } = window.TileWeaver.rendering || {};
         const { initHeaderUI } = window.TileWeaver.header || {};
         const { initToolsUI } = window.TileWeaver.tools || {};
@@ -53,6 +54,9 @@
         const { initTilePropertiesUI } = window.TileWeaver.tileProperties || {};
         const { initMaterialPropertiesUI } = window.TileWeaver.materialProperties || {};
         const { initCliffBrushHudUI, syncCliffBrushHudUI } = window.TileWeaver.cliffBrushHud || {};
+        const { initWallpaperBrushHudUI, syncWallpaperBrushHudUI } = window.TileWeaver.wallpaperBrushHud || {};
+        const { initHorizonPreviewWidgetUI } = window.TileWeaver.horizonPreviewWidget || {};
+        const { initWalkDummyPreviewUI, syncWalkDummyHudUI } = window.TileWeaver.walkDummyPreview || {};
         const { initAssetManagerUI, updateAssetCountBadge } = window.TileWeaver.assetManager || {};
         const { initUploadWizardUI } = window.TileWeaver.uploadWizard || {};
         const { initImportWizardUI } = window.TileWeaver.importWizard || {};
@@ -73,6 +77,7 @@
                 if (window.TileWeaver.dom && typeof window.TileWeaver.dom.syncProjectProfileUI === 'function') {
                     window.TileWeaver.dom.syncProjectProfileUI();
                 }
+                if (typeof invalidateClumpFrameCache === 'function') invalidateClumpFrameCache();
                 if (typeof resizeCanvases === 'function') resizeCanvases();
                 if (typeof renderLayerUI === 'function') renderLayerUI();
                 if (typeof syncMaterialsFromAutotiles === 'function') syncMaterialsFromAutotiles();
@@ -109,6 +114,8 @@
 
                 if (typeof drawTileset === 'function') drawTileset();
                 if (typeof syncCliffBrushHudUI === 'function') syncCliffBrushHudUI();
+                if (typeof syncWallpaperBrushHudUI === 'function') syncWallpaperBrushHudUI();
+                if (typeof syncWalkDummyHudUI === 'function') syncWalkDummyHudUI();
                 if (typeof drawMap === 'function') drawMap();
             });
         }
@@ -120,9 +127,12 @@
         if (typeof initViewportUI === 'function') initViewportUI();
         if (typeof initTerrainSwatchesUI === 'function') initTerrainSwatchesUI();
         if (typeof initAutotileWizardUI === 'function') initAutotileWizardUI();
+        if (typeof initHorizonPreviewWidgetUI === 'function') initHorizonPreviewWidgetUI();
         if (typeof initTilePropertiesUI === 'function') initTilePropertiesUI();
         if (typeof initMaterialPropertiesUI === 'function') initMaterialPropertiesUI();
         if (typeof initCliffBrushHudUI === 'function') initCliffBrushHudUI();
+        if (typeof initWallpaperBrushHudUI === 'function') initWallpaperBrushHudUI();
+        if (typeof initWalkDummyPreviewUI === 'function') initWalkDummyPreviewUI();
         if (typeof initAssetManagerUI === 'function') initAssetManagerUI();
         if (typeof initUploadWizardUI === 'function') initUploadWizardUI();
         if (typeof initImportWizardUI === 'function') initImportWizardUI();
@@ -154,6 +164,7 @@
             initTilesetsUI(() => {
                 if (typeof syncAssetsFromExistingTilesets === 'function') syncAssetsFromExistingTilesets();
                 if (typeof updateAssetCountBadge === 'function') updateAssetCountBadge();
+                if (typeof invalidateClumpFrameCache === 'function') invalidateClumpFrameCache();
                 if (typeof resizeCanvases === 'function') resizeCanvases();
                 if (typeof renderLayerUI === 'function') renderLayerUI();
                 if (typeof syncMaterialsFromAutotiles === 'function') syncMaterialsFromAutotiles();
@@ -162,6 +173,7 @@
                 if (typeof updateTransformUI === 'function') updateTransformUI();
                 if (typeof drawTileset === 'function') drawTileset();
                 if (typeof syncCliffBrushHudUI === 'function') syncCliffBrushHudUI();
+                if (typeof syncWallpaperBrushHudUI === 'function') syncWallpaperBrushHudUI();
                 if (typeof drawMap === 'function') drawMap();
 
                 if (window.TileWeaver.tileProperties && typeof window.TileWeaver.tileProperties.updateLiveTilePropertiesPanel === 'function') {
@@ -251,6 +263,8 @@
         if (Array.isArray(state.mapLayers)) {
             for (const layer of state.mapLayers) {
                 if (Array.isArray(layer.objects) && layer.objects.length > 0) return true;
+                if (Array.isArray(layer.wallpapers) && layer.wallpapers.length > 0) return true;
+                if (Array.isArray(layer.wallPortals) && layer.wallPortals.length > 0) return true;
                 if (Array.isArray(layer.elevationVertices)) {
                     for (const eRow of layer.elevationVertices) {
                         if (Array.isArray(eRow) && eRow.some(v => v !== 0 && v !== null && v !== undefined)) {

@@ -61,7 +61,7 @@
         return obj;
     }
 
-    let appReleaseVersion = '3.3.3';
+    let appReleaseVersion = '3.3.4';
     if (typeof require !== 'undefined') {
         try {
             const pkg = require('../package.json');
@@ -91,6 +91,17 @@
 
         /** Default map height in tiles (20 tiles) */
         DEFAULT_MAP_HEIGHT: 20,
+
+        /** Supported vertical cliff wall heights in tiles per elevation tier Z (1x..6x = 32px..192px @ 32px) */
+        MAX_CLIFF_WALL_HEIGHT: 6,
+        CLIFF_WALL_HEIGHTS: [1, 2, 3, 4, 5, 6],
+
+        /** Supported 2.5D interior wallpaper facade drop heights in tiles (1x..6x = 32px..192px @ 32px) */
+        MAX_WALLPAPER_HEIGHT: 6,
+        WALLPAPER_HEIGHTS: [1, 2, 3, 4, 5, 6],
+
+        /** Safety circuit-breaker ceiling for 1-Click Room Back-Wall Fill BFS (prevents unclosed 500x500 floods) */
+        MAX_WALLPAPER_ROOM_FILL_CELLS: 2500,
 
         /**
          * Canonical Ecological & Navigation AI Material Taxonomy.
@@ -222,6 +233,87 @@
         },
 
         /**
+         * 16-Bit Sub-Grid Cliff Navigation Word Specification (`twCliffNav16` per 16x16 sub-cell):
+         *   ┌──────────┬────────────────┬──────────────┬──────────────┬──────────────┬──────────────┐
+         *   │ 15 .. 14 │     Bit 13     │    12 .. 10  │    Bit 9     │    Bit 8     │  7..4 / 3..0 │
+         *   │ Reserved │   IN_SHADOW    │  TRANS_TYPE  │ LOWER_BLOCK  │ UPPER_BLOCK  │ lowerZ/upperZ│
+         *   └──────────┴────────────────┴──────────────┴──────────────┴──────────────┴──────────────┘
+         *   - Bits  3..0  : UPPER_Z        (0..15)  Walkable plateau/ground tier on top of this sub-cell
+         *   - Bits  7..4  : LOWER_Z        (0..15)  Lowland tier underneath overhang pocket (equals UPPER_Z when no overhang)
+         *   - Bit   8     : UPPER_BLOCKED  (0|1)    1 = Impassable at Z = UPPER_Z (rock shaft, base dy=0, water, or Solid X)
+         *   - Bit   9     : LOWER_BLOCKED  (0|1)    1 = Impassable at Z = LOWER_Z under overhang (water, boulder, or Solid X)
+         *   - Bits 12..10 : TRANS_TYPE     (0..7)   0=None, 1=StairSouth, 2=StairEast, 3=StairWest, 4=Reserved,
+         *                                           5=LedgeSouth, 6=LedgeEast, 7=LedgeWest
+         *   - Bit  13     : IN_SHADOW      (0|1)    1 = Sub-cell sits inside cliff base contact shadow or overhang shade
+         *   - Bits 15..14 : RESERVED       (0..3)   Reserved for future ecological/speed surface modifiers
+         */
+        NAV16_SCHEMA: {
+            UPPER_Z_MASK: 0x000F,
+            LOWER_Z_SHIFT: 4,
+            LOWER_Z_MASK: 0x00F0,
+            UPPER_BLOCKED_BIT: 1 << 8,
+            LOWER_BLOCKED_BIT: 1 << 9,
+            TRANS_SHIFT: 10,
+            TRANS_MASK: 0x1C00,
+            IN_SHADOW_BIT: 1 << 13,
+            TRANS_NONE: 0,
+            TRANS_STAIR_SOUTH: 1,
+            TRANS_STAIR_EAST: 2,
+            TRANS_STAIR_WEST: 3,
+            TRANS_LEDGE_SOUTH: 5,
+            TRANS_LEDGE_EAST: 6,
+            TRANS_LEDGE_WEST: 7,
+            FRONT_CUTLINE_SUB_ROWS: 3
+        },
+
+        /**
+         * 16-Bit Sub-Grid High Grass Word Specification (`twHighGrass16` per 16x16 sub-cell):
+         *   ┌──────────┬──────────────┬──────────────┬──────────────────┬──────────────────┐
+         *   │ 15 .. 14 │    Bit 13    │    Bit 12    │     11 .. 6      │      5 .. 0      │
+         *   │  STYLE   │ LOWER_CUTOUT │ UPPER_CUTOUT │  LOWER_DEPTH_PX  │  UPPER_DEPTH_PX  │
+         *   └──────────┴──────────────┴──────────────┴──────────────────┴──────────────────┘
+         *   - Bits  5..0  : UPPER_DEPTH_PX (0..63) Wading depth in px at walkable `upperZ` (0 = none)
+         *   - Bits 11..6  : LOWER_DEPTH_PX (0..63) Wading depth in px at `lowerZ` under cliff overhangs
+         *   - Bit  12     : UPPER_CUTOUT   (0|1)   1 = Mode A transparent cutout tuft; 0 = Mode B opaque
+         *   - Bit  13     : LOWER_CUTOUT   (0|1)   1 = Mode A transparent cutout tuft; 0 = Mode B opaque
+         *   - Bits 15..14 : STYLE_HINT     (0..3)  Palette / rustle preset hint
+         */
+        HIGH_GRASS_SCHEMA: {
+            UPPER_DEPTH_MASK: 0x003F,
+            LOWER_DEPTH_SHIFT: 6,
+            LOWER_DEPTH_MASK: 0x0FC0,
+            UPPER_CUTOUT_BIT: 1 << 12,
+            LOWER_CUTOUT_BIT: 1 << 13,
+            STYLE_SHIFT: 14,
+            STYLE_MASK: 0xC000,
+            MAX_DEPTH_PX: 63,
+            DEFAULT_DEPTH_RATIO: 0.375,
+            MAX_ENTITY_WADE_RATIO: 0.48,
+            CUTOUT_ALPHA_MAX: 80,
+            CUTOUT_MIN_TRANSPARENT_RATIO: 0.15
+        },
+
+        /**
+         * Optional custom artist slot keys for Multi-Face Stairs & One-Way Jump Ledges on `cliffAT.mapping`.
+         * If unmapped on a standard 6x5 sheet, `cliffTransitions.js` auto-generates a palette-matched
+         * 8x2 companion sheet (West variants reuse East art with `flipH: true` unless explicitly mapped).
+         */
+        CLIFF_TRANSITION_SLOT_KEYS: [
+            'stair_s_top', 'stair_s_mid', 'stair_s_base',
+            'stair_e_top', 'stair_e_mid', 'stair_e_bot', 'stair_e_wall', 'stair_e_base',
+            'ledge_s', 'ledge_e'
+        ],
+
+        /**
+         * Procedural 8x2 Companion Transition Spritesheet Matrix (`256x64px` @ `32px` tile size).
+         * Row 0 holds primary walkable treads & jump ledges; Row 1 holds tapered stone side-walls & curbs.
+         */
+        CLIFF_TRANSITION_COMPANION_MATRIX: [
+            ['stair_s_top',   'stair_s_mid',       'stair_s_base',  'ledge_s',           'stair_e_top',       'stair_e_mid', 'stair_e_bot', 'ledge_e'],
+            ['stair_e_wall',  'stair_e_wall_half', 'stair_e_base',  'stair_e_base_half', 'stair_e_curb_half', null,          null,          null]
+        ],
+
+        /**
          * Authoritative 9x3 Cardinal Wall Matrix Layout.
          * Row 0: [ null, 'cornerTL', 'cornerTR', null, 'capN', null, null, 'tNorth', null ]
          * Row 1: [ 'post', 'cornerBL', 'cornerBR', 'capW', 'cross', 'capE', 'tWest', null, 'tEast' ]
@@ -231,6 +323,96 @@
             [null, 'cornerTL', 'cornerTR', null, 'capN',  null, null, 'tNorth', null],
             ['post', 'cornerBL', 'cornerBR', 'capW', 'cross', 'capE', 'tWest', null, 'tEast'],
             ['pipeH', 'pipeV',   null,       null, 'capS',  null, null, 'tSouth', null]
+        ],
+
+        /**
+         * Tier 1: Standalone 4x4 (16-Slot) Interior Wallpaper Facade Core Matrix (`128x128px` @ `32px`).
+         * - Rows 0..2, Cols 0..2: Contiguous 3x3 standing room wall (Crown -> Repeating Body -> Wainscot/Baseboard).
+         * - Col 3, Rows 0..2: 1-Tile-Wide (`W = 1`) narrow pillar/column (`col_top`, `col_mid`, `col_bot`).
+         * - Row 3, Cols 0..3: `H = 1` low wall / counter plinth (`h1_l`, `h1_c`, `h1_r`, `single_1x1`).
+         */
+        WALLPAPER_4X4_MATRIX: [
+            ['top_l', 'top_c', 'top_r', 'col_top'],
+            ['mid_l', 'mid_c', 'mid_r', 'col_mid'],
+            ['bot_l', 'bot_c', 'bot_r', 'col_bot'],
+            ['h1_l',  'h1_c',  'h1_r',  'single_1x1']
+        ],
+
+        /**
+         * Tier 2: Extended 6x5 (30-Slot) Studio Diorama Wallpaper Matrix (`192x160px` @ `32px`, matching `cliff_6x5`).
+         * WHY THIS EXACT GEOMETRY:
+         * - `[0..3][0..3]` is 100% identical to `WALLPAPER_4X4_MATRIX` so 16-tile sheets map with zero shift!
+         * - `Cols 4..5, Rows 0..3` add sunlit/beveled Protruding Outer Corners (`out_top/mid/bot/h1_l/r`), distinguishing
+         *   recessed inner room corners (AO shadow crease) from protruding alcove/counter corners!
+         * - `Row 4, Cols 0..2` (`shadow_l/c/r`) sit directly beneath `Cols 0..2` as a tapered 3-tile floor contact shadow,
+         *   while `Row 4, Cols 3..5` (`var_top_1`, `var_mid_1`, `var_bot_1`) give variations at EVERY height (including `2x`!).
+         */
+        WALLPAPER_STUDIO_6X5_MATRIX: [
+            ['top_l',    'top_c',    'top_r',    'col_top',    'out_top_l', 'out_top_r'],
+            ['mid_l',    'mid_c',    'mid_r',    'col_mid',    'out_mid_l', 'out_mid_r'],
+            ['bot_l',    'bot_c',    'bot_r',    'col_bot',    'out_bot_l', 'out_bot_r'],
+            ['h1_l',     'h1_c',     'h1_r',     'single_1x1', 'out_h1_l',  'out_h1_r' ],
+            ['shadow_l', 'shadow_c', 'shadow_r', 'var_top_1',  'var_mid_1', 'var_bot_1']
+        ],
+
+        /**
+         * Per-Slot Ecological (`NPC_Alpha` `aiMaterial`) & Derived Passability Metadata for 2.5D Wallpaper Facades.
+         * WHY `shadow_*` HAS `aiMaterial: ''` AND `derivedFlag: 0`:
+         * Floor contact shadows project onto the walkable room floor (`rAnchor + effH + 1`). Tagging `'boulder'`
+         * on `shadow_*` would block NPCs and players from walking near interior walls or counters in `NPC_Alpha`!
+         */
+        WALLPAPER_SLOT_METADATA: {
+            // 16-Tile Core Wall Face Slots (Solid Impassable Wall Surface)
+            top_l:      { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'crown',  isOptionalStudio: false },
+            top_c:      { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'crown',  isOptionalStudio: false },
+            top_r:      { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'crown',  isOptionalStudio: false },
+            col_top:    { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'column', isOptionalStudio: false },
+            mid_l:      { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'body',   isOptionalStudio: false },
+            mid_c:      { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'body',   isOptionalStudio: false },
+            mid_r:      { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'body',   isOptionalStudio: false },
+            col_mid:    { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'column', isOptionalStudio: false },
+            bot_l:      { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'base',   isOptionalStudio: false },
+            bot_c:      { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'base',   isOptionalStudio: false },
+            bot_r:      { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'base',   isOptionalStudio: false },
+            col_bot:    { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'column', isOptionalStudio: false },
+            h1_l:       { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'low1x',  isOptionalStudio: false },
+            h1_c:       { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'low1x',  isOptionalStudio: false },
+            h1_r:       { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'low1x',  isOptionalStudio: false },
+            single_1x1: { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'low1x',  isOptionalStudio: false },
+            // 14 Optional 6x5 Studio Extension Slots (Outer Bevels, Variations & Walkable Floor Contact Shadows)
+            out_top_l:  { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'outer',  isOptionalStudio: true },
+            out_top_r:  { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'outer',  isOptionalStudio: true },
+            out_mid_l:  { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'outer',  isOptionalStudio: true },
+            out_mid_r:  { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'outer',  isOptionalStudio: true },
+            out_bot_l:  { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'outer',  isOptionalStudio: true },
+            out_bot_r:  { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'outer',  isOptionalStudio: true },
+            out_h1_l:   { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'outer',  isOptionalStudio: true },
+            out_h1_r:   { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'outer',  isOptionalStudio: true },
+            var_top_1:  { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'var',    isOptionalStudio: true },
+            var_mid_1:  { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'var',    isOptionalStudio: true },
+            var_bot_1:  { aiMaterial: 'boulder', passable: 'solid',    derivedFlag: 2, tier: 'var',    isOptionalStudio: true },
+            shadow_l:   { aiMaterial: '',        passable: 'passable', derivedFlag: 0, tier: 'shadow', isOptionalStudio: true },
+            shadow_c:   { aiMaterial: '',        passable: 'passable', derivedFlag: 0, tier: 'shadow', isOptionalStudio: true },
+            shadow_r:   { aiMaterial: '',        passable: 'passable', derivedFlag: 0, tier: 'shadow', isOptionalStudio: true }
+        },
+
+        /**
+         * Optional custom artist slot keys for Wall Portals (`Door`, `Arch`, `Window`, & `Sunbeam`) on `wallpaperAT.mapping`.
+         * Unmapped slots automatically fall back to `wallPortals.js`'s cached palette-matched `6x2` companion sheet.
+         */
+        WALL_PORTAL_SLOT_KEYS: [
+            'door_frame_l', 'door_frame_r', 'door_sill',
+            'arch_top_l', 'arch_top_r', 'arch_top_single',
+            'window_1x1', 'window_tall_top', 'window_tall_bot', 'sunbeam_floor',
+            'side_door_top', 'side_door_threshold'
+        ],
+
+        /**
+         * Procedural 6x2 Companion Wall Portal Spritesheet Matrix (`192x64px` @ `32px` tile size).
+         */
+        WALL_PORTAL_COMPANION_MATRIX: [
+            ['door_frame_l', 'door_frame_r',    'door_sill',       'arch_top_l',    'arch_top_r',     'arch_top_single'],
+            ['window_1x1',   'window_tall_top', 'window_tall_bot', 'sunbeam_floor', 'side_door_top',  'side_door_threshold']
         ],
 
         /**
@@ -433,6 +615,47 @@
                 { category: '🧩 Inner Corner Concave Cutouts', key: 'innerTR', label: '🧩 Inner TR Corner', desc: 'Interior corner cutout turning Top-Right.', icon: 'ph-intersect' },
                 { category: '🧩 Inner Corner Concave Cutouts', key: 'innerBL', label: '🧩 Inner BL Corner', desc: 'Interior corner cutout turning Bottom-Left.', icon: 'ph-intersect' },
                 { category: '🧩 Inner Corner Concave Cutouts', key: 'innerBR', label: '🧩 Inner BR Corner', desc: 'Interior corner cutout turning Bottom-Right.', icon: 'ph-intersect' }
+            ],
+
+            // 2.5D Interior Wallpaper Facade System: 16-Slot 4x4 Core + 14-Slot 6x5 Studio Diorama Extension
+            'wallpaper': [
+                // --- TIER 1: 16 REQUIRED 4x4 CORE SLOTS (Cols 0..3, Rows 0..3) ---
+                { category: '👑 [Core 4x4 · Row 0] Top Crown Molding (y = 1)', tier: 'core', requiredCore: true, fallbackKey: 'top_c', gridCoordStr: '(0,0)', anatomicalBadge: 'Inner Crown L', key: 'top_l', label: '(0,0) top_l · Left Inner Crown', desc: 'Top-left wall crown molding tucked against a West side wall (vertical AO crease on left edge).', icon: 'ph-arrow-up-left' },
+                { category: '👑 [Core 4x4 · Row 0] Top Crown Molding (y = 1)', tier: 'core', requiredCore: true, fallbackKey: null, gridCoordStr: '(0,1)', anatomicalBadge: 'Center Crown', key: 'top_c', label: '(0,1) top_c · Center Crown Molding', desc: 'Seamless horizontal top wall crown molding right below the structural wall_9x3 cap.', icon: 'ph-arrow-up' },
+                { category: '👑 [Core 4x4 · Row 0] Top Crown Molding (y = 1)', tier: 'core', requiredCore: true, fallbackKey: 'top_c', gridCoordStr: '(0,2)', anatomicalBadge: 'Inner Crown R', key: 'top_r', label: '(0,2) top_r · Right Inner Crown', desc: 'Top-right wall crown molding tucked against an East side wall (vertical AO crease on right edge).', icon: 'ph-arrow-up-right' },
+                { category: '👑 [Core 4x4 · Row 0] Top Crown Molding (y = 1)', tier: 'core', requiredCore: true, fallbackKey: 'top_c', gridCoordStr: '(0,3)', anatomicalBadge: '1-Wide Top', key: 'col_top', label: '(0,3) col_top · 1-Wide Pillar Top', desc: 'Top crown tile for a 1-tile-wide narrow column or divider wall end (W=1, H>=2).', icon: 'ph-columns' },
+
+                { category: '🧱 [Core 4x4 · Row 1] Repeating Mid Body (y = 2..H-1)', tier: 'core', requiredCore: true, fallbackKey: 'mid_c', gridCoordStr: '(1,0)', anatomicalBadge: 'Inner Body L', key: 'mid_l', label: '(1,0) mid_l · Left Inner Body', desc: 'Repeating middle wallpaper/brick body along a West inner room corner (repeats for H >= 3).', icon: 'ph-arrow-left' },
+                { category: '🧱 [Core 4x4 · Row 1] Repeating Mid Body (y = 2..H-1)', tier: 'core', requiredCore: true, fallbackKey: null, gridCoordStr: '(1,1)', anatomicalBadge: 'Center Body', key: 'mid_c', label: '(1,1) mid_c · Center Repeating Body', desc: '32x32 vertically & horizontally tileable wallpaper/plaster/brick body (repeats H-2 times for H >= 3).', icon: 'ph-wall' },
+                { category: '🧱 [Core 4x4 · Row 1] Repeating Mid Body (y = 2..H-1)', tier: 'core', requiredCore: true, fallbackKey: 'mid_c', gridCoordStr: '(1,2)', anatomicalBadge: 'Inner Body R', key: 'mid_r', label: '(1,2) mid_r · Right Inner Body', desc: 'Repeating middle wallpaper/brick body along an East inner room corner (repeats for H >= 3).', icon: 'ph-arrow-right' },
+                { category: '🧱 [Core 4x4 · Row 1] Repeating Mid Body (y = 2..H-1)', tier: 'core', requiredCore: true, fallbackKey: 'mid_c', gridCoordStr: '(1,3)', anatomicalBadge: '1-Wide Mid', key: 'col_mid', label: '(1,3) col_mid · 1-Wide Pillar Mid', desc: 'Repeating middle shaft for a 1-tile-wide narrow column or divider wall (W=1, H>=3).', icon: 'ph-columns' },
+
+                { category: '🪵 [Core 4x4 · Row 2] Wainscoting & Baseboard (y = H)', tier: 'core', requiredCore: true, fallbackKey: 'bot_c', gridCoordStr: '(2,0)', anatomicalBadge: 'Inner Base L', key: 'bot_l', label: '(2,0) bot_l · Left Wainscot & Baseboard', desc: 'Bottom-left chair rail, wood wainscoting, and floor baseboard meeting a West side wall.', icon: 'ph-arrow-down-left' },
+                { category: '🪵 [Core 4x4 · Row 2] Wainscoting & Baseboard (y = H)', tier: 'core', requiredCore: true, fallbackKey: null, gridCoordStr: '(2,1)', anatomicalBadge: 'Center Base', key: 'bot_c', label: '(2,1) bot_c · Center Wainscot & Baseboard', desc: 'Seamless horizontal bottom wainscoting and baseboard where the wall meets the room floor.', icon: 'ph-arrow-down' },
+                { category: '🪵 [Core 4x4 · Row 2] Wainscoting & Baseboard (y = H)', tier: 'core', requiredCore: true, fallbackKey: 'bot_c', gridCoordStr: '(2,2)', anatomicalBadge: 'Inner Base R', key: 'bot_r', label: '(2,2) bot_r · Right Wainscot & Baseboard', desc: 'Bottom-right chair rail, wood wainscoting, and floor baseboard meeting an East side wall.', icon: 'ph-arrow-down-right' },
+                { category: '🪵 [Core 4x4 · Row 2] Wainscoting & Baseboard (y = H)', tier: 'core', requiredCore: true, fallbackKey: 'bot_c', gridCoordStr: '(2,3)', anatomicalBadge: '1-Wide Base', key: 'col_bot', label: '(2,3) col_bot · 1-Wide Pillar Base', desc: 'Bottom plinth/baseboard for a 1-tile-wide narrow column or divider wall (W=1, H>=2).', icon: 'ph-columns' },
+
+                { category: '📏 [Core 4x4 · Row 3] 1-Tile Low Wall / Counter (H = 1)', tier: 'core', requiredCore: true, fallbackKey: 'h1_c', gridCoordStr: '(3,0)', anatomicalBadge: '1x Low L', key: 'h1_l', label: '(3,0) h1_l · 1x Low Wall Left', desc: 'Combined crown + baseboard left end for 1-tile-high walls, half-partitions, and shop counters.', icon: 'ph-minus' },
+                { category: '📏 [Core 4x4 · Row 3] 1-Tile Low Wall / Counter (H = 1)', tier: 'core', requiredCore: true, fallbackKey: 'bot_c', gridCoordStr: '(3,1)', anatomicalBadge: '1x Low C', key: 'h1_c', label: '(3,1) h1_c · 1x Low Wall Center', desc: 'Combined crown + baseboard center span for 1-tile-high walls and counters (H=1).', icon: 'ph-minus' },
+                { category: '📏 [Core 4x4 · Row 3] 1-Tile Low Wall / Counter (H = 1)', tier: 'core', requiredCore: true, fallbackKey: 'h1_c', gridCoordStr: '(3,2)', anatomicalBadge: '1x Low R', key: 'h1_r', label: '(3,2) h1_r · 1x Low Wall Right', desc: 'Combined crown + baseboard right end for 1-tile-high walls and counters (H=1).', icon: 'ph-minus' },
+                { category: '📏 [Core 4x4 · Row 3] 1-Tile Low Wall / Counter (H = 1)', tier: 'core', requiredCore: true, fallbackKey: 'h1_c', gridCoordStr: '(3,3)', anatomicalBadge: '1x1 Pedestal', key: 'single_1x1', label: '(3,3) single_1x1 · Standalone 1x1 Plinth', desc: 'Standalone 1x1 pillar face below an isolated wall post at height H=1.', icon: 'ph-square' },
+
+                // --- TIER 2: 14 OPTIONAL 6x5 STUDIO EXTENSION SLOTS (Cols 4..5 & Row 4) ---
+                { category: '✨ [Studio 6x5 · Cols 4-5] Protruding Outer Bevels (Optional)', tier: 'studio', requiredCore: false, fallbackKey: 'top_l', gridCoordStr: '(0,4)', anatomicalBadge: 'Outer Crown L', key: 'out_top_l', label: '(0,4) out_top_l · Protruding Crown Left (Optional)', desc: 'Crisp sunlit left bevel for protruding outer wall corners (falls back to top_l on 4x4 sheets).', icon: 'ph-corners-out' },
+                { category: '✨ [Studio 6x5 · Cols 4-5] Protruding Outer Bevels (Optional)', tier: 'studio', requiredCore: false, fallbackKey: 'top_r', gridCoordStr: '(0,5)', anatomicalBadge: 'Outer Crown R', key: 'out_top_r', label: '(0,5) out_top_r · Protruding Crown Right (Optional)', desc: 'Shaded right bevel for protruding outer wall corners (falls back to top_r on 4x4 sheets).', icon: 'ph-corners-out' },
+                { category: '✨ [Studio 6x5 · Cols 4-5] Protruding Outer Bevels (Optional)', tier: 'studio', requiredCore: false, fallbackKey: 'mid_l', gridCoordStr: '(1,4)', anatomicalBadge: 'Outer Body L', key: 'out_mid_l', label: '(1,4) out_mid_l · Protruding Body Left (Optional)', desc: 'Sunlit left bevel mid-body for protruding outer corners (falls back to mid_l on 4x4 sheets).', icon: 'ph-corners-out' },
+                { category: '✨ [Studio 6x5 · Cols 4-5] Protruding Outer Bevels (Optional)', tier: 'studio', requiredCore: false, fallbackKey: 'mid_r', gridCoordStr: '(1,5)', anatomicalBadge: 'Outer Body R', key: 'out_mid_r', label: '(1,5) out_mid_r · Protruding Body Right (Optional)', desc: 'Shaded right bevel mid-body for protruding outer corners (falls back to mid_r on 4x4 sheets).', icon: 'ph-corners-out' },
+                { category: '✨ [Studio 6x5 · Cols 4-5] Protruding Outer Bevels (Optional)', tier: 'studio', requiredCore: false, fallbackKey: 'bot_l', gridCoordStr: '(2,4)', anatomicalBadge: 'Outer Base L', key: 'out_bot_l', label: '(2,4) out_bot_l · Protruding Base Left (Optional)', desc: 'Sunlit left bevel baseboard for protruding outer corners (falls back to bot_l on 4x4 sheets).', icon: 'ph-corners-out' },
+                { category: '✨ [Studio 6x5 · Cols 4-5] Protruding Outer Bevels (Optional)', tier: 'studio', requiredCore: false, fallbackKey: 'bot_r', gridCoordStr: '(2,5)', anatomicalBadge: 'Outer Base R', key: 'out_bot_r', label: '(2,5) out_bot_r · Protruding Base Right (Optional)', desc: 'Shaded right bevel baseboard for protruding outer corners (falls back to bot_r on 4x4 sheets).', icon: 'ph-corners-out' },
+                { category: '✨ [Studio 6x5 · Cols 4-5] Protruding Outer Bevels (Optional)', tier: 'studio', requiredCore: false, fallbackKey: 'h1_l', gridCoordStr: '(3,4)', anatomicalBadge: 'Outer 1x L', key: 'out_h1_l', label: '(3,4) out_h1_l · Protruding 1x Left (Optional)', desc: 'Sunlit left bevel for 1-tile-high protruding counters/walls (falls back to h1_l).', icon: 'ph-corners-out' },
+                { category: '✨ [Studio 6x5 · Cols 4-5] Protruding Outer Bevels (Optional)', tier: 'studio', requiredCore: false, fallbackKey: 'h1_r', gridCoordStr: '(3,5)', anatomicalBadge: 'Outer 1x R', key: 'out_h1_r', label: '(3,5) out_h1_r · Protruding 1x Right (Optional)', desc: 'Shaded right bevel for 1-tile-high protruding counters/walls (falls back to h1_r).', icon: 'ph-corners-out' },
+
+                { category: '🌑 [Studio 6x5 · Row 4] Tapered Floor Shadows & Variations (Optional)', tier: 'studio', requiredCore: false, fallbackKey: null, gridCoordStr: '(4,0)', anatomicalBadge: 'Shadow Left', key: 'shadow_l', label: '(4,0) shadow_l · Tapered Floor Shadow Left (Optional)', desc: 'Translucent (~25% alpha) floor contact shadow left taper cast onto y = H+1 (passable, aiMaterial: empty).', icon: 'ph-gradient' },
+                { category: '🌑 [Studio 6x5 · Row 4] Tapered Floor Shadows & Variations (Optional)', tier: 'studio', requiredCore: false, fallbackKey: null, gridCoordStr: '(4,1)', anatomicalBadge: 'Shadow Center', key: 'shadow_c', label: '(4,1) shadow_c · Floor Contact Shadow Center (Optional)', desc: 'Translucent (~25% alpha) floor contact shadow band below bot_c (passable, aiMaterial: empty).', icon: 'ph-gradient' },
+                { category: '🌑 [Studio 6x5 · Row 4] Tapered Floor Shadows & Variations (Optional)', tier: 'studio', requiredCore: false, fallbackKey: null, gridCoordStr: '(4,2)', anatomicalBadge: 'Shadow Right', key: 'shadow_r', label: '(4,2) shadow_r · Tapered Floor Shadow Right (Optional)', desc: 'Translucent (~25% alpha) floor contact shadow right taper cast onto y = H+1 (passable, aiMaterial: empty).', icon: 'ph-gradient' },
+                { category: '🌑 [Studio 6x5 · Row 4] Tapered Floor Shadows & Variations (Optional)', tier: 'studio', requiredCore: false, fallbackKey: 'top_c', gridCoordStr: '(4,3)', anatomicalBadge: 'Crown Variant', key: 'var_top_1', label: '(4,3) var_top_1 · Crown Variation (Optional)', desc: 'Optional cracked/ornate crown molding variation scattered onto top_c (works at H=2..6!).', icon: 'ph-sparkle' },
+                { category: '🌑 [Studio 6x5 · Row 4] Tapered Floor Shadows & Variations (Optional)', tier: 'studio', requiredCore: false, fallbackKey: 'mid_c', gridCoordStr: '(4,4)', anatomicalBadge: 'Body Variant', key: 'var_mid_1', label: '(4,4) var_mid_1 · Mid Body Variation (Optional)', desc: 'Optional sconce/brick/peeling-paper variation scattered onto mid_c (works at H=3..6).', icon: 'ph-sparkle' },
+                { category: '🌑 [Studio 6x5 · Row 4] Tapered Floor Shadows & Variations (Optional)', tier: 'studio', requiredCore: false, fallbackKey: 'bot_c', gridCoordStr: '(4,5)', anatomicalBadge: 'Base Variant', key: 'var_bot_1', label: '(4,5) var_bot_1 · Baseboard Variation (Optional)', desc: 'Optional mouse-hole/scuffed wainscoting variation scattered onto bot_c (works at H=2..6!).', icon: 'ph-sparkle' }
             ]
 
         },
@@ -462,6 +685,12 @@
                     return constantsObj.CLIFF_DIORAMA_6X5_MATRIX;
                 case 'wall_9x3':
                     return constantsObj.WALL_9X3_MATRIX;
+                case 'wallpaper_4x4':
+                    return constantsObj.WALLPAPER_4X4_MATRIX;
+                case 'wallpaper':
+                case 'wallpaper_6x5':
+                case 'wallpaper_studio_6x5':
+                    return constantsObj.WALLPAPER_STUDIO_6X5_MATRIX;
                 default:
                     return null;
             }

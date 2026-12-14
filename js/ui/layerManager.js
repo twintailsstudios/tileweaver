@@ -73,6 +73,8 @@
                 state.activeLayerIndex = newActiveIndex;
             }
         }
+        state.structureRevision = (state.structureRevision || 0) + 1;
+        state.highGrassRevision = (state.highGrassRevision || 0) + 1;
 
         renderLayerUI();
         drawMap();
@@ -99,6 +101,9 @@
             data: [],
             terrainVertices: [],
             elevationVertices: [],
+            cliffTransitions: [],
+            wallpapers: [],
+            wallPortals: [],
             objects: []
         };
 
@@ -120,6 +125,19 @@
                 cloned.elevationVertices = sourceLayer.elevationVertices.map(row =>
                     Array.isArray(row) ? [...row] : []
                 );
+            }
+            if (Array.isArray(sourceLayer.cliffTransitions)) {
+                cloned.cliffTransitions = sourceLayer.cliffTransitions.map(tr => (tr ? { ...tr } : null)).filter(Boolean);
+            }
+            if (Array.isArray(sourceLayer.wallpapers)) {
+                cloned.wallpapers = window.TileWeaver.wallpaperFacade && typeof window.TileWeaver.wallpaperFacade.cloneWallpapers === 'function'
+                    ? window.TileWeaver.wallpaperFacade.cloneWallpapers(sourceLayer.wallpapers)
+                    : sourceLayer.wallpapers.map(wp => (wp ? { ...wp } : null)).filter(Boolean);
+            }
+            if (Array.isArray(sourceLayer.wallPortals)) {
+                cloned.wallPortals = window.TileWeaver.wallPortals && typeof window.TileWeaver.wallPortals.cloneWallPortals === 'function'
+                    ? window.TileWeaver.wallPortals.cloneWallPortals(sourceLayer.wallPortals)
+                    : sourceLayer.wallPortals.map(pt => (pt ? { ...pt } : null)).filter(Boolean);
             }
         } else if (cloned.type === 'objectgroup') {
             if (Array.isArray(sourceLayer.objects)) {
@@ -151,6 +169,9 @@
 
         const toggleDim = document.getElementById('toggle-dim-inactive');
         if (toggleDim) toggleDim.checked = Boolean(state.dimInactiveLayers);
+
+        const toggleHighGrass = document.getElementById('toggle-high-grass');
+        if (toggleHighGrass) toggleHighGrass.checked = Boolean(state.showHighGrass);
     }
 
     /**
@@ -395,19 +416,31 @@
                 state.activeLayerIndex = i;
                 const activeTs = state.tilesets ? state.tilesets[state.activeTilesetIndex] : null;
 
+                const isCurrentlyObjectTool = (root.TileWeaver.objectInteraction && typeof root.TileWeaver.objectInteraction.isObjectTabTool === 'function')
+                    ? root.TileWeaver.objectInteraction.isObjectTabTool(state.currentTool)
+                    : ['objectSelect', 'objectPlace', 'shapeRect', 'shapeEllipse', 'shapePoint', 'shapePolyline', 'shapePolygon', 'shapeText'].includes(state.currentTool);
+
                 if (layer.type === 'objectgroup') {
-                    if (root.TileWeaver.tools && root.TileWeaver.tools.selectTool) {
+                    // WHY (RT-01): Disarm any lingering Collection card so switching layers never resurrects a stale ghost,
+                    // and preserve the user's active Object tool (`Select`, `Rect`, etc.) if already on the Object tab!
+                    if (root.TileWeaver.tilesetManager && typeof root.TileWeaver.tilesetManager.disarmCollectionSelection === 'function') {
+                        root.TileWeaver.tilesetManager.disarmCollectionSelection({ skipInspector: true, skipRedraw: true });
+                    }
+                    if (!isCurrentlyObjectTool && root.TileWeaver.tools && root.TileWeaver.tools.selectTool) {
                         root.TileWeaver.tools.selectTool('objectPlace');
                     }
                 } else if (layer.type === 'tilelayer') {
                     if (activeTs && activeTs.isCollection) {
+                        if (root.TileWeaver.tilesetManager && typeof root.TileWeaver.tilesetManager.disarmCollectionSelection === 'function') {
+                            root.TileWeaver.tilesetManager.disarmCollectionSelection({ skipInspector: true, skipRedraw: true });
+                        }
                         const normalTsIdx = state.tilesets.findIndex(t => !t.isCollection);
                         if (normalTsIdx >= 0) state.activeTilesetIndex = normalTsIdx;
                         if (root.TileWeaver.tilesetManager && root.TileWeaver.tilesetManager.renderTilesetSelect) {
                             root.TileWeaver.tilesetManager.renderTilesetSelect();
                         }
                     }
-                    if (state.currentTool === 'objectPlace' || state.currentTool === 'objectSelect') {
+                    if (isCurrentlyObjectTool) {
                         if (root.TileWeaver.tools && root.TileWeaver.tools.selectTool) {
                             root.TileWeaver.tools.selectTool('paint');
                         }
@@ -509,6 +542,7 @@
                 btnVis.addEventListener('click', (e) => {
                     e.stopPropagation();
                     layer.visible = !layer.visible;
+                    state.highGrassRevision = (state.highGrassRevision || 0) + 1;
                     renderLayerUI();
                     drawMap();
                 });
@@ -531,6 +565,8 @@
                     const cloned = cloneLayerObject(layer);
                     state.mapLayers.splice(i + 1, 0, cloned);
                     state.activeLayerIndex = i + 1;
+                    state.structureRevision = (state.structureRevision || 0) + 1;
+                    state.highGrassRevision = (state.highGrassRevision || 0) + 1;
                     renderLayerUI();
                     drawMap();
                 });
@@ -546,6 +582,8 @@
                         state.mapLayers[i] = state.mapLayers[i + 1];
                         state.mapLayers[i + 1] = temp;
                         state.activeLayerIndex = i + 1;
+                        state.structureRevision = (state.structureRevision || 0) + 1;
+                        state.highGrassRevision = (state.highGrassRevision || 0) + 1;
                         renderLayerUI();
                         drawMap();
                     }
@@ -562,6 +600,8 @@
                         state.mapLayers[i] = state.mapLayers[i - 1];
                         state.mapLayers[i - 1] = temp;
                         state.activeLayerIndex = i - 1;
+                        state.structureRevision = (state.structureRevision || 0) + 1;
+                        state.highGrassRevision = (state.highGrassRevision || 0) + 1;
                         renderLayerUI();
                         drawMap();
                     }
@@ -625,6 +665,11 @@
             state.dimInactiveLayers = Boolean(e.target.checked);
             drawMap();
         });
+
+        document.getElementById('toggle-high-grass')?.addEventListener('change', (e) => {
+            state.showHighGrass = Boolean(e.target.checked);
+            drawMap();
+        });
     }
 
     /**
@@ -639,6 +684,8 @@
         pushHistoryState();
 
         state.mapLayers.splice(index, 1);
+        state.structureRevision = (state.structureRevision || 0) + 1;
+        state.highGrassRevision = (state.highGrassRevision || 0) + 1;
 
         if (state.activeLayerIndex === index) {
             state.activeLayerIndex = Math.max(0, index - 1);
@@ -650,9 +697,17 @@
 
         const newActiveLayer = state.mapLayers[state.activeLayerIndex];
         if (newActiveLayer) {
-            if (newActiveLayer.type === 'objectgroup' && root.TileWeaver.tools?.selectTool) {
-                root.TileWeaver.tools.selectTool('objectPlace');
-            } else if (newActiveLayer.type === 'tilelayer' && state.currentTool === 'objectPlace' && root.TileWeaver.tools?.selectTool) {
+            const isObjToolNow = (root.TileWeaver.objectInteraction && typeof root.TileWeaver.objectInteraction.isObjectTabTool === 'function')
+                ? root.TileWeaver.objectInteraction.isObjectTabTool(state.currentTool)
+                : ['objectSelect', 'objectPlace', 'shapeRect', 'shapeEllipse', 'shapePoint', 'shapePolyline', 'shapePolygon', 'shapeText'].includes(state.currentTool);
+            if (newActiveLayer.type === 'objectgroup') {
+                if (root.TileWeaver.tilesetManager && typeof root.TileWeaver.tilesetManager.disarmCollectionSelection === 'function') {
+                    root.TileWeaver.tilesetManager.disarmCollectionSelection({ skipInspector: true, skipRedraw: true });
+                }
+                if (!isObjToolNow && root.TileWeaver.tools?.selectTool) {
+                    root.TileWeaver.tools.selectTool('objectPlace');
+                }
+            } else if (newActiveLayer.type === 'tilelayer' && isObjToolNow && root.TileWeaver.tools?.selectTool) {
                 root.TileWeaver.tools.selectTool('paint');
             }
         }

@@ -1485,8 +1485,107 @@ function setupCleanCliffProject(mapW = 12, mapH = 12, leaveOptionalBlank = true)
     assert.strictEqual(Object.keys(state.terrainMapping).length, 30, 'Auto 6x5 Diorama on highland_cliff_6x5.png must map all 30 slots (including populated Col-5 variations)');
     console.log('  ✔ Streamlined 6x5 Diorama-only wizard UI and highland_cliff_6x5.png 1-click mapping verified!\n');
 
+    // =========================================================================
+    // TEST 22: 5-Predicate `isRedundantBaseTerrainFillTile` Guard (`RT-13`)
+    // =========================================================================
+    console.log('▶ TEST 22: 5-Predicate Lowland Base-Fill Suppression vs. Desert Oasis Preservation (RT-13)');
+    {
+        setupCleanCliffProject(10, 10, false);
+        const guardLayer22 = state.mapLayers[0];
+        const baseMat22 = state.materials.find(m => m && m.vertexVal === 0);
+        const cliffAuto22 = state.autotiles.find(a => a && a.isCliff);
+        assert.ok(baseMat22 && cliffAuto22, 'Base Grass material and Cliff autotile must exist');
+
+        // Sculpt a 2x2 Z=1 plateau at c=3..4, r=3..4
+        for (let vy = 3; vy <= 5; vy++) {
+            for (let vx = 3; vx <= 5; vx++) {
+                guardLayer22.elevationVertices[vy][vx] = cliffElevation.packElevationVertex(0, 1);
+            }
+        }
+        // Simulate legacy un-autotiled lowland Grass cell `(tx=baseMat22.tx, ty=baseMat22.ty)` at (3,3)
+        guardLayer22.data[3][3] = { tilesetId: baseMat22.tilesetId, tx: baseMat22.tx, ty: baseMat22.ty };
+        cliffAuto22.mat1Name = 'Cliff Top';
+        assert.strictEqual(cliffElevation.isRedundantBaseTerrainFillTile(guardLayer22, 3, 3, guardLayer22.data[3][3], cliffAuto22), true,
+            'Un-autotiled base Grass on generic "Cliff Top" plateau must be flagged redundant');
+        cliffAuto22.mat1Name = 'Grass';
+        assert.strictEqual(cliffElevation.isRedundantBaseTerrainFillTile(guardLayer22, 3, 3, guardLayer22.data[3][3], cliffAuto22), true,
+            'Un-autotiled base Grass on "Grass" cliff plateau must be flagged redundant');
+        const suppressedOvs = cliffElevation.resolveCliffOverlaysForCell(guardLayer22, 3, 3, guardLayer22.data[3][3]);
+        assert.strictEqual(suppressedOvs.some(o => o.cliffPass === 'tops_decor'), false,
+            'Redundant lowland Grass MUST NOT emit into tops_decor over grid_15 / var_top_1');
+
+        // Intentional Grass oasis stamped onto a Sandstone / Desert cliff (`mat1Name = 'Sandstone'`) MUST be preserved!
+        cliffAuto22.mat1Name = 'Sandstone';
+        assert.strictEqual(cliffElevation.isRedundantBaseTerrainFillTile(guardLayer22, 3, 3, guardLayer22.data[3][3], cliffAuto22), false,
+            'Intentional Grass oasis tile stamped onto a Sandstone cliff plateau MUST NOT be suppressed');
+        const oasisOvs = cliffElevation.resolveCliffOverlaysForCell(guardLayer22, 3, 3, guardLayer22.data[3][3]);
+        assert.strictEqual(oasisOvs.some(o => o.cliffPass === 'tops_decor'), true,
+            'Intentional Grass oasis on Sandstone plateau MUST emit into tops_decor');
+    }
+    console.log('  ✔ 5-predicate tops_decor guard verified for Grass/Cliff Top suppression and Sandstone oasis preservation!\n');
+
+    // =========================================================================
+    // TEST 23: Full 1x..6x Cliff Wall Extrusion, HUD Buttons, Wizard Preview & Undo
+    // =========================================================================
+    console.log('▶ TEST 23: Full 1x..6x Wall Extrusion Formula, HUD [1x..6x] Pills, 288px Wizard Preview & Undo');
+    {
+        assert.strictEqual(constants.MAX_CLIFF_WALL_HEIGHT, 6, 'MAX_CLIFF_WALL_HEIGHT must be 6');
+        assert.deepStrictEqual(Array.from(constants.CLIFF_WALL_HEIGHTS), [1, 2, 3, 4, 5, 6]);
+        for (let h = 1; h <= 6; h++) {
+            assert.ok(htmlSource.includes(`id="btn-cliff-h${h}"`), `index.html must include #btn-cliff-h${h}`);
+            assert.ok(htmlSource.includes(`id="btn-preview-h${h}"`), `index.html must include #btn-preview-h${h}`);
+        }
+
+        setupCleanCliffProject(14, 16, false);
+        cliffHud.initCliffBrushHudUI();
+        cliffHud.setCliffBrushHeight(1);
+        history.clearHistory();
+
+        history.beginHistoryTransaction('sculpt_1x_to_6x');
+        viewport.applyCliffSculptPoints([{ col: 5, row: 2 }, { col: 6, row: 2 }], true, false);
+        history.commitHistoryTransaction();
+
+        // Click through every HUD height button 1x -> 2x -> 3x -> 4x -> 5x -> 6x and verify exact (H-1) mid + 1 base!
+        for (let h = 1; h <= 6; h++) {
+            document.getElementById(`btn-cliff-h${h}`).click();
+            assert.strictEqual(state.cliffBrushHeight, h, `Clicking btn-cliff-h${h} must set cliffBrushHeight = ${h}`);
+            // Lip is at row 3 (`vy=3 -> 4`); mid shaft spans `row = 4 .. 3 + (h - 1)`; base sits at `row = 3 + h`!
+            for (let m = 1; m <= h - 1; m++) {
+                const midOvs = state.mapLayers[0].data[3 + m][5] && state.mapLayers[0].data[3 + m][5].overlays;
+                assert.ok(midOvs && midOvs.some(o => o.slotKey === 'wall_mid_c'),
+                    `H=${h}x must emit wall_mid_c at row ${3 + m}`);
+            }
+            const baseOvs = state.mapLayers[0].data[3 + h][5] && state.mapLayers[0].data[3 + h][5].overlays;
+            assert.ok(baseOvs && baseOvs.some(o => o.slotKey === 'wall_base_c'),
+                `H=${h}x must emit wall_base_c at row ${3 + h}`);
+            if (3 + h + 1 < 16) {
+                const belowBase = state.mapLayers[0].data[3 + h + 1][5] && state.mapLayers[0].data[3 + h + 1][5].overlays;
+                assert.strictEqual(Boolean(belowBase && belowBase.some(o => o.isCliffOverlay)), false,
+                    `H=${h}x must NOT emit cliff overlays past base row ${3 + h}`);
+            }
+        }
+
+        // Undo from 6x -> 5x -> ... -> 1x and verify taller wall rows are cleanly removed at every step!
+        for (let prevH = 5; prevH >= 1; prevH--) {
+            history.undo();
+            assert.strictEqual(state.cliffBrushHeight, prevH, `Undo must step cliffBrushHeight back to ${prevH}`);
+            const staleRow = state.mapLayers[0].data[3 + prevH + 1][5] && state.mapLayers[0].data[3 + prevH + 1][5].overlays;
+            assert.strictEqual(Boolean(staleRow && staleRow.some(o => o.isCliffOverlay)), false,
+                `Undo to ${prevH}x must clear previous ${prevH + 1}x base row ${3 + prevH + 1}`);
+        }
+
+        // Verify Terrain Wizard live cliff preview expands cleanly up to 9 rows (288px) at 6x!
+        state.terrainWizardMode = 'cliff';
+        wizard.initAutotileWizardUI();
+        document.getElementById('btn-preview-h6').click();
+        assert.strictEqual(state.cliffPreviewHeight, 6, 'Clicking btn-preview-h6 must set cliffPreviewHeight = 6');
+        const prevCanvas = document.getElementById('terrain-preview-canvas');
+        assert.strictEqual(prevCanvas.height, 9 * 32, '6x cliff preview canvas must expand to 9 tile rows (288px)');
+    }
+    console.log('  ✔ Full 1x..6x extrusion, HUD buttons, 288px 6x wizard preview, and multi-step Undo verified!\n');
+
     console.log('===============================================================');
-    console.log('🎉 ALL 21/21 6x5 DIORAMA CLIFF & 2.5D ELEVATION TESTS PASSED!');
+    console.log('🎉 ALL 23/23 6x5 DIORAMA CLIFF & 2.5D ELEVATION TESTS PASSED!');
     console.log('===============================================================');
 })().catch(err => {
     console.error('❌ Cliff 6x5 Test Suite Failed:', err);

@@ -52,6 +52,36 @@
     const getState = () => (root.TileWeaver.stateModule && root.TileWeaver.stateModule.state) || root.TileWeaver.state;
     const getConstants = () => root.TileWeaver.constants || {};
 
+    function getCliffTransitions() {
+        if (root.TileWeaver.cliffTransitions) return root.TileWeaver.cliffTransitions;
+        if (typeof require === 'function') {
+            try {
+                const path = require('path');
+                const fs = require('fs');
+                const p1 = path.join(__dirname, 'cliffTransitions.js');
+                const p2 = path.join(__dirname, '..', 'js', 'engine', 'cliffTransitions.js');
+                if (fs.existsSync(p1)) return require(p1);
+                if (fs.existsSync(p2)) return require(p2);
+            } catch (_) {}
+        }
+        return null;
+    }
+
+    function getCliffNavCompiler() {
+        if (root.TileWeaver.cliffNavCompiler) return root.TileWeaver.cliffNavCompiler;
+        if (typeof require === 'function') {
+            try {
+                const path = require('path');
+                const fs = require('fs');
+                const p1 = path.join(__dirname, 'cliffNavCompiler.js');
+                const p2 = path.join(__dirname, '..', 'js', 'engine', 'cliffNavCompiler.js');
+                if (fs.existsSync(p1)) return require(p1);
+                if (fs.existsSync(p2)) return require(p2);
+            } catch (_) {}
+        }
+        return null;
+    }
+
     /** Versioned lookup cache for cliff autotiles & optional variation pixel probes */
     let _cachedStructureRev = -1;
     let _cachedAutotilesRef = null;
@@ -205,7 +235,7 @@
                     if (cell.isDualGridComposite) return true;
                     if (cell.autotileId) {
                         const at = atById.get(cell.autotileId);
-                        if (!at || (!at.isWall && at.mode !== '16tile' && at.mode !== 'wall_9x3' && at.mode !== 'wall' && at.mode !== 'cliff_6x5')) {
+                        if (!at || (!at.isWall && !at.isWallpaper && at.mode !== 'wallpaper' && at.mode !== '16tile' && at.mode !== 'wall_9x3' && at.mode !== 'wall' && at.mode !== 'cliff_6x5')) {
                             return true;
                         }
                     }
@@ -532,6 +562,75 @@
     }
 
     /**
+     * DEFENSIVE GUARD (RT-13): Scoped 5-predicate check suppressing redundant base-terrain fill tiles
+     * (e.g. un-autotiled `Grass` `(tx=1, ty=1)` cells on `alpha_map.json`) from emitting into `tops_decor`
+     * over `grid_15` / `var_top_1` highland turf, while 100% preserving static props, animated water,
+     * non-zero Dual-Grid biomes, upper detail stamps, and intentional grass oases on desert/snow cliffs.
+     *
+     * @param {Object} layer - Host tilelayer
+     * @param {number} col - Grid column
+     * @param {number} row - Grid row
+     * @param {Object} groundTile - Candidate tile/overlay descriptor
+     * @param {Object|null} [cliffAT=null] - Active cliff autotile descriptor (auto-resolved from vertices if omitted)
+     * @returns {boolean} True iff `groundTile` is a redundant lowland base-fill duplicate
+     */
+    function isRedundantBaseTerrainFillTile(layer, col, row, groundTile, cliffAT = null) {
+        // Predicate 1: Layer must host Dual-Grid ground terrain
+        if (!layer || !groundTile || !layerHostsGroundTerrain(layer)) return false;
+
+        // Predicate 2: Must be a plain un-autotiled, non-animated, non-wall tile
+        if (groundTile.isOverlayOnly || groundTile.isDualGridComposite ||
+            groundTile.autotileId || groundTile.animTileId || groundTile.isWall) {
+            return false;
+        }
+
+        // Predicate 3: All 4 corners of `layer.terrainVertices` at `(col, row)` must equal `0`
+        const tv = layer.terrainVertices;
+        if (!Array.isArray(tv) || !tv[row] || !tv[row + 1]) return false;
+        if ((tv[row][col] || 0) !== 0 || (tv[row][col + 1] || 0) !== 0 ||
+            (tv[row + 1][col] || 0) !== 0 || (tv[row + 1][col + 1] || 0) !== 0) {
+            return false;
+        }
+
+        // Predicate 4: `(tilesetId, tx, ty)` must match the project's `vertexVal === 0` base material tile
+        const st = getState();
+        if (!st || !Array.isArray(st.materials)) return false;
+        const baseMat = st.materials.find(m => m && !m.isCliff && !m.isWall && (m.vertexVal || 0) === 0);
+        if (!baseMat || typeof baseMat.tx !== 'number' || typeof baseMat.ty !== 'number') return false;
+
+        const fallbackTsId = (st.tilesets && st.tilesets[0] && st.tilesets[0].id) || '';
+        const cellTsId = groundTile.tilesetId || fallbackTsId;
+        const matTsId = baseMat.tilesetId || fallbackTsId;
+        if (cellTsId !== matTsId || (groundTile.tx || 0) !== baseMat.tx || (groundTile.ty || 0) !== baseMat.ty) {
+            return false;
+        }
+
+        // Predicate 5: Cliff top material name must match base material name (or wizard default `Cliff Top*`),
+        // preserving intentional grass oases stamped onto desert/sandstone/snow plateaus!
+        let effCliffAT = cliffAT;
+        if (!effCliffAT && Array.isArray(layer.elevationVertices) && layer.elevationVertices[row] && layer.elevationVertices[row + 1]) {
+            const p0 = layer.elevationVertices[row][col] | 0;
+            const p1 = layer.elevationVertices[row][col + 1] | 0;
+            const p2 = layer.elevationVertices[row + 1][col] | 0;
+            const p3 = layer.elevationVertices[row + 1][col + 1] | 0;
+            const activePacked = (p0 & 0xFF) ? p0 : ((p1 & 0xFF) ? p1 : ((p2 & 0xFF) ? p2 : p3));
+            if (activePacked & 0xFF) {
+                effCliffAT = resolveCliffAutotileByStyleIdx((activePacked >>> 8) & 0xFF);
+            }
+        }
+        if (!effCliffAT) return false;
+
+        const baseName = String(baseMat.name || '').trim().toLowerCase();
+        const topName = String(effCliffAT.mat1Name || '').trim().toLowerCase();
+        const isGenericTopLabel = !topName || /^cliff\s*top(?:_\d+)?$/i.test(topName);
+        if (!isGenericTopLabel && topName !== baseName) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
      * Evaluates all 2.5D cliff walls, plateau rims, plateau interiors, and elevated ground biome overlays
      * affecting cell `(col, row)` on `layer`, sorted in ascending orthographic `$Y_{\text{world}}$` order.
      *
@@ -558,6 +657,10 @@
         const unitH = Math.max(1, Math.min(8, st.cliffBrushHeight || 2));
         const DUALGRID_KEYS = getConstants().DUALGRID_KEYS || Array.from({ length: 16 }, (_, i) => 'grid_' + i);
         const overlays = [];
+        const transMod = getCliffTransitions();
+        const transRes = (transMod && transMod.layerHasCliffTransitions(layer))
+            ? transMod.resolveTransitionOverlaysForCell(layer, col, row, unitH)
+            : null;
 
         // ---------------------------------------------------------------------
         // PASS A: PLATEAU SURFACE & RIM OVERLAYS AT `(col, row)`
@@ -602,6 +705,9 @@
 
             for (let ti = 0; ti < tierCount; ti++) {
                 const z = _tierScratch[ti];
+                if (transRes && transRes.suppressTopTiers && transRes.suppressTopTiers.has(z)) {
+                    continue;
+                }
                 const mTL = zTL >= z ? 1 : 0;
                 const mTR = zTR >= z ? 2 : 0;
                 const mBL = zBL >= z ? 4 : 0;
@@ -890,7 +996,8 @@
                     const cellAtObj = groundTile.autotileId && Array.isArray(st.autotiles)
                         ? st.autotiles.find(a => a && a.id === groundTile.autotileId)
                         : null;
-                    const isStaticOrWallOrAnim = !groundTile.isDualGridComposite && (
+                    const isStaticOrWallOrAnim = !groundTile.isDualGridComposite &&
+                        !isRedundantBaseTerrainFillTile(layer, col, row, groundTile, cliffAT) && (
                         !groundTile.autotileId ||
                         Boolean(groundTile.animTileId) ||
                         Boolean(cellAtObj && (cellAtObj.isWall || cellAtObj.mode === '16tile' || cellAtObj.mode === 'wall_9x3' || cellAtObj.mode === 'wall' || cellAtObj.mode === '9slice' || cellAtObj.mode === '47tile'))
@@ -932,7 +1039,7 @@
 
                         if (hasNonDefaultBiome) {
                             const nonCliffGroundOvs = Array.isArray(groundTile.overlays)
-                                ? groundTile.overlays.filter(gov => gov && !gov.isCliffOverlay)
+                                ? groundTile.overlays.filter(gov => gov && !gov.isCliffOverlay && !gov.isWallpaperOverlay && !gov.isPortalOverlay)
                                 : [];
 
                             if (nonCliffGroundOvs.length > 0) {
@@ -1016,6 +1123,9 @@
         const startLipRow = row - maxScanRows;
 
         for (let lipRow = startLipRow; lipRow < row; lipRow++) {
+            if (transRes && transRes.suppressSouthWallLips && transRes.suppressSouthWallLips.has(lipRow)) {
+                continue;
+            }
             const offset = row - lipRow;
             const rTop = elev[lipRow];
             const rBot = elev[lipRow + 1];
@@ -1071,6 +1181,7 @@
                     isWallBase: isBase,
                     elevationZ: effectiveWallTier,
                     topZ: lzTL,
+                    footZ: lzBL,
                     lipRow,
                     sortKey: wallSortKey
                 });
@@ -1106,6 +1217,7 @@
                                 isWallBase: isBaseL,
                                 elevationZ: Math.max(1, lzTL - Math.floor((offset - 1) / unitH)),
                                 topZ: lzTL,
+                                footZ: lzBL,
                                 lipRow,
                                 sortKey: adjustWallSortKeyForForegroundRise(elev, col, lipRow, row, unitH, rawSortKey, true, false)
                             });
@@ -1136,6 +1248,7 @@
                                 isWallBase: isBaseR,
                                 elevationZ: Math.max(1, lzTR - Math.floor((offset - 1) / unitH)),
                                 topZ: lzTR,
+                                footZ: lzBR,
                                 lipRow,
                                 sortKey: adjustWallSortKeyForForegroundRise(elev, col, lipRow, row, unitH, rawSortKey, false, true)
                             });
@@ -1171,6 +1284,7 @@
                             isWallBase: isBase,
                             elevationZ: Math.max(1, lzTL - Math.floor((offset - 1) / unitH)),
                             topZ: lzTL,
+                            footZ: lzBL,
                             lipRow,
                             sortKey: adjustWallSortKeyForForegroundRise(elev, col, lipRow, row, unitH, rawSortKey, true, false)
                         });
@@ -1204,11 +1318,18 @@
                             isWallBase: isBase,
                             elevationZ: Math.max(1, lzTR - Math.floor((offset - 1) / unitH)),
                             topZ: lzTR,
+                            footZ: lzBR,
                             lipRow,
                             sortKey: adjustWallSortKeyForForegroundRise(elev, col, lipRow, row, unitH, rawSortKey, false, true)
                         });
                     }
                 }
+            }
+        }
+
+        if (transRes && Array.isArray(transRes.overlays) && transRes.overlays.length > 0) {
+            for (let ti = 0; ti < transRes.overlays.length; ti++) {
+                overlays.push(transRes.overlays[ti]);
             }
         }
 
@@ -1505,6 +1626,20 @@
             if (constraintRes.maxTouchedVy > maxVy) maxVy = constraintRes.maxTouchedVy;
         }
 
+        // Auto-prune or update any cliff stairs/ledges whose host rim was flattened, lowered, or restyled!
+        const transMod = getCliffTransitions();
+        let pruneMinC = Infinity, pruneMaxC = -Infinity, pruneMinR = Infinity, pruneMaxR = -Infinity;
+        if (transMod && transMod.layerHasCliffTransitions(layer)) {
+            const pruneRes = transMod.pruneInvalidTransitionsOnLayer(layer, mapW, mapH, unitH);
+            if (pruneRes.mutated) {
+                mutated = true;
+                pruneMinC = pruneRes.minC;
+                pruneMaxC = pruneRes.maxC;
+                pruneMinR = pruneRes.minR;
+                pruneMaxR = pruneRes.maxR;
+            }
+        }
+
         if (layerHostsGroundTerrain(layer)) {
             layer.isDualGrid = true;
         }
@@ -1515,10 +1650,10 @@
         }
 
         const chunkPadSouth = Math.max(prevPeakZ, nextPeakZ, 1) * unitH + 3;
-        const minC = Math.max(0, minVx - 2);
-        const maxC = Math.min(mapW - 1, maxVx + 1);
-        const minR = Math.max(0, minVy - 2);
-        const maxR = Math.min(mapH - 1, maxVy + chunkPadSouth);
+        const minC = Math.max(0, Math.min(minVx - 2, pruneMinC));
+        const maxC = Math.min(mapW - 1, Math.max(maxVx + 1, pruneMaxC));
+        const minR = Math.max(0, Math.min(minVy - 2, pruneMinR));
+        const maxR = Math.min(mapH - 1, Math.max(maxVy + chunkPadSouth, pruneMaxR));
 
         return {
             mutated,
@@ -1547,12 +1682,50 @@
      * @param {number} row
      * @returns {0|1|2|3}
      */
+    /**
+     * Evaluates whether every sub-quadrant `(dx, dy)` of `(col, row)` occupied by `ov` at `targetZ`
+     * sits inside a walk-behind northern overhang pocket (`pocketUpperZ >= targetZ`), with zero
+     * non-pocket quadrants containing solid plateau or rock at `>= targetZ`.
+     */
+    function isOverlayPocketedOnLayer(analysis, ov, slotMeta, col, row) {
+        if (!analysis || !ov) return false;
+        const subW = analysis.subW;
+        const targetZ = Math.max(1, ov.topZ || ov.elevationZ || 1);
+        const halfOcc = ov.halfCrop || (slotMeta && slotMeta.halfOccupancy) || 'full';
+        let hasPocket = false;
+
+        for (let dy = 0; dy <= 1; dy++) {
+            const sy = (row << 1) + dy;
+            if (sy < 0 || sy >= analysis.subH) return false;
+            const rowOff = sy * subW;
+            for (let dx = 0; dx <= 1; dx++) {
+                if (halfOcc === 'left' && dx === 1) continue;
+                if (halfOcc === 'right' && dx === 0) continue;
+                const sx = (col << 1) + dx;
+                if (sx < 0 || sx >= subW) return false;
+                const idx = rowOff + sx;
+                if (analysis.pocketUpperZ[idx] >= targetZ) {
+                    hasPocket = true;
+                    continue;
+                }
+                if (analysis.localPlateauZ[idx] >= targetZ ||
+                    (analysis.wallRockMask[idx] && analysis.wallTopZ[idx] >= targetZ)) {
+                    return false;
+                }
+            }
+        }
+        return hasPocket;
+    }
+
     function getDerivedCliffPassabilityAt(col, row) {
         const st = getState();
         if (!st || !Array.isArray(st.mapLayers)) return 0;
         if (col < 0 || col >= st.mapWidth || row < 0 || row >= st.mapHeight) return 0;
 
         const metaTable = getConstants().CLIFF_SLOT_METADATA || {};
+        const transMod = getCliffTransitions();
+        const navCompiler = getCliffNavCompiler();
+        const unitH = Math.max(1, st.cliffBrushHeight || 2);
         let resolvedFlag = 0;
 
         for (let l = 0; l < st.mapLayers.length; l++) {
@@ -1564,14 +1737,39 @@
             const r1 = layer.elevationVertices[row + 1];
             if (!r0 || !r1) continue;
 
+            if (transMod && transMod.layerHasCliffTransitions(layer)) {
+                const hitTr = transMod.findTransitionAtCell(layer, col, row, unitH);
+                if (hitTr && hitTr.kind === 'stairs') {
+                    resolvedFlag = 1; // Walkable staircase tread corridor (`O`)!
+                    continue;
+                }
+            }
+
             const ovs = resolveCliffOverlaysForCell(layer, col, row, null);
             if (ovs.length === 0) continue;
+
+            const layerSubGrid = (navCompiler && typeof navCompiler.getCachedLayerCliffSubGrid === 'function')
+                ? navCompiler.getCachedLayerCliffSubGrid(layer, st.mapWidth, st.mapHeight, unitH)
+                : (navCompiler && typeof navCompiler.analyzeLayerCliffSubGrid === 'function'
+                    ? navCompiler.analyzeLayerCliffSubGrid(layer, st.mapWidth, st.mapHeight, unitH)
+                    : null);
 
             for (let i = 0; i < ovs.length; i++) {
                 const ov = ovs[i];
                 if (!ov || ov.isElevatedGround || ov.isStyleTransition) continue;
+                if (ov.isTransitionOverlay) {
+                    if (ov.transitionKind === 'stairs') {
+                        resolvedFlag = 1;
+                        continue;
+                    }
+                    if (ov.slotKey === 'stair_e_curb_half') continue;
+                    return 2; // Tapered stone stair side-wall or jump ledge rim
+                }
                 const slotMeta = ov.slotKey ? metaTable[ov.slotKey] : null;
-                const flag = slotMeta ? slotMeta.derivedFlag : (ov.isWallBase ? 0 : 2);
+                let flag = slotMeta ? slotMeta.derivedFlag : (ov.isWallBase ? 0 : 2);
+                if (flag === 2 && layerSubGrid && isOverlayPocketedOnLayer(layerSubGrid, ov, slotMeta, col, row)) {
+                    flag = 3; // Side-rim / cutout sub-quadrants sit 100% inside a walk-behind overhang pocket (`*`)!
+                }
                 if (flag === 2) {
                     return 2; // Solid rock wall / lip drop always dominates!
                 }
@@ -1583,12 +1781,35 @@
             }
         }
 
+        const wpMod = root.TileWeaver.wallpaperFacade;
+        if (wpMod && typeof wpMod.getDerivedWallpaperPassabilityAt === 'function') {
+            const wpFlag = wpMod.getDerivedWallpaperPassabilityAt(col, row);
+            if (wpFlag === 2) return 2;
+            if (wpFlag === 3 && resolvedFlag !== 2) resolvedFlag = 3;
+            else if (wpFlag === 1 && resolvedFlag === 0) resolvedFlag = 1;
+        }
+
         return resolvedFlag;
     }
 
     /**
+     * Returns the effective passability flag (`0..3`) for `(col, row)`, prioritizing manual user overrides
+     * in `state.passabilityGrid` over non-destructive derived cliff, wallpaper, and portal passability.
+     *
+     * @param {number} col
+     * @param {number} row
+     * @returns {number}
+     */
+    function getEffectivePassabilityAt(col, row) {
+        const st = getState();
+        if (!st) return 0;
+        const manual = (st.passabilityGrid && st.passabilityGrid[row]) ? (st.passabilityGrid[row][col] || 0) : 0;
+        return manual !== 0 ? manual : getDerivedCliffPassabilityAt(col, row);
+    }
+
+    /**
      * Builds the effective `[mapHeight][mapWidth]` passability matrix merging manual user overrides
-     * (`state.passabilityGrid[r][c] !== 0`) over non-destructive derived cliff passability.
+     * (`state.passabilityGrid[r][c] !== 0`) over non-destructive derived cliff, wallpaper & portal passability.
      *
      * @returns {Array<Array<number>>}
      */
@@ -1597,7 +1818,9 @@
         if (!st) return [];
         const h = st.mapHeight || 0;
         const w = st.mapWidth || 0;
-        const anyLayerHasElev = Array.isArray(st.mapLayers) && st.mapLayers.some(layerHasElevationData);
+        const wpMod = root.TileWeaver.wallpaperFacade;
+        const anyDerived = (Array.isArray(st.mapLayers) && st.mapLayers.some(layerHasElevationData)) ||
+            Boolean(wpMod && typeof wpMod.mapHasAnyWallpapersOrPortals === 'function' && wpMod.mapHasAnyWallpapersOrPortals());
 
         const out = new Array(h);
         for (let r = 0; r < h; r++) {
@@ -1608,7 +1831,7 @@
                 if (manual !== 0) {
                     rowArr[c] = manual;
                 } else {
-                    rowArr[c] = anyLayerHasElev ? getDerivedCliffPassabilityAt(c, r) : 0;
+                    rowArr[c] = anyDerived ? getDerivedCliffPassabilityAt(c, r) : 0;
                 }
             }
             out[r] = rowArr;
@@ -1617,7 +1840,7 @@
     }
 
     /**
-     * Checks whether either manual `state.passabilityGrid` OR any layer's `elevationVertices`
+     * Checks whether manual `state.passabilityGrid`, `elevationVertices`, OR 2.5D `wallpapers`/`wallPortals`
      * produces non-zero passability flags.
      *
      * @returns {boolean}
@@ -1628,7 +1851,11 @@
         if (Array.isArray(st.passabilityGrid) && st.passabilityGrid.some(r => Array.isArray(r) && r.some(v => v !== 0))) {
             return true;
         }
-        return Array.isArray(st.mapLayers) && st.mapLayers.some(layerHasElevationData);
+        if (Array.isArray(st.mapLayers) && st.mapLayers.some(layerHasElevationData)) {
+            return true;
+        }
+        const wpMod = root.TileWeaver.wallpaperFacade;
+        return Boolean(wpMod && typeof wpMod.mapHasAnyWallpapersOrPortals === 'function' && wpMod.mapHasAnyWallpapersOrPortals());
     }
 
     /**
@@ -1775,15 +2002,28 @@
         const defaultMeta = options.defaultMeta || { firstgid: 1, columns: 1 };
         let nextId = options.startLayerId || 1000;
 
-        const hasLiveElev = layerHasElevationData(layer);
+        const wpMod = root.TileWeaver.wallpaperFacade;
+        const portalsMod = root.TileWeaver.wallPortals;
+        const compositor = root.TileWeaver.overlayCompositor;
+        const hasLiveElev = layerHasElevationData(layer) || Boolean(getCliffTransitions() && getCliffTransitions().layerHasCliffTransitions(layer));
+        const hasLiveWallpaper = Boolean(
+            (wpMod && wpMod.layerHasWallpapers(layer)) ||
+            (portalsMod && portalsMod.layerHasWallPortals(layer))
+        );
         const hostsGround = layerHostsGroundTerrain(layer);
         const getDualFn = root.TileWeaver.autotile && root.TileWeaver.autotile.getDualGridTileForCell;
+        const navCompiler = getCliffNavCompiler();
+        const unitH = Math.max(1, Math.min(8, st.cliffBrushHeight || 2));
+        const splitSubPasses = Boolean((isPreExpanded || options.splitSubQuadCliffPasses) && navCompiler && typeof navCompiler.analyzeLayerCliffSubGrid === 'function');
+        const layerSubAnalysis = splitSubPasses ? navCompiler.analyzeLayerCliffSubGrid(layer, mapW, mapH, unitH) : null;
 
         // Bucket descriptors keyed by global deterministic render order:
         // orderRank = 0..9 for ground overlays; for cliff tier z >= 1:
-        //   z * 100 + 10..18 = walls      (__tw_z{z}_walls, _walls_b, _walls_3...)
-        //   z * 100 + 20..24 = tops       (__tw_z{z}_tops, _tops_b, _tops_3...)
-        //   z * 100 + 25..34 = tops_decor (__tw_z{z}_tops_decor, _tops_decor_2...)
+        //   z * 100 + 10..15 = walls       (__tw_z{z}_walls, _walls_b, _walls_3...)
+        //   z * 100 + 16..17 = lips        (__tw_z{z}_lips, _lips_b)
+        //   z * 100 + 18..19 = upper_walls (__tw_z{z}_upper_walls, _upper_walls_b)
+        //   z * 100 + 20..24 = tops        (__tw_z{z}_tops, _tops_b, _tops_3...)
+        //   z * 100 + 25..34 = tops_decor  (__tw_z{z}_tops_decor, _tops_decor_2...)
         const buckets = new Map();
 
         const isCellOccupiedInBucket = (cand, c, r) => {
@@ -1816,7 +2056,36 @@
             return b;
         };
 
-        const writeOverlayIntoBucket = (bucket, c, r, ov) => {
+        const allocateBucketForPass = (tierZ, passLabel, c, r) => {
+            let startOff = 20, maxOff = 24, baseName = 'tops';
+            if (passLabel === 'under_walls') {
+                startOff = 4; maxOff = 9; baseName = 'under_walls';
+            } else if (passLabel === 'walls') {
+                startOff = 10; maxOff = 15; baseName = 'walls';
+            } else if (passLabel === 'lips') {
+                startOff = 16; maxOff = 17; baseName = 'lips';
+            } else if (passLabel === 'upper_walls') {
+                startOff = 18; maxOff = 19; baseName = 'upper_walls';
+            } else if (passLabel === 'tops_decor') {
+                startOff = 25; maxOff = 34; baseName = 'tops_decor';
+            }
+            let subOffset = startOff;
+            while (subOffset < maxOff && isCellOccupiedInBucket(buckets.get(tierZ * 100 + subOffset), c, r)) {
+                subOffset++;
+            }
+            const idxInBand = subOffset - startOff;
+            let suffix;
+            if (idxInBand === 0) {
+                suffix = `__tw_z${tierZ}_${baseName}`;
+            } else if (idxInBand === 1 && baseName !== 'tops_decor') {
+                suffix = `__tw_z${tierZ}_${baseName}_b`;
+            } else {
+                suffix = `__tw_z${tierZ}_${baseName}_${idxInBand + 1}`;
+            }
+            return getOrCreateBucket(tierZ * 100 + subOffset, suffix, tierZ, passLabel);
+        };
+
+        const writeOverlayIntoBucket = (bucket, c, r, ov, quadFilterMask = 15) => {
             const flags = encodeOverlayGidFlags(ov.flipH, ov.flipV, ov.rotation);
             if (!isPreExpanded) {
                 const meta = (metaLookup && ov.tilesetId ? metaLookup.get(ov.tilesetId) : null) || defaultMeta;
@@ -1831,7 +2100,7 @@
                 return;
             }
 
-            // Pre-expanded 16x16 sub-quadrant GID emission (honors `halfCrop: 'left' | 'right'` and `subQuads`)
+            // Pre-expanded 16x16 sub-quadrant GID emission (honors `halfCrop: 'left' | 'right'`, `subQuads`, and `quadFilterMask`)
             const resolveMetaForId = (tsId) => typeof options.resolveTsMeta === 'function'
                 ? options.resolveTsMeta(tsId)
                 : ((metaLookup && tsId && metaLookup.get(tsId) && metaLookup.get(tsId).meta) || defaultMeta);
@@ -1839,6 +2108,8 @@
             if (Array.isArray(ov.subQuads) && ov.subQuads.length === 4) {
                 for (let dy = 0; dy <= 1; dy++) {
                     for (let dx = 0; dx <= 1; dx++) {
+                        const qBit = 1 << (dy * 2 + dx);
+                        if (!(quadFilterMask & qBit)) continue;
                         const q = ov.subQuads[dy * 2 + dx];
                         if (!q) continue;
                         const qMeta = resolveMetaForId(q.tilesetId || ov.tilesetId);
@@ -1860,6 +2131,8 @@
 
             for (let dy = 0; dy <= 1; dy++) {
                 for (let dx = 0; dx <= 1; dx++) {
+                    const qBit = 1 << (dy * 2 + dx);
+                    if (!(quadFilterMask & qBit)) continue;
                     if (ov.halfCrop === 'left' && dx === 1) continue;
                     if (ov.halfCrop === 'right' && dx === 0) continue;
                     const { sx, sy } = mapSubQuadTransform(dx, dy, ov.flipH, ov.flipV, ov.rotation);
@@ -1874,15 +2147,31 @@
             }
         };
 
+        let layerHasSurfaceCells = false;
+        if (!hostsGround && Array.isArray(layer.data)) {
+            for (let sr = 0; sr < mapH && !layerHasSurfaceCells; sr++) {
+                const sRow = layer.data[sr];
+                if (!Array.isArray(sRow)) continue;
+                for (let sc = 0; sc < mapW; sc++) {
+                    if (sRow[sc] && sRow[sc].surfaceMaterialId) {
+                        layerHasSurfaceCells = true;
+                        break;
+                    }
+                }
+            }
+        }
+
         for (let r = 0; r < mapH; r++) {
             const rowCells = layer.data && layer.data[r];
             for (let c = 0; c < mapW; c++) {
                 let cell = rowCells ? rowCells[c] : null;
                 let overlays = (cell && Array.isArray(cell.overlays)) ? cell.overlays : null;
 
-                // In pre-expanded or freshly-imported state where `elevationVertices` is populated, ensure live overlays are resolved
-                if ((!overlays || overlays.length === 0) && hasLiveElev) {
-                    if (typeof getDualFn === 'function' && hostsGround) {
+                // In pre-expanded or freshly-imported state where `elevationVertices` / `wallpapers` / `wallPortals` are populated, ensure live overlays are resolved
+                if ((!overlays || overlays.length === 0) && (hasLiveElev || hasLiveWallpaper)) {
+                    if (compositor && typeof compositor.composeCellOverlays === 'function') {
+                        overlays = compositor.composeCellOverlays(layer, c, r, cell);
+                    } else if (typeof getDualFn === 'function' && hostsGround) {
                         const evaluated = getDualFn(layer, c, r, cell ? cell.autotileId : null);
                         if (evaluated && Array.isArray(evaluated.overlays)) overlays = evaluated.overlays;
                     } else {
@@ -1896,11 +2185,37 @@
                 let groundSlot = 0;
                 for (let oi = 0; oi < overlays.length; oi++) {
                     const ov = overlays[oi];
-                    if (!ov || ov.isCliffOverlay) continue;
+                    if (!ov || ov.isCliffOverlay || ov.isWallpaperOverlay || ov.isPortalOverlay) continue;
                     const suffix = groundSlot === 0 ? '__tw_ground_overlays' : `__tw_ground_overlays_${groundSlot + 1}`;
                     const b = getOrCreateBucket(groundSlot, suffix, 0, 'ground_overlay');
                     writeOverlayIntoBucket(b, c, r, ov);
                     groundSlot++;
+                }
+
+                // 1B. 2.5D Interior Wallpaper & Wall Portal Overlays (`Z`-aware `__tw_z{Z+1}_walls` & `__tw_z{Z+1}_tops`)
+                for (let oi = 0; oi < overlays.length; oi++) {
+                    const ov = overlays[oi];
+                    if (!ov || (!ov.isWallpaperOverlay && !ov.isPortalOverlay)) continue;
+                    // Standard 32px Tiled `.tmj` layers cannot half-crop 16px halves; `halfCrop: 'left'` already emits
+                    // `fallbackTx/fallbackTy` (`shadow_c`), so skip `halfCrop: 'right'` to prevent double-stacked shadows!
+                    if (!isPreExpanded && ov.isPillarHalfShadow && ov.halfCrop === 'right') continue;
+                    const wpTierZ = Math.max(1, ov.elevationZ || 1);
+                    let wpPass = ov.cliffPass === 'tops' ? 'tops' : 'walls';
+                    if (!hostsGround && wpPass === 'walls' && layerHasSurfaceCells) {
+                        const isUnderProp = Boolean(
+                            compositor && typeof compositor.shouldRenderOverlayUnderBase === 'function'
+                                ? compositor.shouldRenderOverlayUnderBase(cell, ov, hostsGround, layer, c, r)
+                                : (cell && !cell.isOverlayOnly && !cell.autotileId && !cell.isDualGridComposite && !cell.surfaceMaterialId)
+                        );
+                        if (isUnderProp) {
+                            wpPass = 'under_walls';
+                        }
+                    }
+                    const b = allocateBucketForPass(wpTierZ, wpPass, c, r);
+                    if (!hostsGround && (wpPass === 'under_walls' || (wpPass === 'walls' && !layerHasSurfaceCells))) {
+                        b.hasUnderBaseWallpaper = true;
+                    }
+                    writeOverlayIntoBucket(b, c, r, ov, 15);
                 }
 
                 // 2. Cliff 2.5D overlays (already sorted in ascending `sortKey` order!)
@@ -1908,7 +2223,13 @@
                 // render in the exact same depth order across split Tiled layers as on Canvas2D!
                 const cliffOvs = [];
                 for (let oi = 0; oi < overlays.length; oi++) {
-                    if (overlays[oi] && overlays[oi].isCliffOverlay) cliffOvs.push(overlays[oi]);
+                    const candOv = overlays[oi];
+                    if (!candOv || !candOv.isCliffOverlay) continue;
+                    if ((candOv.isElevatedGround || candOv.cliffPass === 'tops_decor') &&
+                        isRedundantBaseTerrainFillTile(layer, c, r, candOv, null)) {
+                        continue;
+                    }
+                    cliffOvs.push(candOv);
                 }
                 if (cliffOvs.length === 0) continue;
 
@@ -1920,49 +2241,74 @@
                     // in this cell by ANY later foreground southern cliff (`tops`, `tops_decor`, OR a foreground
                     // ridge's own front `walls` with `later.sortKey > ov.sortKey`) of lower tier `laterZ`, clamp
                     // `tierZ` to `laterZ` so the background canyon wall stays in an earlier Tiled layer!
+                    let isCanyonClamped = false;
                     if (ov.cliffPass === 'walls') {
                         for (let cj = ci + 1; cj < cliffOvs.length; cj++) {
                             const later = cliffOvs[cj];
                             const laterZ = Math.max(1, later.elevationZ || 1);
-                            if (laterZ < tierZ) tierZ = laterZ;
+                            if (laterZ < tierZ) {
+                                tierZ = laterZ;
+                                isCanyonClamped = true;
+                            }
                         }
                     }
 
-                    let subOffset = 20;
-                    let suffix = `__tw_z${tierZ}_tops`;
-                    let passLabel = 'tops';
+                    if (isPreExpanded && layerSubAnalysis && (ov.slotKey || ov.isTransitionOverlay)) {
+                        // Classify each active 16x16 sub-quadrant against the 48px Front-Clearance Cutline,
+                        // Overhang Pocket, and Sheer-Drop `lowZ + 1` Depth-Tier resolver!
+                        const passOrderRank = { walls: 0, lips: 1, upper_walls: 2, tops: 3, tops_decor: 4 };
+                        const subGroups = [];
+                        for (let dy = 0; dy <= 1; dy++) {
+                            for (let dx = 0; dx <= 1; dx++) {
+                                if (ov.halfCrop === 'left' && dx === 1) continue;
+                                if (ov.halfCrop === 'right' && dx === 0) continue;
+                                if (Array.isArray(ov.subQuads) && ov.subQuads.length === 4 && !ov.subQuads[dy * 2 + dx]) continue;
+                                const pName = navCompiler.classifyCliffOverlaySubPass(ov, layerSubAnalysis, c, r, dx, dy, isCanyonClamped);
+                                const subTierZ = typeof navCompiler.resolveCliffSubPassTierZ === 'function'
+                                    ? navCompiler.resolveCliffSubPassTierZ(ov, pName, tierZ, layer, layerSubAnalysis, c, r, dx, dy, isCanyonClamped)
+                                    : tierZ;
+                                let hit = null;
+                                for (let gi = 0; gi < subGroups.length; gi++) {
+                                    if (subGroups[gi].tierZ === subTierZ && subGroups[gi].pLabel === pName) {
+                                        hit = subGroups[gi];
+                                        break;
+                                    }
+                                }
+                                if (!hit) {
+                                    hit = {
+                                        tierZ: subTierZ,
+                                        pLabel: pName,
+                                        qMask: 0,
+                                        sortOrder: subTierZ * 10 + (passOrderRank[pName] || 0)
+                                    };
+                                    subGroups.push(hit);
+                                }
+                                hit.qMask |= (1 << (dy * 2 + dx));
+                            }
+                        }
+                        if (subGroups.length > 1) {
+                            subGroups.sort((a, b) => a.sortOrder - b.sortOrder);
+                        }
+                        for (let gi = 0; gi < subGroups.length; gi++) {
+                            const g = subGroups[gi];
+                            const b = allocateBucketForPass(g.tierZ, g.pLabel, c, r);
+                            writeOverlayIntoBucket(b, c, r, ov, g.qMask);
+                        }
+                        continue;
+                    }
 
+                    let passLabel = 'tops';
                     if (ov.cliffPass === 'walls') {
                         passLabel = 'walls';
-                        subOffset = 10;
-                        while (subOffset < 18 && isCellOccupiedInBucket(buckets.get(tierZ * 100 + subOffset), c, r)) {
-                            subOffset++;
-                        }
-                        suffix = subOffset === 10
-                            ? `__tw_z${tierZ}_walls`
-                            : (subOffset === 11 ? `__tw_z${tierZ}_walls_b` : `__tw_z${tierZ}_walls_${subOffset - 9}`);
                     } else if (ov.isElevatedGround || ov.cliffPass === 'tops_decor') {
                         passLabel = 'tops_decor';
-                        subOffset = 25;
-                        while (subOffset < 34 && isCellOccupiedInBucket(buckets.get(tierZ * 100 + subOffset), c, r)) {
-                            subOffset++;
-                        }
-                        suffix = subOffset === 25
-                            ? `__tw_z${tierZ}_tops_decor`
-                            : `__tw_z${tierZ}_tops_decor_${subOffset - 24}`;
-                    } else {
-                        passLabel = 'tops';
-                        subOffset = 20;
-                        while (subOffset < 24 && isCellOccupiedInBucket(buckets.get(tierZ * 100 + subOffset), c, r)) {
-                            subOffset++;
-                        }
-                        suffix = subOffset === 20
-                            ? `__tw_z${tierZ}_tops`
-                            : (subOffset === 21 ? `__tw_z${tierZ}_tops_b` : `__tw_z${tierZ}_tops_${subOffset - 19}`);
+                    } else if (ov.isTransitionOverlay && ov.subPassHint === 'lips') {
+                        passLabel = 'lips';
                     }
 
-                    const b = getOrCreateBucket(tierZ * 100 + subOffset, suffix, tierZ, passLabel);
-                    writeOverlayIntoBucket(b, c, r, ov);
+                    const b = allocateBucketForPass(tierZ, passLabel, c, r);
+                    b.hasCliffOverlay = true;
+                    writeOverlayIntoBucket(b, c, r, ov, 15);
                 }
             }
         }
@@ -1972,23 +2318,29 @@
             .sort((a, b) => a.rank - b.rank);
 
         const parentIdStr = String(layer.id || layer.name || 'layer_1');
-        return sortedBuckets.map(b => ({
-            id: nextId++,
-            name: `${layer.name}${b.suffix}`,
-            type: 'tilelayer',
-            visible: layer.visible !== undefined ? layer.visible : true,
-            opacity: layer.opacity !== undefined ? layer.opacity : 1.0,
-            width: outW,
-            height: outH,
-            properties: [
-                { name: '__twSynthesizedSubLayer', type: 'bool', value: true },
-                { name: '__twParentLayerId', type: 'string', value: parentIdStr },
-                { name: '__twParentLayerName', type: 'string', value: String(layer.name || '') },
-                { name: 'elevationZ', type: 'int', value: b.elevationZ },
-                { name: 'cliffPass', type: 'string', value: b.cliffPass }
-            ],
-            data: b.data
-        }));
+        return sortedBuckets.map(b => {
+            const outLayer = {
+                id: nextId++,
+                name: `${layer.name}${b.suffix}`,
+                type: 'tilelayer',
+                visible: layer.visible !== undefined ? layer.visible : true,
+                opacity: layer.opacity !== undefined ? layer.opacity : 1.0,
+                width: outW,
+                height: outH,
+                properties: [
+                    { name: '__twSynthesizedSubLayer', type: 'bool', value: true },
+                    { name: '__twParentLayerId', type: 'string', value: parentIdStr },
+                    { name: '__twParentLayerName', type: 'string', value: String(layer.name || '') },
+                    { name: 'elevationZ', type: 'int', value: b.elevationZ },
+                    { name: 'cliffPass', type: 'string', value: b.cliffPass }
+                ],
+                data: b.data
+            };
+            if (b.hasUnderBaseWallpaper && !b.hasCliffOverlay && (b.cliffPass === 'walls' || b.cliffPass === 'under_walls')) {
+                outLayer.__twEmitBeforeParent = true;
+            }
+            return outLayer;
+        });
     }
 
     /**
@@ -2042,7 +2394,8 @@
         const idx = typeof layerIdx === 'number' ? layerIdx : (Array.isArray(st.mapLayers) ? st.mapLayers.indexOf(layer) : -1);
         const hostsGround = layerHostsGroundTerrain(layer);
         const getDualFn = root.TileWeaver.autotile && root.TileWeaver.autotile.getDualGridTileForCell;
-        const groundAT = Array.isArray(st.autotiles) ? st.autotiles.find(a => a && !a.isCliff && !a.isWall) : null;
+        const compositor = root.TileWeaver.overlayCompositor;
+        const groundAT = Array.isArray(st.autotiles) ? st.autotiles.find(a => a && !a.isCliff && !a.isWall && !a.isWallpaper && a.mode !== 'wallpaper') : null;
         const fallbackAutoId = groundAT ? groundAT.id : null;
         const mapH = st.mapHeight || layer.data.length;
         const mapW = st.mapWidth || (layer.data[0] ? layer.data[0].length : 0);
@@ -2051,12 +2404,12 @@
         if (options && options.hydrateRawDualGridGround && hostsGround) {
             rawGroundCoordSet = new Set();
             (st.materials || []).forEach(m => {
-                if (m && !m.isCliff && !m.isWall && typeof m.tx === 'number' && typeof m.ty === 'number') {
+                if (m && !m.isCliff && !m.isWall && !m.isWallpaper && !m.isSurface && typeof m.tx === 'number' && typeof m.ty === 'number') {
                     rawGroundCoordSet.add(`${m.tilesetId || ''}:${m.tx},${m.ty}`);
                 }
             });
             (st.autotiles || []).forEach(a => {
-                if (!a || a.isCliff || a.isWall || !a.mapping) return;
+                if (!a || a.isCliff || a.isWall || a.isWallpaper || a.mode === 'wallpaper' || !a.mapping) return;
                 const keys = Object.keys(a.mapping);
                 for (let ki = 0; ki < keys.length; ki++) {
                     const raw = a.mapping[keys[ki]];
@@ -2079,11 +2432,12 @@
                     ? st.autotiles.find(a => a && a.id === prev.autotileId)
                     : null;
                 const matchesRawDualGridTile = Boolean(
-                    rawGroundCoordSet && prev && !prev.autotileId && !prev.animTileId &&
+                    rawGroundCoordSet && prev && !prev.autotileId && !prev.animTileId && !prev.surfaceMaterialId &&
                     rawGroundCoordSet.has(`${prev.tilesetId || ''}:${prev.tx || 0},${prev.ty || 0}`)
                 );
                 const isStaticOrWallOrAnim = Boolean(
-                    prev && !prev.isOverlayOnly && !prev.isDualGridComposite && !matchesRawDualGridTile && (
+                    prev && !prev.isOverlayOnly && !prev.isDualGridComposite && !matchesRawDualGridTile &&
+                    !isRedundantBaseTerrainFillTile(layer, c, r, prev, null) && (
                         !prev.autotileId ||
                         Boolean(prev.animTileId) ||
                         Boolean(prevAt && (prevAt.isWall || prevAt.mode === '16tile' || prevAt.mode === 'wall_9x3' || prevAt.mode === 'wall' || prevAt.mode === '9slice' || prevAt.mode === '47tile'))
@@ -2091,27 +2445,32 @@
                 );
 
                 if (isStaticOrWallOrAnim) {
-                    const cliffOvs = resolveCliffOverlaysForCell(layer, c, r, prev);
-                    const nonCliff = Array.isArray(prev.overlays) ? prev.overlays.filter(ov => ov && !ov.isCliffOverlay) : [];
-                    const combined = nonCliff.concat(cliffOvs);
+                    const combined = (compositor && typeof compositor.composeCellOverlays === 'function')
+                        ? compositor.composeCellOverlays(layer, c, r, prev)
+                        : (Array.isArray(prev.overlays) ? prev.overlays.filter(ov => ov && !ov.isCliffOverlay) : []).concat(resolveCliffOverlaysForCell(layer, c, r, prev));
                     if (combined.length > 0) prev.overlays = combined;
                     else delete prev.overlays;
                 } else if (hostsGround && typeof getDualFn === 'function') {
                     const sub = getDualFn(idx >= 0 ? idx : layer, c, r, (prev && prev.autotileId) || fallbackAutoId);
                     rowData[c] = sub || null;
+                } else if (prev && prev.isPortalMaskedWall && compositor && typeof compositor.syncLayerCellWithOverlays === 'function') {
+                    compositor.syncLayerCellWithOverlays(idx, layer, c, r, false);
                 } else {
-                    const cliffOvs = resolveCliffOverlaysForCell(layer, c, r, null);
-                    rowData[c] = cliffOvs.length > 0 ? {
+                    const ovs = (compositor && typeof compositor.composeCellOverlays === 'function')
+                        ? compositor.composeCellOverlays(layer, c, r, null)
+                        : resolveCliffOverlaysForCell(layer, c, r, null);
+                    rowData[c] = ovs.length > 0 ? {
                         tx: -1,
                         ty: -1,
                         isOverlayOnly: true,
-                        tilesetId: cliffOvs[0].tilesetId,
-                        autotileId: cliffOvs[0].autotileId,
-                        overlays: cliffOvs
+                        tilesetId: ovs[0].tilesetId,
+                        autotileId: ovs[0].autotileId,
+                        overlays: ovs
                     } : null;
                 }
             }
         }
+        st.elevationVerticesRevision = (st.elevationVerticesRevision || 0) + 1;
     }
 
     /**
@@ -2179,8 +2538,10 @@
         computeTopSortKey,
         computeWallSortKey,
         resolveCliffOverlaysForCell,
+        isRedundantBaseTerrainFillTile,
         applyElevationSculptStroke,
         getDerivedCliffPassabilityAt,
+        getEffectivePassabilityAt,
         buildEffectivePassabilityGrid,
         hasAnyEffectivePassability,
         stampCliffAutotileProperties,

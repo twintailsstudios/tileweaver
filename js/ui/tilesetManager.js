@@ -244,6 +244,8 @@
         const imgSignData = canvasSign.toDataURL('image/png');
         const imgSign = await loadImage(imgSignData);
         addCollectionImage(coll, "Wooden Signpost", "signpost.png", imgSign, imgSignData, "bottom-center");
+        // WHY (RT-03): Keep procedural Starter Collection disarmed until the user clicks a prop card in the Dock.
+        coll.activeImageId = null;
 
         return coll;
     }
@@ -429,7 +431,7 @@
                 ? 'border-indigo-500 bg-indigo-900/60 shadow-md ring-2 ring-indigo-500/50' 
                 : 'border-slate-700 bg-slate-800 hover:border-slate-500'
         }`;
-        item.dataset.imageId = imgObj.id;
+        item.dataset.imageId = String(imgObj.id);
         item.title = `${imgObj.name} (${imgObj.width}x${imgObj.height}px, ${imgObj.anchor})`;
 
         const thumb = document.createElement('div');
@@ -499,7 +501,7 @@
                 const container = document.getElementById(cid);
                 if (container && typeof container.querySelectorAll === 'function') {
                     container.querySelectorAll('.collection-item-card').forEach(card => {
-                        const active = card.dataset && card.dataset.imageId === imgObj.id;
+                        const active = card.dataset && card.dataset.imageId === String(imgObj.id);
                         if (active) {
                             card.classList.remove('border-slate-700', 'bg-slate-800', 'hover:border-slate-500');
                             card.classList.add('border-indigo-500', 'bg-indigo-900/60', 'shadow-md', 'ring-2', 'ring-indigo-500/50');
@@ -532,10 +534,76 @@
             if (window.TileWeaver.tools && window.TileWeaver.tools.selectTool) {
                 window.TileWeaver.tools.selectTool('objectPlace');
             }
+            if (window.TileWeaver.viewport && typeof window.TileWeaver.viewport.updateContextualHUD === 'function') {
+                window.TileWeaver.viewport.updateContextualHUD(state.currentTool);
+            }
             drawMap();
         });
 
         return item;
+    }
+
+    /**
+     * Disarms active Collection-of-Images dock selection in-place across Sidebar, Bottom Dock, and Pop-Out views
+     * without resetting horizontal scroll positions, while synchronizing Replace/Delete buttons, Contextual HUD,
+     * and the Right Properties Inspector (`RT-01`, `RT-02`, `RT-07`).
+     *
+     * @param {{ skipInspector?: boolean, skipRedraw?: boolean }} [options=null]
+     * @returns {boolean} True if at least one collection tileset had an active image disarmed.
+     */
+    function disarmCollectionSelection(options = null) {
+        let changed = false;
+        if (Array.isArray(state.tilesets)) {
+            for (let i = 0; i < state.tilesets.length; i++) {
+                const ts = state.tilesets[i];
+                if (ts && ts.isCollection && ts.activeImageId !== null) {
+                    ts.activeImageId = null;
+                    changed = true;
+                }
+            }
+        }
+
+        const activeTs = Array.isArray(state.tilesets) ? state.tilesets[state.activeTilesetIndex] : null;
+        const isActiveCollection = Boolean(activeTs && activeTs.isCollection);
+        if (!changed && !isActiveCollection && !(options && options.forceDomSync)) {
+            return false;
+        }
+
+        if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+            ['collection-images-grid', 'dock-collection-grid', 'popout-collection-grid'].forEach(cid => {
+                const container = document.getElementById(cid);
+                if (container && typeof container.querySelectorAll === 'function') {
+                    container.querySelectorAll('.collection-item-card').forEach(card => {
+                        if (card && card.classList) {
+                            card.classList.remove('border-indigo-500', 'bg-indigo-900/60', 'shadow-md', 'ring-2', 'ring-indigo-500/50');
+                            card.classList.add('border-slate-700', 'bg-slate-800', 'hover:border-slate-500');
+                        }
+                    });
+                }
+            });
+
+            const propsEl = document.getElementById('collection-image-props');
+            if (propsEl && propsEl.classList) propsEl.classList.add('hidden');
+
+            ['btn-dock-replace-collection-img', 'btn-popout-replace-collection-img', 'btn-dock-delete-collection-img', 'btn-popout-delete-collection-img'].forEach(id => {
+                const el = document.getElementById(id);
+                if (el) {
+                    if (el.classList) el.classList.add('opacity-40', 'pointer-events-none');
+                    if (typeof el.setAttribute === 'function') el.setAttribute('disabled', 'true');
+                }
+            });
+        }
+
+        if (!(options && options.skipInspector) && window.TileWeaver.tileProperties && typeof window.TileWeaver.tileProperties.renderTilePropertiesForm === 'function') {
+            window.TileWeaver.tileProperties.renderTilePropertiesForm();
+        }
+        if (window.TileWeaver.viewport && typeof window.TileWeaver.viewport.updateContextualHUD === 'function') {
+            window.TileWeaver.viewport.updateContextualHUD(state.currentTool);
+        }
+        if (!(options && options.skipRedraw) && typeof drawMap === 'function') {
+            drawMap();
+        }
+        return changed;
     }
 
     /** Helper to build an "+ Add Image" dashed card tile at the end of collection grid */
@@ -603,7 +671,7 @@
 
         if (collTileset && collTileset.images && collTileset.images.length > 0) {
             collTileset.images.forEach(imgObj => {
-                const isSelected = imgObj.id === collTileset.activeImageId;
+                const isSelected = String(imgObj.id) === String(collTileset.activeImageId);
                 if (targetSidebar) targetSidebar.appendChild(createCollectionItemCard(collTileset, imgObj, isSelected, 'sidebar'));
                 if (targetDock) targetDock.appendChild(createCollectionItemCard(collTileset, imgObj, isSelected, 'dock'));
                 if (targetPopout) targetPopout.appendChild(createCollectionItemCard(collTileset, imgObj, isSelected, 'popout'));
@@ -622,7 +690,9 @@
         if (popoutGridEl && fragPopout) popoutGridEl.appendChild(fragPopout);
 
         // Update properties inspector for active image
-        const activeImg = (collTileset && collTileset.images) ? collTileset.images.find(img => img.id === collTileset.activeImageId) : null;
+        const activeImg = (collTileset && collTileset.images)
+            ? collTileset.images.find(img => img && (img.id === collTileset.activeImageId || String(img.id) === String(collTileset.activeImageId)))
+            : null;
         if (activeImg) {
             if (propsEl) propsEl.classList.remove('hidden');
             if (imgNameEl) imgNameEl.textContent = activeImg.name;
@@ -680,7 +750,8 @@
                     lastAddedImg = added;
                     loadedCount++;
                     if (loadedCount === validFiles.length) {
-                        if (lastAddedImg) ts.activeImageId = lastAddedImg.id;
+                        // WHY (RT-03): Leave uploaded collection items disarmed so the user explicitly chooses which prop to stamp.
+                        ts.activeImageId = null;
                         if (window.TileWeaver.stateModule && window.TileWeaver.stateModule.syncAssetsFromExistingTilesets) {
                             window.TileWeaver.stateModule.syncAssetsFromExistingTilesets();
                         }
@@ -783,10 +854,11 @@
     function executeDeleteCollectionImage(targetTs, imageId) {
         const ts = targetTs || state.tilesets[state.activeTilesetIndex];
         if (!ts || !ts.isCollection || !ts.images) return;
-        const imgId = imageId || ts.activeImageId;
-        if (!imgId) return;
+        const imgId = imageId !== undefined && imageId !== null ? imageId : ts.activeImageId;
+        if (imgId === undefined || imgId === null || imgId === '') return;
+        const imgIdStr = String(imgId);
 
-        const imgObj = ts.images.find(img => img.id === imgId);
+        const imgObj = ts.images.find(img => img && (img.id === imgId || String(img.id) === imgIdStr));
         const imgName = imgObj ? imgObj.name : 'Image';
         const targetTileId = (imgObj && typeof imgObj.tileId === 'number') ? imgObj.tileId : 0;
         const targetGid = (ts.firstgid || 1) + targetTileId;
@@ -794,16 +866,15 @@
         // INVARIANT: Record undo snapshot before destructive collection mutation
         if (window.TileWeaver.history) window.TileWeaver.history.pushHistoryState();
 
-        // 1. Remove all placed instances of this collection object across all map layers
+        // 1. Remove all placed instances of this collection object across all map layers (strictly scoped to ts.id!)
         let removedCount = 0;
         state.mapLayers.forEach(layer => {
             if (layer.objects && Array.isArray(layer.objects)) {
                 const beforeCount = layer.objects.length;
                 layer.objects = layer.objects.filter(obj => {
                     if (!obj) return true;
-                    if (obj.imageId === imgId) return false;
                     if (obj.tilesetId === ts.id) {
-                        if (obj.imageId === imgId) return false;
+                        if (obj.imageId === imgId || String(obj.imageId) === imgIdStr) return false;
                         if (obj.gid !== undefined && ((obj.gid >>> 0) & 0x1FFFFFFF) === targetGid) return false;
                     }
                     if (!obj.tilesetId && obj.gid !== undefined && ((obj.gid >>> 0) & 0x1FFFFFFF) === targetGid) {
@@ -829,8 +900,22 @@
             delete ts.tileProperties[imgId];
         }
 
-        // 4. Remove image from collection (recomputes firstgids automatically)
+        // 4. Remove image from collection (recomputes firstgids automatically) & prune any linked `scatterClumps` (`RT2-05`)
         window.TileWeaver.stateModule.removeCollectionImage(ts, imgId);
+        if (window.TileWeaver.foliageClumpScatter && typeof window.TileWeaver.foliageClumpScatter.pruneDeletedClumpRefs === 'function') {
+            const pruned = window.TileWeaver.foliageClumpScatter.pruneDeletedClumpRefs(
+                state.materials,
+                (c) => c.tilesetId === ts.id && (String(c.imageId) === imgIdStr || (c.imageName && c.imageName === imgName)),
+                state.TILE_SIZE || 32
+            );
+            if (pruned.prunedCount > 0) {
+                window.TileWeaver.foliageClumpScatter.invalidateClumpFrameCache();
+                state.highGrassRevision = (state.highGrassRevision || 0) + 1;
+                if (window.TileWeaver.rendering && typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+                    window.TileWeaver.rendering.markAllChunksDirty();
+                }
+            }
+        }
 
         // 5. Update UI and re-render
         renderCollectionGallery(ts);
@@ -889,7 +974,8 @@
             const dataUrl = event.target.result;
             const img = new Image();
             img.onload = () => {
-                const oldImgObj = ts.images.find(i => i.id === imgId);
+                const imgIdStr = String(imgId);
+                const oldImgObj = ts.images.find(i => i && (i.id === imgId || String(i.id) === imgIdStr));
                 const oldTileId = oldImgObj ? oldImgObj.tileId : undefined;
                 
                 if (window.TileWeaver.history) window.TileWeaver.history.pushHistoryState();
@@ -897,17 +983,25 @@
                 const updatedImg = window.TileWeaver.stateModule.updateCollectionImage(ts, imgId, img, dataUrl, file.name);
                 if (!updatedImg) return;
 
-                // Cascade new dimensions to all placed map objects referencing this collection image
+                // Cascade new dimensions strictly to placed map objects belonging to this collection tileset
                 if (state.mapLayers) {
                     state.mapLayers.forEach(l => {
                         if (l.type === 'objectgroup' && l.objects) {
                             l.objects.forEach(obj => {
-                                const isMatch = (obj.imageId === imgId) || 
-                                    ((obj.gid !== undefined) && oldTileId !== undefined && ((obj.gid & 0x1FFFFFFF) === (ts.firstgid || 1) + oldTileId));
+                                if (!obj) return;
+                                let belongsToTs = obj.tilesetId === ts.id;
+                                if (!obj.tilesetId && obj.gid !== undefined) {
+                                    const resolvedTs = window.TileWeaver.stateModule ? window.TileWeaver.stateModule.getTilesetForGid(obj.gid) : null;
+                                    belongsToTs = Boolean(resolvedTs && resolvedTs.id === ts.id);
+                                }
+                                if (!belongsToTs) return;
+
+                                const isMatch = (obj.imageId === imgId || String(obj.imageId) === imgIdStr) || 
+                                    ((obj.gid !== undefined) && oldTileId !== undefined && (((obj.gid >>> 0) & 0x1FFFFFFF) === (ts.firstgid || 1) + oldTileId));
                                 if (isMatch) {
                                     obj.width = updatedImg.width;
                                     obj.height = updatedImg.height;
-                                    if (!obj.imageId) obj.imageId = imgId;
+                                    if (obj.imageId === undefined || obj.imageId === null || obj.imageId === '') obj.imageId = updatedImg.id;
                                 }
                             });
                         }
@@ -1158,18 +1252,35 @@
             state.selectedObjectId = null;
             state.tilesetDragStart = { col, row };
             state.selectedStamp = { col, row, width: 1, height: 1 };
-            const activeLayer = state.mapLayers[state.activeLayerIndex];
-            if (activeLayer && activeLayer.type !== 'tilelayer') {
-                const tileLayerIdx = state.mapLayers.findIndex(l => l.type === 'tilelayer');
-                if (tileLayerIdx >= 0) {
-                    state.activeLayerIndex = tileLayerIdx;
-                    if (window.TileWeaver.layerManager && window.TileWeaver.layerManager.renderLayersList) {
-                        window.TileWeaver.layerManager.renderLayersList();
-                    }
+            // Clicking a raw tile on the Tileset Dock/Popout exits active Floor Swatch variation mode back to Raw Stamp mode
+            if (state.activeSurfaceMaterialId) {
+                const wasActiveMat = state.activeMaterialId === state.activeSurfaceMaterialId;
+                state.activeSurfaceMaterialId = null;
+                if (wasActiveMat) state.activeMaterialId = null;
+                if (window.TileWeaver.terrainSwatches && typeof window.TileWeaver.terrainSwatches.renderTerrainSwatchesUI === 'function') {
+                    window.TileWeaver.terrainSwatches.renderTerrainSwatchesUI();
+                }
+                if (window.TileWeaver.viewport && typeof window.TileWeaver.viewport.updateContextualHUD === 'function') {
+                    window.TileWeaver.viewport.updateContextualHUD();
                 }
             }
-            if (state.currentTool !== 'paint' && state.currentTool !== 'autotile' && state.currentTool !== 'animtile') {
-                window.TileWeaver.tools.selectTool('paint');
+            const activeLayer = state.mapLayers[state.activeLayerIndex];
+            // WHY (RT-05): When the user is on an Object Layer using `objectPlace` ("Tile Obj"), selecting a Grid Tileset
+            // stamp must preserve the active Object Layer and `objectPlace` tool instead of yanking back to Tile Layer 0!
+            const keepObjectStampContext = Boolean(activeLayer && activeLayer.type === 'objectgroup' && state.currentTool === 'objectPlace');
+            if (!keepObjectStampContext) {
+                if (activeLayer && activeLayer.type !== 'tilelayer') {
+                    const tileLayerIdx = state.mapLayers.findIndex(l => l.type === 'tilelayer');
+                    if (tileLayerIdx >= 0) {
+                        state.activeLayerIndex = tileLayerIdx;
+                        if (window.TileWeaver.layerManager && window.TileWeaver.layerManager.renderLayersList) {
+                            window.TileWeaver.layerManager.renderLayersList();
+                        }
+                    }
+                }
+                if (state.currentTool !== 'paint' && state.currentTool !== 'autotile' && state.currentTool !== 'animtile') {
+                    window.TileWeaver.tools.selectTool('paint');
+                }
             }
             updateStatusBarDetails(col, row);
             if (window.TileWeaver.tileProperties && window.TileWeaver.tileProperties.updateLiveTilePropertiesPanel) {
@@ -1356,9 +1467,15 @@
             window.TileWeaver.history.pushHistoryState();
         }
 
-        // 1. Prune all placed objects and tile cells belonging to the deleted tileset across all map layers
+        const deletedAutotileIds = new Set(
+            Array.isArray(state.autotiles)
+                ? state.autotiles.filter(at => at && at.tilesetId === targetTs.id).map(at => at.id)
+                : []
+        );
+
+        // 1. Prune all placed objects, wallpaper anchors, and tile cells belonging to the deleted tileset across all map layers
         if (state.mapLayers && Array.isArray(state.mapLayers)) {
-            state.mapLayers.forEach(layer => {
+            state.mapLayers.forEach((layer, lIdx) => {
                 if (layer.objects && Array.isArray(layer.objects)) {
                     layer.objects = layer.objects.filter(obj => {
                         if (!obj) return true;
@@ -1370,6 +1487,9 @@
                         return true;
                     });
                 }
+                if (Array.isArray(layer.wallpapers) && deletedAutotileIds.size > 0) {
+                    layer.wallpapers = layer.wallpapers.filter(wp => wp && !deletedAutotileIds.has(wp.autotileId));
+                }
                 if (layer.data && Array.isArray(layer.data)) {
                     for (let r = 0; r < layer.data.length; r++) {
                         const row = layer.data[r];
@@ -1379,16 +1499,28 @@
                             if (!cell) continue;
                             if (cell.tilesetId === targetTs.id) {
                                 if (Array.isArray(cell.overlays)) {
-                                    const rem = cell.overlays.filter(ov => ov && ov.tilesetId !== targetTs.id);
+                                    const rem = cell.overlays.filter(ov => ov && ov.tilesetId !== targetTs.id && !deletedAutotileIds.has(ov.autotileId));
                                     if (rem.length > 0) {
-                                        const promoted = rem.shift();
-                                        row[c] = Object.assign({}, promoted, rem.length > 0 ? { overlays: rem } : {});
+                                        const allProcedural = rem.every(ov => ov.isCliffOverlay || ov.isWallpaperOverlay || ov.isPortalOverlay);
+                                        if (allProcedural) {
+                                            row[c] = {
+                                                tx: -1,
+                                                ty: -1,
+                                                isOverlayOnly: true,
+                                                tilesetId: rem[0].tilesetId,
+                                                autotileId: rem[0].autotileId,
+                                                overlays: rem
+                                            };
+                                        } else {
+                                            const promoted = rem.shift();
+                                            row[c] = Object.assign({}, promoted, rem.length > 0 ? { overlays: rem } : {});
+                                        }
                                         continue;
                                     }
                                 }
                                 row[c] = null;
                             } else if (Array.isArray(cell.overlays)) {
-                                cell.overlays = cell.overlays.filter(ov => ov && ov.tilesetId !== targetTs.id);
+                                cell.overlays = cell.overlays.filter(ov => ov && ov.tilesetId !== targetTs.id && !deletedAutotileIds.has(ov.autotileId));
                                 if (cell.overlays.length === 0) delete cell.overlays;
                             }
                         }
@@ -1404,6 +1536,14 @@
                 state.activeAutotileId = state.autotiles.length > 0 ? state.autotiles[0].id : null;
             }
         }
+        state.wallpapersRevision = (state.wallpapersRevision || 0) + 1;
+        if (window.TileWeaver.wallpaperFacade && typeof window.TileWeaver.wallpaperFacade.reconcileWallpaperAnchorsInBox === 'function' && Array.isArray(state.mapLayers)) {
+            state.mapLayers.forEach((layer, lIdx) => {
+                if (layer && layer.type !== 'objectgroup') {
+                    window.TileWeaver.wallpaperFacade.reconcileWallpaperAnchorsInBox(lIdx, 0, (state.mapWidth || 30) - 1, 0, (state.mapHeight || 20) - 1);
+                }
+            });
+        }
         if (Array.isArray(state.animatedTiles)) {
             state.animatedTiles = state.animatedTiles.filter(an => an && an.tilesetId !== targetTs.id);
             if (state.activeAnimTileId && !state.animatedTiles.some(an => an.id === state.activeAnimTileId)) {
@@ -1416,6 +1556,29 @@
                 .map(m => m.vertexVal)
                 .sort((a, b) => b - a);
             state.materials = state.materials.filter(m => m && m.tilesetId !== targetTs.id);
+            if (state.activeSurfaceMaterialId && !state.materials.some(m => m && m.isSurface && m.id === state.activeSurfaceMaterialId)) {
+                state.activeSurfaceMaterialId = null;
+            }
+            if (state.activeMaterialId && !state.materials.some(m => m && m.id === state.activeMaterialId)) {
+                state.activeMaterialId = null;
+            }
+            // Prune any `scatterClumps` on surviving ground materials that referenced the deleted tileset (`RT2-05`)
+            if (window.TileWeaver.foliageClumpScatter && typeof window.TileWeaver.foliageClumpScatter.pruneDeletedClumpRefs === 'function') {
+                const pruned = window.TileWeaver.foliageClumpScatter.pruneDeletedClumpRefs(
+                    state.materials,
+                    (c) => c.tilesetId
+                        ? (c.tilesetId === targetTs.id)
+                        : Boolean(c.tilesetName && String(c.tilesetName).toLowerCase() === String(targetTs.name || '').toLowerCase()),
+                    state.TILE_SIZE || 32
+                );
+                if (pruned.prunedCount > 0) {
+                    window.TileWeaver.foliageClumpScatter.invalidateClumpFrameCache();
+                    state.highGrassRevision = (state.highGrassRevision || 0) + 1;
+                    if (window.TileWeaver.rendering && typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+                        window.TileWeaver.rendering.markAllChunksDirty();
+                    }
+                }
+            }
             if (removedVals.length > 0 && Array.isArray(state.mapLayers)) {
                 removedVals.forEach(delVal => {
                     state.mapLayers.forEach(layer => {
@@ -1496,8 +1659,11 @@
             generateDefaultCollectionTileset()
         ]);
 
-        const tsGrassId = 'ts_' + (state.tilesetIdCounter++);
-        const tsDualId = 'ts_' + (state.tilesetIdCounter++);
+        const allocTsId = () => (window.TileWeaver.stateModule && typeof window.TileWeaver.stateModule.generateUniqueTilesetId === 'function')
+            ? window.TileWeaver.stateModule.generateUniqueTilesetId('ts_')
+            : ('ts_' + (state.tilesetIdCounter++));
+        const tsGrassId = allocTsId();
+        const tsDualId = allocTsId();
 
         const tsGrass = {
             id: tsGrassId,
@@ -1620,9 +1786,12 @@
                 const objLayer = window.TileWeaver.stateModule.createNewLayerObject('Starter Props', 'objectgroup');
                 const treeImg = propsColl.images[0];
                 const chestImg = propsColl.images[1];
+                const allocObjId = () => (window.TileWeaver.objectInspector && typeof window.TileWeaver.objectInspector.getNextObjectId === 'function')
+                    ? window.TileWeaver.objectInspector.getNextObjectId()
+                    : (state.nextobjectid++);
                 objLayer.objects.push(
                     {
-                        id: state.nextObjectId++,
+                        id: allocObjId(),
                         name: treeImg.name,
                         type: 'Prop',
                         x: Math.max(64, (midC - 4) * 32),
@@ -1637,7 +1806,7 @@
                         custom: {}
                     },
                     {
-                        id: state.nextObjectId++,
+                        id: allocObjId(),
                         name: chestImg.name,
                         type: 'Loot',
                         x: Math.max(96, (midC + 2) * 32),
@@ -1699,6 +1868,7 @@
         state.activeAnimTileId = null;
         state.materials = [];
         state.activeMaterialId = null;
+        state.activeSurfaceMaterialId = null;
 
         if (window.TileWeaver.stateModule && window.TileWeaver.stateModule.recomputeTilesetGids) {
             window.TileWeaver.stateModule.recomputeTilesetGids();
@@ -1722,12 +1892,18 @@
                 const activeTs = state.tilesets[state.activeTilesetIndex];
                 const activeLayer = state.mapLayers[state.activeLayerIndex];
                 if (activeTs && activeTs.isCollection) {
+                    // WHY (RT-01): Select 'Tile Obj' (`objectPlace`) automatically when navigating to a Collection Tileset,
+                    // while starting disarmed (`activeImageId = null`) so zero ghost follows the cursor until a dock card is clicked!
+                    disarmCollectionSelection({ skipInspector: true, skipRedraw: true });
                     if (activeLayer && activeLayer.type !== 'objectgroup') {
                         const objLayerIdx = state.mapLayers.findIndex(l => l.type === 'objectgroup');
                         if (objLayerIdx >= 0) state.activeLayerIndex = objLayerIdx;
                     }
                     if (window.TileWeaver.tools && window.TileWeaver.tools.selectTool) {
                         window.TileWeaver.tools.selectTool('objectPlace');
+                    }
+                    if (window.TileWeaver.tileProperties && typeof window.TileWeaver.tileProperties.renderTilePropertiesForm === 'function') {
+                        window.TileWeaver.tileProperties.renderTilePropertiesForm();
                     }
                 } else if (activeTs && !activeTs.isCollection) {
                     if (activeLayer && activeLayer.type !== 'tilelayer') {
@@ -1941,13 +2117,29 @@
             reader.onload = (event) => {
                 const img = new Image();
                 img.onload = () => {
+                    if (window.TileWeaver.history && typeof window.TileWeaver.history.pushHistoryState === 'function') {
+                        window.TileWeaver.history.pushHistoryState();
+                    }
+                    const tsId = (window.TileWeaver.stateModule && typeof window.TileWeaver.stateModule.generateUniqueTilesetId === 'function')
+                        ? window.TileWeaver.stateModule.generateUniqueTilesetId('ts_')
+                        : ('ts_' + (state.tilesetIdCounter++));
+                    const tileSize = state.TILE_SIZE || 32;
+                    const imgW = img.naturalWidth || img.width || tileSize;
+                    const imgH = img.naturalHeight || img.height || tileSize;
+                    const cols = Math.max(1, Math.floor(imgW / tileSize));
+                    const rows = Math.max(1, Math.floor(imgH / tileSize));
                     const newTileset = {
-                        id: 'ts_' + (state.tilesetIdCounter++),
+                        id: tsId,
                         name: file.name.replace(/\.[^/.]+$/, ""),
                         filename: file.name,
                         image: img,
                         margin: 0,
-                        spacing: 0
+                        spacing: 0,
+                        tilewidth: tileSize,
+                        tileheight: tileSize,
+                        columns: cols,
+                        tilecount: cols * rows,
+                        tileProperties: {}
                     };
                     state.tilesets.push(newTileset);
                     if (window.TileWeaver.stateModule && window.TileWeaver.stateModule.recomputeTilesetGids) {
@@ -1961,6 +2153,9 @@
                     }
                     state.activeTilesetIndex = state.tilesets.length - 1;
                     renderTilesetSelect();
+                    if (window.TileWeaver.rendering && typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+                        window.TileWeaver.rendering.markAllChunksDirty();
+                    }
                     drawTileset();
                     drawMap();
                     showMessage(`Uploaded tileset '${file.name}'`, "success");
@@ -2669,8 +2864,8 @@
         if (!ts) return;
 
         if (ts.isCollection) {
-            if (!ts.activeImageId) return;
-            const cardSelector = `.collection-item-card[data-image-id="${ts.activeImageId}"]`;
+            if (ts.activeImageId === undefined || ts.activeImageId === null || ts.activeImageId === '') return;
+            const cardSelector = `.collection-item-card[data-image-id="${String(ts.activeImageId)}"]`;
             const cards = document.querySelectorAll(cardSelector);
             cards.forEach(card => {
                 card.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
@@ -2726,6 +2921,7 @@
         loadStarterRpgDemo,
         renderTilesetSelect,
         renderCollectionGallery,
+        disarmCollectionSelection,
         renderAutotileSelect,
         renderAnimSelect,
         updateTransformUI,

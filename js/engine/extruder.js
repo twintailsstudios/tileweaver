@@ -252,7 +252,9 @@
             tw.history.pushHistoryState();
         }
 
-        const newId = 'ts_' + (state.tilesetIdCounter++);
+        const newId = typeof stateModule.generateUniqueTilesetId === 'function'
+            ? stateModule.generateUniqueTilesetId('ts_')
+            : ('ts_' + (state.tilesetIdCounter++));
         const newFilename = `${ts.name.toLowerCase().replace(/\s+/g, '_')}_extruded.png`;
         let assetId = null;
 

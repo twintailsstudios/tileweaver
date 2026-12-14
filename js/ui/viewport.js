@@ -13,6 +13,14 @@
 
     const root = typeof window !== 'undefined' ? window : (typeof global !== 'undefined' ? global : (typeof globalThis !== 'undefined' ? globalThis : {}));
     root.TileWeaver = root.TileWeaver || {};
+    if (typeof require === 'function' && !root.TileWeaver.objectInteraction) {
+        try {
+            const path = require('path');
+            const fs = require('fs');
+            const p = path.join(__dirname, '..', 'engine', 'objectInteractionEngine.js');
+            if (fs.existsSync(p)) require(p);
+        } catch (_) {}
+    }
 
     const { state } = root.TileWeaver.stateModule;
     const { showMessage } = root.TileWeaver.toast;
@@ -69,6 +77,7 @@
     }
 
     function invalidateLayerChunks(layerIdx, col, row, radius, southExtraTiles) {
+        state.highGrassRevision = (state.highGrassRevision || 0) + 1;
         const rend = root.TileWeaver.rendering;
         if (rend && typeof rend.markLayerChunkDirty === 'function') {
             rend.markLayerChunkDirty(layerIdx, col, row, radius, southExtraTiles);
@@ -86,25 +95,30 @@
     }
 
     /**
-     * Computes exact visual bounding box `{ x, y, w, h }` of a map object,
-     * honoring GID alignment (`bottom-left`, `bottom-center`, `top-left`, etc.) and collection anchor offsets.
+     * Resolves effective alignment metadata (`effectiveAlign`, `anchorOffX`, `anchorOffY`,
+     * `isGid`, `isPoint`, `isVectorShape`) for an object entity on an Object Layer.
      */
-    function getObjectVisualBounds(obj) {
-        const tileSize = state.TILE_SIZE || 32;
-        const objW = obj.width || tileSize;
-        const objH = obj.height || tileSize;
-        const isGid = Boolean(obj.gid && obj.gid > 0);
-        if (!isGid) {
-            return { x: obj.x || 0, y: obj.y || 0, w: objW, h: objH };
+    function resolveObjectAlignmentMeta(obj) {
+        const isPoint = Boolean(obj && obj.point);
+        const isGid = Boolean(obj && obj.gid && obj.gid > 0);
+        if (!obj || !isGid) {
+            return {
+                effectiveAlign: isPoint ? 'center' : (obj && obj.alignment ? obj.alignment : 'topleft'),
+                anchorOffX: 0,
+                anchorOffY: 0,
+                isGid: false,
+                isPoint,
+                isVectorShape: !isPoint
+            };
         }
 
         let matchedTs = obj.tilesetId && Array.isArray(state.tilesets)
-            ? state.tilesets.find(t => t.id === obj.tilesetId)
+            ? state.tilesets.find(t => t && t.id === obj.tilesetId)
             : null;
         if (!matchedTs && Array.isArray(state.tilesets)) {
             const cleanGid = (obj.gid >>> 0) & 0x1FFFFFFF;
             for (let i = state.tilesets.length - 1; i >= 0; i--) {
-                if (cleanGid >= (state.tilesets[i].firstgid || 1)) {
+                if (state.tilesets[i] && cleanGid >= (state.tilesets[i].firstgid || 1)) {
                     matchedTs = state.tilesets[i];
                     break;
                 }
@@ -115,8 +129,9 @@
         let anchorOffX = 0;
         let anchorOffY = 0;
         if (matchedTs && matchedTs.isCollection && Array.isArray(matchedTs.images)) {
-            const imgObj = (obj.imageId ? matchedTs.images.find(im => im.id === obj.imageId) : null) ||
-                           (obj.localTileId !== undefined ? matchedTs.images.find(im => im.tileId === obj.localTileId) : null);
+            const hasObjImgId = obj.imageId !== undefined && obj.imageId !== null && obj.imageId !== '';
+            const imgObj = (hasObjImgId ? matchedTs.images.find(im => im && (im.id === obj.imageId || String(im.id) === String(obj.imageId))) : null) ||
+                           (obj.localTileId !== undefined ? matchedTs.images.find(im => im && im.tileId === obj.localTileId) : null);
             if (imgObj) {
                 imgAnchor = imgObj.anchor || '';
                 anchorOffX = imgObj.anchorOffsetX || 0;
@@ -124,27 +139,124 @@
             }
         }
 
-        const effectiveAlign = obj.alignment || (matchedTs && matchedTs.objectalignment) || imgAnchor || 'bottomleft';
+        return {
+            effectiveAlign: obj.alignment || (matchedTs && matchedTs.objectalignment) || imgAnchor || 'bottomleft',
+            anchorOffX,
+            anchorOffY,
+            isGid: true,
+            isPoint: false,
+            isVectorShape: false
+        };
+    }
+
+    /**
+     * Evaluates whether object grid snapping is currently active (`state.objectSnapToGrid` or `Shift` key).
+     */
+    function isObjectSnapActive(shiftOverride = false) {
+        const rend = root.TileWeaver.rendering;
+        if (rend && typeof rend.isObjectSnapEnabled === 'function') {
+            return rend.isObjectSnapEnabled(shiftOverride);
+        }
+        return Boolean(state.objectSnapToGrid || shiftOverride || state.isShiftPressed);
+    }
+
+    /**
+     * Resolves active object grid snap step in pixels (`TILE_SIZE` for `'full'`, `TILE_SIZE / 2` for `'half'`).
+     */
+    function resolveObjectSnapStep() {
+        const rend = root.TileWeaver.rendering;
+        if (rend && typeof rend.getObjectSnapStep === 'function') {
+            return rend.getObjectSnapStep();
+        }
+        const tileSize = Math.max(1, state.TILE_SIZE || 32);
+        return state.objectSnapStepMode === 'half' ? Math.max(1, Math.round(tileSize / 2)) : tileSize;
+    }
+
+    /**
+     * Snaps an object origin `(rawX, rawY)` using alignment-aware grid rules.
+     */
+    function snapObjectCoords(rawX, rawY, width, height, rawAlign, options = null) {
+        const rend = root.TileWeaver.rendering;
+        if (rend && typeof rend.snapObjectOriginToGrid === 'function') {
+            return rend.snapObjectOriginToGrid(rawX, rawY, width, height, rawAlign, options);
+        }
+        const step = resolveObjectSnapStep();
+        return {
+            x: Math.round(rawX / step) * step,
+            y: Math.round(rawY / step) * step
+        };
+    }
+
+    /**
+     * Computes exact visual bounding box `{ x, y, w, h }` of a map object,
+     * honoring GID alignment (`bottom-left`, `bottom-center`, `top-left`, etc.) and collection anchor offsets.
+     */
+    function getObjectVisualBounds(obj) {
+        const tileSize = state.TILE_SIZE || 32;
+        const objW = obj.width || tileSize;
+        const objH = obj.height || tileSize;
+        const meta = resolveObjectAlignmentMeta(obj);
+        if (!meta.isGid) {
+            return { x: obj.x || 0, y: obj.y || 0, w: objW, h: objH };
+        }
+
         const computeAlignedOrigin = root.TileWeaver.rendering && root.TileWeaver.rendering.computeAlignedOrigin;
         if (typeof computeAlignedOrigin === 'function') {
-            const aligned = computeAlignedOrigin(obj.x || 0, obj.y || 0, objW, objH, effectiveAlign);
-            return { x: aligned.x + anchorOffX, y: aligned.y + anchorOffY, w: objW, h: objH };
+            const aligned = computeAlignedOrigin(obj.x || 0, obj.y || 0, objW, objH, meta.effectiveAlign);
+            return { x: aligned.x + meta.anchorOffX, y: aligned.y + meta.anchorOffY, w: objW, h: objH };
         }
         return { x: obj.x || 0, y: (obj.y || 0) - objH, w: objW, h: objH };
     }
 
     /**
-     * Zero-allocation pointer-indexed FIFO Breadth-First Search (BFS) Flood Fill Algorithm.
+     * Tracks cells already painted during the current drag stroke when a Floor / Surface Variation Swatch
+     * is active so cursor micro-movements never flicker mid-stroke, while a new stroke re-rolls cleanly.
+     * @type {Set<number>}
      */
-    function floodFill(layerIndex, startCol, startRow, targetTile, fillTile) {
+    const visitedSurfaceCells = new Set();
+
+    /**
+     * Resolves the currently active `isSurface: true` Floor Swatch object, or `null` when in raw stamp mode.
+     * @returns {Object|null}
+     */
+    function resolveActiveSurfaceMaterial() {
+        if (typeof state.getActiveSurfaceMaterial === 'function') {
+            return state.getActiveSurfaceMaterial();
+        }
+        if (!state.activeSurfaceMaterialId || !Array.isArray(state.materials)) return null;
+        return state.materials.find(m => m && m.isSurface && m.id === state.activeSurfaceMaterialId) || null;
+    }
+
+    /**
+     * Zero-allocation pointer-indexed FIFO Breadth-First Search (BFS) Flood Fill Algorithm.
+     * Supports both static raw tile fills and `isSurface: true` Floor Swatch variation fills,
+     * automatically unifying contiguous cells sharing `surfaceMaterialId` or empty/`isOverlayOnly` room interiors.
+     *
+     * @param {number} layerIndex - Target layer index in `state.mapLayers`.
+     * @param {number} startCol - Starting grid column.
+     * @param {number} startRow - Starting grid row.
+     * @param {Object|null} targetTile - Sampled starting cell (optional; read from `layer.data`).
+     * @param {Object|null} fillTile - Static tile object to fill when not using a Floor Swatch.
+     * @param {Object|null} [options=null] - Optional `{ surfaceMaterial, strokeSalt }` for Floor Swatch fills.
+     */
+    function floodFill(layerIndex, startCol, startRow, targetTile, fillTile, options = null) {
         const layer = state.mapLayers[layerIndex];
         if (!layer || layer.locked || layer.visible === false || !layer.data) return;
         if (startRow < 0 || startRow >= state.mapHeight || startCol < 0 || startCol >= state.mapWidth) return;
         if (!layer.data[startRow]) return;
 
+        const surfaceMat = (options && options.surfaceMaterial) || (!fillTile ? resolveActiveSurfaceMaterial() : null);
+        const surfEng = root.TileWeaver.surfaceVariationEngine;
+        const useSurfaceSampler = Boolean(surfaceMat && surfEng && typeof surfEng.buildSurfaceCellForLayer === 'function');
+        const strokeSalt = (options && typeof options.strokeSalt === 'number')
+            ? options.strokeSalt
+            : (state.surfaceStrokeSalt || 0);
+
+        const isEmptyBaseCell = (t) => !t || Boolean(t.isOverlayOnly || t.tx < 0 || t.ty < 0);
+
         const isSameTile = (t1, t2) => {
-            if (!t1 && !t2) return true;
-            if (!t1 || !t2) return false;
+            if (isEmptyBaseCell(t1) && isEmptyBaseCell(t2)) return true;
+            if (isEmptyBaseCell(t1) || isEmptyBaseCell(t2)) return false;
             return t1.tx === t2.tx &&
                    t1.ty === t2.ty &&
                    t1.tilesetId === t2.tilesetId &&
@@ -154,7 +266,18 @@
         };
 
         const target = layer.data[startRow][startCol];
-        if (isSameTile(target, fillTile)) return;
+        const targetIsEmpty = isEmptyBaseCell(target);
+        const targetSurfaceId = (!targetIsEmpty && target && target.surfaceMaterialId) ? target.surfaceMaterialId : null;
+
+        if (!useSurfaceSampler && !targetSurfaceId && isSameTile(target, fillTile)) return;
+
+        const matchesTargetRegion = (cand) => {
+            if (targetIsEmpty) return isEmptyBaseCell(cand);
+            if (targetSurfaceId) {
+                return Boolean(cand && !isEmptyBaseCell(cand) && cand.surfaceMaterialId === targetSurfaceId);
+            }
+            return isSameTile(cand, target);
+        };
 
         const startKey = (startRow << 16) | startCol;
         const queue = [startKey];
@@ -162,63 +285,113 @@
         visited.add(startKey);
 
         const cliffElev = root.TileWeaver.cliffElevation;
+        const compositor = root.TileWeaver.overlayCompositor;
         const hasElev = Boolean(cliffElev && typeof cliffElev.resolveCliffOverlaysForCell === 'function' && Array.isArray(layer.elevationVertices));
+
+        // Pass 1: Discover contiguous target region via pointer-indexed BFS without mutating neighbors mid-search
         let head = 0;
-        let mutated = false;
         while (head < queue.length) {
             const key = queue[head++];
             const col = key & 0xFFFF;
             const row = (key >>> 16) & 0xFFFF;
 
-            if (row >= 0 && row < state.mapHeight && col >= 0 && col < state.mapWidth && layer.data[row]) {
-                recordCellBeforeWrite(layerIndex, col, row, layer.data[row][col]);
-                const nextCell = fillTile ? { ...fillTile } : null;
-                if (nextCell && hasElev) {
-                    const cliffOvs = cliffElev.resolveCliffOverlaysForCell(layer, col, row, nextCell);
-                    if (cliffOvs && cliffOvs.length > 0) nextCell.overlays = cliffOvs;
+            const nRight = col + 1;
+            if (nRight < state.mapWidth && layer.data[row]) {
+                const nKey = (row << 16) | nRight;
+                if (!visited.has(nKey) && matchesTargetRegion(layer.data[row][nRight])) {
+                    visited.add(nKey);
+                    queue.push(nKey);
                 }
-                layer.data[row][col] = nextCell;
-                mutated = true;
-
-                const nRight = col + 1;
-                if (nRight < state.mapWidth) {
-                    const nKey = (row << 16) | nRight;
-                    if (!visited.has(nKey) && isSameTile(layer.data[row][nRight], target)) {
-                        visited.add(nKey);
-                        queue.push(nKey);
-                    }
+            }
+            const nLeft = col - 1;
+            if (nLeft >= 0 && layer.data[row]) {
+                const nKey = (row << 16) | nLeft;
+                if (!visited.has(nKey) && matchesTargetRegion(layer.data[row][nLeft])) {
+                    visited.add(nKey);
+                    queue.push(nKey);
                 }
-                const nLeft = col - 1;
-                if (nLeft >= 0) {
-                    const nKey = (row << 16) | nLeft;
-                    if (!visited.has(nKey) && isSameTile(layer.data[row][nLeft], target)) {
-                        visited.add(nKey);
-                        queue.push(nKey);
-                    }
+            }
+            const nDown = row + 1;
+            if (nDown < state.mapHeight && layer.data[nDown]) {
+                const nKey = (nDown << 16) | col;
+                if (!visited.has(nKey) && matchesTargetRegion(layer.data[nDown][col])) {
+                    visited.add(nKey);
+                    queue.push(nKey);
                 }
-                const nDown = row + 1;
-                if (nDown < state.mapHeight && layer.data[nDown]) {
-                    const nKey = (nDown << 16) | col;
-                    if (!visited.has(nKey) && isSameTile(layer.data[nDown][col], target)) {
-                        visited.add(nKey);
-                        queue.push(nKey);
-                    }
-                }
-                const nUp = row - 1;
-                if (nUp >= 0 && layer.data[nUp]) {
-                    const nKey = (nUp << 16) | col;
-                    if (!visited.has(nKey) && isSameTile(layer.data[nUp][col], target)) {
-                        visited.add(nKey);
-                        queue.push(nKey);
-                    }
+            }
+            const nUp = row - 1;
+            if (nUp >= 0 && layer.data[nUp]) {
+                const nKey = (nUp << 16) | col;
+                if (!visited.has(nKey) && matchesTargetRegion(layer.data[nUp][col])) {
+                    visited.add(nKey);
+                    queue.push(nKey);
                 }
             }
         }
 
-        if (mutated) {
-            state.isDirty = true;
-            invalidateLayerChunks(layerIndex);
+        if (queue.length === 0) return;
+
+        // Pass 2: Sort packed `(row << 16) | col` keys in ascending scanline order (top-to-bottom, left-to-right)
+        // so 3x3 / 5x5 neighbor anti-clumping and checkerboard / running-bond phases evaluate cleanly!
+        queue.sort((a, b) => a - b);
+
+        if (useSurfaceSampler) {
+            for (let i = 0; i < queue.length; i++) {
+                const k = queue[i];
+                const c = k & 0xFFFF;
+                const r = (k >>> 16) & 0xFFFF;
+                const prev = layer.data[r][c];
+                recordCellBeforeWrite(layerIndex, c, r, prev);
+                // Sentinel reset prevents unvisited old floor tiles below/right from over-constraining new rolls
+                if (prev && !prev.isOverlayOnly) {
+                    layer.data[r][c] = Object.assign({}, prev, { tx: -9999, ty: -9999 });
+                }
+            }
+            for (let i = 0; i < queue.length; i++) {
+                const k = queue[i];
+                const c = k & 0xFFFF;
+                const r = (k >>> 16) & 0xFFFF;
+                layer.data[r][c] = surfEng.buildSurfaceCellForLayer(layer, c, r, surfaceMat, strokeSalt);
+            }
+        } else {
+            for (let i = 0; i < queue.length; i++) {
+                const k = queue[i];
+                const col = k & 0xFFFF;
+                const row = (k >>> 16) & 0xFFFF;
+                const prevCell = layer.data[row][col];
+                recordCellBeforeWrite(layerIndex, col, row, prevCell);
+                let nextCell = fillTile ? { ...fillTile } : null;
+                if (nextCell) {
+                    if (compositor && typeof compositor.composeCellOverlays === 'function') {
+                        const ovs = compositor.composeCellOverlays(layer, col, row, prevCell || nextCell);
+                        if (ovs && ovs.length > 0) nextCell.overlays = ovs;
+                    } else if (hasElev) {
+                        const cliffOvs = cliffElev.resolveCliffOverlaysForCell(layer, col, row, nextCell);
+                        if (cliffOvs && cliffOvs.length > 0) nextCell.overlays = cliffOvs;
+                    }
+                } else if (compositor && typeof compositor.composeCellOverlays === 'function') {
+                    const remOvs = compositor.composeCellOverlays(layer, col, row, null);
+                    if (remOvs && remOvs.length > 0) {
+                        nextCell = {
+                            tx: -1,
+                            ty: -1,
+                            isOverlayOnly: true,
+                            tilesetId: remOvs[0].tilesetId,
+                            autotileId: remOvs[0].autotileId,
+                            overlays: remOvs
+                        };
+                    }
+                }
+                layer.data[row][col] = nextCell;
+            }
         }
+
+        const wpMod = root.TileWeaver.wallpaperFacade;
+        if (wpMod && typeof wpMod.reconcileWallpaperAnchorsInBox === 'function') {
+            wpMod.reconcileWallpaperAnchorsInBox(layerIndex, 0, state.mapWidth - 1, 0, state.mapHeight - 1);
+        }
+        state.isDirty = true;
+        invalidateLayerChunks(layerIndex);
     }
 
     /**
@@ -265,7 +438,7 @@
                         if (tsIdx >= 0) {
                             state.activeTilesetIndex = tsIdx;
                             matchedTs = state.tilesets[tsIdx];
-                            if (matchedTs.isCollection && clickedObj.imageId) {
+                            if (matchedTs.isCollection && clickedObj.imageId !== undefined && clickedObj.imageId !== null && clickedObj.imageId !== '') {
                                 matchedTs.activeImageId = clickedObj.imageId;
                             } else if (!matchedTs.isCollection) {
                                 const tsCols = matchedTs.columns || Math.max(1, Math.floor((matchedTs.image ? matchedTs.image.width : 160) / (matchedTs.tilewidth || tileSize)));
@@ -286,9 +459,10 @@
                                 state.activeTilesetIndex = tsIdx;
                                 const localId = gid - (matchedTs.firstgid || 1);
                                 if (matchedTs.isCollection && matchedTs.images) {
-                                    const imgObj = matchedTs.images.find(img => img.tileId === localId) ||
-                                                   matchedTs.images.find(img => img.id === localId) ||
-                                                   matchedTs.images[localId] ||
+                                    const hasExplicitTileIds = matchedTs.images.some(img => img && typeof img.tileId === 'number');
+                                    const imgObj = matchedTs.images.find(img => img && img.tileId === localId) ||
+                                                   matchedTs.images.find(img => img && (img.id === localId || String(img.id) === String(localId))) ||
+                                                   (!hasExplicitTileIds ? matchedTs.images[localId] : null) ||
                                                    matchedTs.images[0];
                                     if (imgObj) matchedTs.activeImageId = imgObj.id;
                                 } else {
@@ -306,7 +480,9 @@
                         root.TileWeaver.tilesetManager.renderTilesetSelect();
                     }
                     if (root.TileWeaver.tools && root.TileWeaver.tools.selectTool) {
-                        root.TileWeaver.tools.selectTool('objectPlace');
+                        // WHY (RT-08): Only arm `objectPlace` when picking a tile/collection GID prop; vector shapes select `objectSelect`!
+                        const isGidOrTileObj = Boolean((clickedObj.gid && clickedObj.gid > 0) || clickedObj.tilesetId);
+                        root.TileWeaver.tools.selectTool(isGidOrTileObj ? 'objectPlace' : 'objectSelect');
                     }
                     if (root.TileWeaver.tileProperties) {
                         if (root.TileWeaver.tileProperties.ensureInspectorOpen) {
@@ -382,6 +558,40 @@
                 }
             }
 
+            // 1C. 2.5D Interior Wallpaper Curtain Cell (`layer.wallpapers`) — picks Wallpaper Swatch unless covered by a concrete static prop
+            const wpModPick = root.TileWeaver.wallpaperFacade;
+            const hasConcreteStaticProp = Boolean(tile && !tile.isOverlayOnly && !tile.autotileId && !tile.isDualGridComposite && !tile.surfaceMaterialId);
+            if (!hasConcreteStaticProp && wpModPick && typeof wpModPick.findActiveAnchorCoveringCell === 'function') {
+                const hitAnchor = wpModPick.findActiveAnchorCoveringCell(layer, col, row);
+                if (hitAnchor && hitAnchor.autotileId && root.TileWeaver.terrainSwatches) {
+                    const wpMat = Array.isArray(state.materials)
+                        ? state.materials.find(m => m && m.isWallpaper && (
+                            m.id === `wall_${hitAnchor.autotileId}` ||
+                            (Array.isArray(m.autotileIds) && m.autotileIds.includes(hitAnchor.autotileId))
+                        ))
+                        : null;
+                    if (wpMat) {
+                        state.activeLayerIndex = l;
+                        state.selectedObjectId = null;
+                        state.inspectorTargetMode = 'tile';
+                        state.wallpaperBrushHeight = hitAnchor.height || state.wallpaperBrushHeight || 2;
+                        if (root.TileWeaver.layerManager && root.TileWeaver.layerManager.renderLayersList) {
+                            root.TileWeaver.layerManager.renderLayersList();
+                        }
+                        root.TileWeaver.terrainSwatches.selectMaterialSwatch(wpMat.id);
+                        root.TileWeaver.terrainSwatches.setSidebarTab('swatches');
+                        if (root.TileWeaver.tools && root.TileWeaver.tools.selectTool && state.currentTool !== 'wallpaper') {
+                            root.TileWeaver.tools.selectTool('wallpaper');
+                        }
+                        if (root.TileWeaver.wallpaperBrushHud && typeof root.TileWeaver.wallpaperBrushHud.syncWallpaperBrushHudUI === 'function') {
+                            root.TileWeaver.wallpaperBrushHud.syncWallpaperBrushHudUI();
+                        }
+                        showMessage(`Picked '${wpMat.name}' Wallpaper (${hitAnchor.height || 2}x)!`, 'info');
+                        return;
+                    }
+                }
+            }
+
             // 2. Dual-Grid Terrain Cell
             if (layer.terrainVertices && layer.terrainVertices[row] && layer.terrainVertices[row][col] !== undefined &&
                 tile && (tile.isDualGridComposite || tile.autotileId)) {
@@ -412,8 +622,43 @@
                 }
             }
 
+            // 2B. Floor / Surface Variation Swatch Cell (`tile.surfaceMaterialId`)
+            if (tile && !tile.isOverlayOnly && tile.surfaceMaterialId && Array.isArray(state.materials)) {
+                const surfMat = state.materials.find(m => m && m.isSurface && m.id === tile.surfaceMaterialId);
+                if (surfMat && root.TileWeaver.terrainSwatches) {
+                    state.activeLayerIndex = l;
+                    state.selectedObjectId = null;
+                    state.inspectorTargetMode = 'tile';
+                    const surfTsIdx = state.tilesets.findIndex(t => t && t.id === surfMat.tilesetId);
+                    if (surfTsIdx >= 0) {
+                        state.activeTilesetIndex = surfTsIdx;
+                        if (root.TileWeaver.tilesetManager && root.TileWeaver.tilesetManager.renderTilesetSelect) {
+                            root.TileWeaver.tilesetManager.renderTilesetSelect();
+                        }
+                    }
+                    state.selectedStamp = { col: tile.tx || surfMat.tx || 0, row: tile.ty || surfMat.ty || 0, width: 1, height: 1 };
+                    if (root.TileWeaver.layerManager && root.TileWeaver.layerManager.renderLayersList) {
+                        root.TileWeaver.layerManager.renderLayersList();
+                    }
+                    root.TileWeaver.terrainSwatches.selectMaterialSwatch(surfMat.id);
+                    root.TileWeaver.terrainSwatches.setSidebarTab('swatches');
+                    if (root.TileWeaver.tileProperties) {
+                        if (root.TileWeaver.tileProperties.ensureInspectorOpen) {
+                            root.TileWeaver.tileProperties.ensureInspectorOpen();
+                        }
+                        if (root.TileWeaver.tileProperties.updateLiveTilePropertiesPanel) {
+                            root.TileWeaver.tileProperties.updateLiveTilePropertiesPanel(tile.tx || 0, tile.ty || 0);
+                        }
+                    }
+                    drawTileset();
+                    drawMap();
+                    showMessage(`Picked Floor Swatch '${surfMat.name}'!`, 'info');
+                    return;
+                }
+            }
+
             // 3. Standard Grid or Collection Tile Cell
-            if (tile) {
+            if (tile && !tile.isOverlayOnly && tile.tx >= 0 && tile.ty >= 0) {
                 state.activeLayerIndex = l;
                 state.selectedObjectId = null;
                 state.inspectorTargetMode = 'tile';
@@ -490,8 +735,13 @@
         if (layer.type === 'objectgroup' || !layer.data || !layer.data[row]) return;
 
         const { updateAutotileCell, getAutotileTileForCell } = root.TileWeaver.autotile;
-        const ts = state.tilesets[state.activeTilesetIndex];
-        if (ts && ts.isCollection && ['paint', 'bucket', 'line', 'rect'].includes(state.currentTool)) {
+        const activeSurfaceMat = ['paint', 'bucket', 'line', 'rect'].includes(state.currentTool)
+            ? resolveActiveSurfaceMaterial()
+            : null;
+        const ts = activeSurfaceMat
+            ? (state.tilesets.find(t => t && t.id === activeSurfaceMat.tilesetId) || state.tilesets[state.activeTilesetIndex])
+            : state.tilesets[state.activeTilesetIndex];
+        if (!activeSurfaceMat && ts && ts.isCollection && ['paint', 'bucket', 'line', 'rect'].includes(state.currentTool)) {
             if (root.TileWeaver.tools && root.TileWeaver.tools.selectTool) {
                 root.TileWeaver.tools.selectTool('objectPlace');
             }
@@ -501,17 +751,20 @@
 
         if (state.currentTool === 'erase') {
             recordCellBeforeWrite(layerIdx, col, row, layer.data[row][col]);
+            const compositor = root.TileWeaver.overlayCompositor;
             const cliffElev = root.TileWeaver.cliffElevation;
-            const cliffOvs = (cliffElev && typeof cliffElev.resolveCliffOverlaysForCell === 'function' && Array.isArray(layer.elevationVertices))
-                ? cliffElev.resolveCliffOverlaysForCell(layer, col, row, null)
-                : [];
-            layer.data[row][col] = cliffOvs.length > 0 ? {
+            const remOvs = (compositor && typeof compositor.composeCellOverlays === 'function')
+                ? compositor.composeCellOverlays(layer, col, row, null)
+                : ((cliffElev && typeof cliffElev.resolveCliffOverlaysForCell === 'function' && Array.isArray(layer.elevationVertices))
+                    ? cliffElev.resolveCliffOverlaysForCell(layer, col, row, null)
+                    : []);
+            layer.data[row][col] = remOvs.length > 0 ? {
                 tx: -1,
                 ty: -1,
                 isOverlayOnly: true,
-                tilesetId: cliffOvs[0].tilesetId,
-                autotileId: cliffOvs[0].autotileId,
-                overlays: cliffOvs
+                tilesetId: remOvs[0].tilesetId,
+                autotileId: remOvs[0].autotileId,
+                overlays: remOvs
             } : null;
             for (let dr = -1; dr <= 1; dr++) {
                 for (let dc = -1; dc <= 1; dc++) {
@@ -526,12 +779,56 @@
                     }
                 }
             }
+            const wpMod = root.TileWeaver.wallpaperFacade;
+            if (wpMod && typeof wpMod.reconcileWallpaperAnchorsInBox === 'function') {
+                wpMod.reconcileWallpaperAnchorsInBox(layerIdx, col - 1, col + 1, row - 1, row + 1);
+            }
             state.isDirty = true;
-            invalidateLayerChunks(layerIdx, col, row, 2);
+            invalidateLayerChunks(layerIdx, col, row, 2, 8);
         } else if (state.currentTool === 'paint' || state.currentTool === 'line' || state.currentTool === 'rect') {
             if (!ts) {
                 if (state.isDrawing && state.lastPaintedCol === col && state.lastPaintedRow === row) {
                     showMessage("No tileset loaded — upload a PNG or click 'Load Starter RPG Demo' to start painting.", 'info');
+                }
+                return;
+            }
+
+            // Active Floor / Surface Variation Swatch Placement (Cell-Exact 1x1 / 3x3 / 5x5 with Zero Dual-Grid Bleed)
+            const surfEng = root.TileWeaver.surfaceVariationEngine;
+            if (activeSurfaceMat && surfEng && typeof surfEng.buildSurfaceCellForLayer === 'function') {
+                const R = (state.currentTool === 'paint') ? Math.max(0, (state.surfaceBrushRadius || 1) - 1) : 0;
+                if (!state.isDrawing) {
+                    state.surfaceStrokeSalt = ((state.surfaceStrokeSalt || 0) + 1) >>> 0;
+                }
+                const salt = state.surfaceStrokeSalt || 0;
+                let anyWritten = false;
+
+                for (let dr = -R; dr <= R; dr++) {
+                    const targetR = row + dr;
+                    if (targetR < 0 || targetR >= state.mapHeight || !layer.data[targetR]) continue;
+                    for (let dc = -R; dc <= R; dc++) {
+                        const targetC = col + dc;
+                        if (targetC < 0 || targetC >= state.mapWidth) continue;
+                        const cellKey = (targetR << 16) | targetC;
+                        if (state.isDrawing && visitedSurfaceCells.has(cellKey)) continue;
+                        if (state.isDrawing) visitedSurfaceCells.add(cellKey);
+
+                        recordCellBeforeWrite(layerIdx, targetC, targetR, layer.data[targetR][targetC]);
+                        const sampledCell = surfEng.buildSurfaceCellForLayer(layer, targetC, targetR, activeSurfaceMat, salt);
+                        if (sampledCell) {
+                            layer.data[targetR][targetC] = sampledCell;
+                            anyWritten = true;
+                        }
+                    }
+                }
+
+                if (anyWritten) {
+                    const wpModSurf = root.TileWeaver.wallpaperFacade;
+                    if (wpModSurf && typeof wpModSurf.reconcileWallpaperAnchorsInBox === 'function') {
+                        wpModSurf.reconcileWallpaperAnchorsInBox(layerIdx, col - R, col + R, row - R, row + R);
+                    }
+                    state.isDirty = true;
+                    invalidateLayerChunks(layerIdx, col, row, Math.max(2, 2 * R + 1), 8);
                 }
                 return;
             }
@@ -567,8 +864,12 @@
                             flipV: state.stampTransform.flipV,
                             rotation: state.stampTransform.rotation
                         };
+                        const compositor = root.TileWeaver.overlayCompositor;
                         const cliffElev = root.TileWeaver.cliffElevation;
-                        if (cliffElev && typeof cliffElev.resolveCliffOverlaysForCell === 'function' && Array.isArray(layer.elevationVertices)) {
+                        if (compositor && typeof compositor.composeCellOverlays === 'function') {
+                            const composed = compositor.composeCellOverlays(layer, targetC, targetR, newCell);
+                            if (composed && composed.length > 0) newCell.overlays = composed;
+                        } else if (cliffElev && typeof cliffElev.resolveCliffOverlaysForCell === 'function' && Array.isArray(layer.elevationVertices)) {
                             const cliffOvs = cliffElev.resolveCliffOverlaysForCell(layer, targetC, targetR, newCell);
                             if (cliffOvs && cliffOvs.length > 0) {
                                 newCell.overlays = cliffOvs;
@@ -578,8 +879,12 @@
                     }
                 }
             }
+            const wpModPaint = root.TileWeaver.wallpaperFacade;
+            if (wpModPaint && typeof wpModPaint.reconcileWallpaperAnchorsInBox === 'function') {
+                wpModPaint.reconcileWallpaperAnchorsInBox(layerIdx, col, col + outW - 1, row, row + outH - 1);
+            }
             state.isDirty = true;
-            invalidateLayerChunks(layerIdx, col, row, Math.max(2, outW, outH));
+            invalidateLayerChunks(layerIdx, col, row, Math.max(2, outW, outH), 8);
         } else if (state.currentTool === 'autotile') {
             if (!state.activeAutotileId) {
                 showMessage('No autotile selected. Open the Autotile Wizard or select a ruleset in the HUD.', 'error');
@@ -587,6 +892,10 @@
             }
             const at = state.autotiles.find(a => a.id === state.activeAutotileId);
             if (!at) return;
+            if (at.isWallpaper || at.mode === 'wallpaper') {
+                applyWallpaperPoints([{ col, row }], false, Boolean(state.isAltPressed), Boolean(state.isShiftPressed));
+                return;
+            }
 
             const isStaticOverride = state.isShiftPressed;
             recordCellBeforeWrite(layerIdx, col, row, layer.data[row][col]);
@@ -622,8 +931,12 @@
                     }
                 }
             }
+            const wpModAuto = root.TileWeaver.wallpaperFacade;
+            if (wpModAuto && typeof wpModAuto.reconcileWallpaperAnchorsInBox === 'function') {
+                wpModAuto.reconcileWallpaperAnchorsInBox(layerIdx, col - 1, col + 1, row - 1, row + 1);
+            }
             state.isDirty = true;
-            invalidateLayerChunks(layerIdx, col, row, 2);
+            invalidateLayerChunks(layerIdx, col, row, 2, 8);
         } else if (state.currentTool === 'animtile') {
             if (!state.activeAnimTileId) {
                 showMessage("No Animated Tile selected. Select tiles in the palette and click 'Make Anim'.", 'error');
@@ -639,14 +952,22 @@
                 tilesetId: anim.tilesetId,
                 animTileId: anim.id
             };
+            const compositorAnim = root.TileWeaver.overlayCompositor;
             const cliffElev = root.TileWeaver.cliffElevation;
-            if (cliffElev && typeof cliffElev.resolveCliffOverlaysForCell === 'function' && Array.isArray(layer.elevationVertices)) {
+            if (compositorAnim && typeof compositorAnim.composeCellOverlays === 'function') {
+                const ovs = compositorAnim.composeCellOverlays(layer, col, row, animCell);
+                if (ovs && ovs.length > 0) animCell.overlays = ovs;
+            } else if (cliffElev && typeof cliffElev.resolveCliffOverlaysForCell === 'function' && Array.isArray(layer.elevationVertices)) {
                 const cliffOvs = cliffElev.resolveCliffOverlaysForCell(layer, col, row, animCell);
                 if (cliffOvs && cliffOvs.length > 0) animCell.overlays = cliffOvs;
             }
             layer.data[row][col] = animCell;
+            const wpModAnim = root.TileWeaver.wallpaperFacade;
+            if (wpModAnim && typeof wpModAnim.reconcileWallpaperAnchorsInBox === 'function') {
+                wpModAnim.reconcileWallpaperAnchorsInBox(layerIdx, col, col, row, row);
+            }
             state.isDirty = true;
-            invalidateLayerChunks(layerIdx, col, row, 1);
+            invalidateLayerChunks(layerIdx, col, row, 1, 8);
             if (root.TileWeaver.rendering && typeof root.TileWeaver.rendering.startAnimationLoop === 'function') {
                 root.TileWeaver.rendering.startAnimationLoop();
             }
@@ -655,6 +976,8 @@
             const prev = state.passabilityGrid[row][col] || 0;
             recordPassabilityBeforeWrite(col, row, prev);
             state.passabilityGrid[row][col] = (prev + 1) % 4;
+            state.highGrassRevision = (state.highGrassRevision || 0) + 1;
+            invalidateLayerChunks(layerIdx, col, row, 1, 8);
             state.isDirty = true;
         } else if (state.currentTool === 'region') {
             if (!state.regionGrid || !state.regionGrid[row]) return;
@@ -671,13 +994,38 @@
      */
     function refreshDualGridCellBox(layerIndex, layer, minC, maxC, minR, maxR, tsId, autoId, preserveStaticOutsideFn) {
         const { getDualGridTileForCell } = root.TileWeaver.autotile;
+        const compositor = root.TileWeaver.overlayCompositor;
         for (let r = minR; r <= maxR; r++) {
             const rowData = layer.data && layer.data[r];
             if (!rowData) continue;
             for (let c = minC; c <= maxC; c++) {
                 const prevCell = rowData[c];
-                if (prevCell && !prevCell.autotileId && !prevCell.isDualGridComposite && !prevCell.isOverlayOnly) {
-                    if (preserveStaticOutsideFn && preserveStaticOutsideFn(c, r)) {
+                if (prevCell && preserveStaticOutsideFn && preserveStaticOutsideFn(c, r)) {
+                    if (prevCell.isPortalMaskedWall && compositor && typeof compositor.syncLayerCellWithOverlays === 'function') {
+                        compositor.syncLayerCellWithOverlays(layerIndex, layer, c, r, true);
+                        continue;
+                    }
+                    const prevAt = (prevCell.autotileId && Array.isArray(state.autotiles))
+                        ? state.autotiles.find(a => a && a.id === prevCell.autotileId)
+                        : null;
+                    const isPreservedStructuralOrStatic = !prevCell.isOverlayOnly && !prevCell.isDualGridComposite && (
+                        !prevCell.autotileId ||
+                        Boolean(prevCell.animTileId) ||
+                        Boolean(prevAt && (prevAt.isWall || prevAt.mode === 'wall_9x3' || prevAt.mode === '16tile' || prevAt.mode === 'wall' || prevAt.mode === '9slice' || prevAt.mode === '25tile' || prevAt.mode === '47tile'))
+                    );
+                    if (isPreservedStructuralOrStatic) {
+                        if (compositor && typeof compositor.composeCellOverlays === 'function') {
+                            const combined = compositor.composeCellOverlays(layer, c, r, prevCell);
+                            const prevLen = Array.isArray(prevCell.overlays) ? prevCell.overlays.length : 0;
+                            if (combined.length > 0 || prevLen > 0) {
+                                recordCellBeforeWrite(layerIndex, c, r, prevCell);
+                                const updatedStatic = Object.assign({}, prevCell);
+                                if (combined.length > 0) updatedStatic.overlays = combined;
+                                else delete updatedStatic.overlays;
+                                rowData[c] = updatedStatic;
+                            }
+                            continue;
+                        }
                         const subForStatic = getDualGridTileForCell(layerIndex, c, r, null);
                         const nextCliffOvs = (subForStatic && Array.isArray(subForStatic.overlays))
                             ? subForStatic.overlays.filter(ov => ov && ov.isCliffOverlay)
@@ -770,7 +1118,7 @@
         }
 
         const hasCliffs = Array.isArray(state.autotiles) && state.autotiles.some(a => a && (a.isCliff || a.mode === 'cliff_6x5'));
-        const padX = hasCliffs ? 3 : 1;
+        const padX = hasCliffs ? Math.max(3, (state.cliffBrushHeight || 2) + 1) : 1;
         const padBottom = hasCliffs ? Math.max(6, (state.cliffBrushHeight || 2) * 2 + 2) : 1;
         const minC = Math.max(0, centerCol - R - padX);
         const maxC = Math.min(state.mapWidth - 1, centerCol + R + padX);
@@ -788,7 +1136,11 @@
             autoId,
             (c, r) => ((c - centerCol) * (c - centerCol) + (r - centerRow) * (r - centerRow)) > (R * R)
         );
-        invalidateLayerChunks(targetLayerIndex, centerCol, centerRow, R + 6);
+        const wpModTerrain = root.TileWeaver.wallpaperFacade;
+        if (wpModTerrain && typeof wpModTerrain.reconcileWallpaperAnchorsInBox === 'function') {
+            wpModTerrain.reconcileWallpaperAnchorsInBox(targetLayerIndex, minC, maxC, minR, maxR);
+        }
+        invalidateLayerChunks(targetLayerIndex, centerCol, centerRow, R + 6, Math.max(padBottom, 8));
     }
 
     /**
@@ -866,7 +1218,7 @@
         }
 
         const hasCliffs = Array.isArray(state.autotiles) && state.autotiles.some(a => a && (a.isCliff || a.mode === 'cliff_6x5'));
-        const padX = hasCliffs ? 3 : 1;
+        const padX = hasCliffs ? Math.max(3, (state.cliffBrushHeight || 2) + 1) : 1;
         const padBottom = hasCliffs ? Math.max(6, (state.cliffBrushHeight || 2) * 2 + 2) : 1;
         const minC = Math.max(0, minCenterC - R - padX);
         const maxC = Math.min(state.mapWidth - 1, maxCenterC + R + padX);
@@ -884,6 +1236,10 @@
             autoId,
             (c, r) => !paintedCells.has((r << 16) | c)
         );
+        const wpModStroke = root.TileWeaver.wallpaperFacade;
+        if (wpModStroke && typeof wpModStroke.reconcileWallpaperAnchorsInBox === 'function') {
+            wpModStroke.reconcileWallpaperAnchorsInBox(targetLayerIndex, minC, maxC, minR, maxR);
+        }
         invalidateLayerChunks(targetLayerIndex);
     }
 
@@ -909,6 +1265,86 @@
             return;
         }
 
+        const rawSculptMode = state.cliffSculptMode || 'raise';
+        if (rawSculptMode === 'stairs' || rawSculptMode === 'ledge') {
+            if (!isStrokeStart) return; // Discrete click placement so dragging never double-toggles a staircase
+            const cliffTrans = root.TileWeaver.cliffTransitions;
+            if (!cliffTrans || typeof cliffTrans.placeOrToggleCliffTransition !== 'function') return;
+            const p0 = points[0];
+            const transRes = cliffTrans.placeOrToggleCliffTransition(
+                targetLayerIndex,
+                p0.col,
+                p0.row,
+                rawSculptMode,
+                { removeOnly: Boolean(eventAltKey || state.isAltPressed) }
+            );
+            if (!transRes.mutated) {
+                if (transRes.message) showMessage(transRes.message, 'warning');
+                return;
+            }
+            if (transRes.message) {
+                showMessage(transRes.message, transRes.action === 'removed' ? 'info' : 'success');
+            }
+
+            const activeTs = state.tilesets[state.activeTilesetIndex] || state.tilesets[0];
+            const tsId = anyCliffAT.tilesetId || (activeTs ? activeTs.id : '');
+            const groundAT = (state.autotiles || []).find(a => a && !a.isCliff && !a.isWall);
+            const autoId = groundAT ? groundAT.id : anyCliffAT.id;
+            const hostsGround = typeof cliffElev.layerHostsGroundTerrain === 'function'
+                ? cliffElev.layerHostsGroundTerrain(layer)
+                : Boolean(layer.isDualGrid);
+
+            if (hostsGround) {
+                refreshDualGridCellBox(
+                    targetLayerIndex,
+                    layer,
+                    transRes.minC,
+                    transRes.maxC,
+                    transRes.minR,
+                    transRes.maxR,
+                    tsId,
+                    autoId,
+                    () => true
+                );
+            } else if (root.TileWeaver.overlayCompositor && typeof root.TileWeaver.overlayCompositor.syncLayerRegionOverlays === 'function') {
+                root.TileWeaver.overlayCompositor.syncLayerRegionOverlays(targetLayerIndex, layer, transRes.minC, transRes.maxC, transRes.minR, transRes.maxR, true);
+            } else {
+                for (let r = transRes.minR; r <= transRes.maxR; r++) {
+                    const rowData = layer.data && layer.data[r];
+                    if (!rowData) continue;
+                    for (let c = transRes.minC; c <= transRes.maxC; c++) {
+                        const prevCell = rowData[c];
+                        recordCellBeforeWrite(targetLayerIndex, c, r, prevCell);
+                        if (prevCell && !prevCell.autotileId && !prevCell.isDualGridComposite && !prevCell.isOverlayOnly) {
+                            const cliffOvs = cliffElev.resolveCliffOverlaysForCell(layer, c, r, prevCell);
+                            const nonCliff = Array.isArray(prevCell.overlays) ? prevCell.overlays.filter(ov => ov && !ov.isCliffOverlay) : [];
+                            const combined = nonCliff.concat(cliffOvs);
+                            const updated = Object.assign({}, prevCell);
+                            if (combined.length > 0) updated.overlays = combined;
+                            else delete updated.overlays;
+                            rowData[c] = updated;
+                        } else {
+                            const cliffOvs = cliffElev.resolveCliffOverlaysForCell(layer, c, r, null);
+                            rowData[c] = cliffOvs.length > 0 ? {
+                                tx: -1,
+                                ty: -1,
+                                isOverlayOnly: true,
+                                tilesetId: cliffOvs[0].tilesetId || tsId,
+                                autotileId: cliffOvs[0].autotileId || anyCliffAT.id,
+                                overlays: cliffOvs
+                            } : null;
+                        }
+                    }
+                }
+            }
+
+            const midC = Math.floor((transRes.minC + transRes.maxC) / 2);
+            const midR = Math.floor((transRes.minR + transRes.maxR) / 2);
+            const spanR = Math.max(2, Math.ceil(Math.max(transRes.maxC - transRes.minC, transRes.maxR - transRes.minR) / 2) + 2);
+            invalidateLayerChunks(targetLayerIndex, midC, midR, spanR, (state.cliffBrushHeight || 2) + 2);
+            return;
+        }
+
         const res = cliffElev.applyElevationSculptStroke(targetLayerIndex, points, {
             isStrokeStart,
             isAltInvert: Boolean(eventAltKey || state.isAltPressed)
@@ -917,7 +1353,7 @@
 
         const activeTs = state.tilesets[state.activeTilesetIndex] || state.tilesets[0];
         const tsId = anyCliffAT.tilesetId || (activeTs ? activeTs.id : '');
-        const groundAT = (state.autotiles || []).find(a => a && !a.isCliff && !a.isWall);
+        const groundAT = (state.autotiles || []).find(a => a && !a.isCliff && !a.isWall && !a.isWallpaper && a.mode !== 'wallpaper');
         const autoId = groundAT ? groundAT.id : anyCliffAT.id;
 
         // Detect whether `layer` actually hosts Dual-Grid ground terrain vs being a transparent upper layer
@@ -938,6 +1374,8 @@
                 autoId,
                 () => true
             );
+        } else if (root.TileWeaver.overlayCompositor && typeof root.TileWeaver.overlayCompositor.syncLayerRegionOverlays === 'function') {
+            root.TileWeaver.overlayCompositor.syncLayerRegionOverlays(targetLayerIndex, layer, res.minC, res.maxC, res.minR, res.maxR, true);
         } else {
             for (let r = res.minR; r <= res.maxR; r++) {
                 const rowData = layer.data && layer.data[r];
@@ -984,6 +1422,55 @@
         const midR = Math.floor((res.minR + res.maxR) / 2);
         const spanRadius = Math.max(2, Math.ceil(Math.max(res.maxC - res.minC, res.maxR - res.minR) / 2) + 2);
         invalidateLayerChunks(targetLayerIndex, midC, midR, spanRadius, res.chunkPadSouth);
+    }
+
+    /**
+     * Dispatches 2.5D Interior Wallpaper (`brush` | `roomFill`) and Wall Portal (`door` | `arch` | `window`)
+     * interactions with magnetic upward snapping, cross-layer wall detection, and atomic stroke history.
+     */
+    function applyWallpaperPoints(points, isStrokeStart = false, eventAltKey = false, eventShiftKey = false) {
+        if (!Array.isArray(points) || points.length === 0) return;
+        const wpMod = root.TileWeaver.wallpaperFacade;
+        const portals = root.TileWeaver.wallPortals;
+        if (!wpMod) return;
+
+        const wpMode = state.wallpaperToolMode || 'brush';
+        const isAlt = Boolean(eventAltKey || state.isAltPressed);
+        const isShift = Boolean(eventShiftKey || state.isShiftPressed);
+        const p0 = points[0];
+
+        if (wpMode === 'door' || wpMode === 'arch' || wpMode === 'window') {
+            if (!isStrokeStart || !portals || typeof portals.placeOrToggleWallPortal !== 'function') return;
+            const res = portals.placeOrToggleWallPortal(state.activeLayerIndex, p0.col, p0.row, wpMode, {
+                removeOnly: isAlt
+            });
+            if (res && res.message) {
+                const level = !res.mutated ? 'warning' : (res.action === 'removed' ? 'info' : 'success');
+                showMessage(res.message, level);
+            }
+            return;
+        }
+
+        if (wpMode === 'roomFill') {
+            if (!isStrokeStart || typeof wpMod.applyRoomBackWallFill !== 'function') return;
+            const res = wpMod.applyRoomBackWallFill(state.activeLayerIndex, p0.col, p0.row, {
+                isAltErase: isAlt,
+                allowLargeFill: isShift
+            });
+            if (res && res.message) {
+                const level = res.abortedLeak ? 'warning' : (res.mutated ? (isAlt ? 'info' : 'success') : 'info');
+                showMessage(res.message, level);
+            }
+            return;
+        }
+
+        const res = wpMod.applyWallpaperBrushStroke(state.activeLayerIndex, points, {
+            isAltErase: isAlt,
+            forceFullInfill: isShift
+        });
+        if (isStrokeStart && res && !res.mutated && res.message) {
+            showMessage(res.message, 'info');
+        }
     }
 
     /**
@@ -1067,6 +1554,10 @@
             autoId,
             (c, r) => !(visited.has((r << 16) | c) || visited.has((r << 16) | (c + 1)) || visited.has(((r + 1) << 16) | c) || visited.has(((r + 1) << 16) | (c + 1)))
         );
+        const wpModFill = root.TileWeaver.wallpaperFacade;
+        if (wpModFill && typeof wpModFill.reconcileWallpaperAnchorsInBox === 'function') {
+            wpModFill.reconcileWallpaperAnchorsInBox(layerIdx, minC, maxC, minR, maxR);
+        }
         invalidateLayerChunks(layerIdx);
     }
 
@@ -1097,27 +1588,200 @@
         }
     }
 
+    /** Synchronizes active Floor / Surface Variation Swatch details inside `#hud-surface-panel` */
+    function syncSurfaceHudPanel(surfaceMat, toolName) {
+        if (typeof document === 'undefined' || !surfaceMat) return;
+        const nameEl = document.getElementById('hud-surface-swatch-name');
+        const countEl = document.getElementById('hud-surface-var-count');
+        const radiusGroup = document.getElementById('hud-surface-radius-group');
+        const varCount = Array.isArray(surfaceMat.variations) && surfaceMat.variations.length > 0
+            ? surfaceMat.variations.length
+            : 1;
+
+        if (nameEl) nameEl.textContent = surfaceMat.name || 'Floor Swatch';
+        if (countEl) countEl.textContent = `${varCount} ${varCount === 1 ? 'Tile' : 'Vars'}`;
+        if (radiusGroup) {
+            if (toolName === 'paint') radiusGroup.classList.remove('hidden');
+            else radiusGroup.classList.add('hidden');
+        }
+
+        const activeR = Math.max(1, Math.min(3, state.surfaceBrushRadius || 1));
+        [1, 2, 3].forEach(r => {
+            const btn = document.getElementById(`btn-surface-radius-${r}`);
+            if (btn) {
+                btn.className = (r === activeR)
+                    ? 'px-2 py-0.5 rounded bg-amber-600 text-white font-bold text-[11px] transition-colors shadow'
+                    : 'px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition-colors';
+            }
+        });
+    }
+
     /** Updates visibility of Viewport Contextual HUD panels based on active tool */
-    function updateContextualHUD(toolName) {
+    /**
+     * Synchronizes all Object Snap to Grid HUD & Sidebar controls with `state.objectSnapToGrid`,
+     * `state.objectSnapStepMode`, and momentary `state.isShiftPressed` status.
+     */
+    function syncObjectSnapHudUI() {
+        if (typeof document === 'undefined') return;
+        const isOn = Boolean(state.objectSnapToGrid);
+        const isShift = Boolean(state.isShiftPressed);
+        const stepMode = state.objectSnapStepMode === 'half' ? 'half' : 'full';
+        const stepPx = resolveObjectSnapStep();
+
+        const hudBtn = document.getElementById('btn-hud-object-snap');
+        const hudLabel = document.getElementById('label-hud-object-snap');
+        if (hudBtn) {
+            hudBtn.setAttribute('aria-pressed', isOn ? 'true' : 'false');
+            if (isOn) {
+                hudBtn.className = 'px-2.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 border border-emerald-400 text-white text-[11px] font-bold transition-colors flex items-center gap-1 shadow';
+            } else if (isShift) {
+                hudBtn.className = 'px-2.5 py-0.5 rounded bg-emerald-950/90 border border-emerald-500/80 text-emerald-300 text-[11px] font-semibold transition-colors flex items-center gap-1';
+            } else {
+                hudBtn.className = 'px-2.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 text-[11px] font-semibold transition-colors flex items-center gap-1';
+            }
+        }
+        if (hudLabel) {
+            hudLabel.textContent = isOn ? 'Snap: On [G]' : (isShift ? 'Snap: Shift' : 'Snap: Off [G]');
+        }
+
+        const sidebarBtn = document.getElementById('btn-sidebar-object-snap');
+        const sidebarLabel = document.getElementById('label-sidebar-object-snap');
+        if (sidebarBtn) {
+            sidebarBtn.setAttribute('aria-pressed', isOn ? 'true' : 'false');
+            sidebarBtn.className = isOn
+                ? 'flex items-center justify-center gap-1 bg-emerald-600 hover:bg-emerald-500 border border-emerald-400 text-white font-bold py-1.5 rounded transition-colors col-span-2 shadow'
+                : 'flex items-center justify-center gap-1 bg-slate-800 hover:bg-slate-700 border border-emerald-500/40 text-slate-200 py-1.5 rounded transition-colors col-span-2';
+        }
+        if (sidebarLabel) {
+            sidebarLabel.textContent = isOn ? 'Snap: On [G]' : 'Snap [G]';
+        }
+
+        const btnFull = document.getElementById('btn-object-snap-full');
+        const btnHalf = document.getElementById('btn-object-snap-half');
+        const tileSize = Math.max(1, state.TILE_SIZE || 32);
+        const halfSize = Math.max(1, Math.round(tileSize / 2));
+        if (btnFull) {
+            btnFull.className = stepMode === 'full'
+                ? 'px-1.5 py-0.5 rounded bg-emerald-600 text-white font-bold text-[11px] transition-colors shadow'
+                : 'px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition-colors';
+            btnFull.title = `Snap to Full Tile Grid (1x = ${tileSize}px)`;
+        }
+        if (btnHalf) {
+            btnHalf.className = stepMode === 'half'
+                ? 'px-1.5 py-0.5 rounded bg-emerald-600 text-white font-bold text-[11px] transition-colors shadow'
+                : 'px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] transition-colors';
+            btnHalf.title = `Snap to Half-Tile Sub-Grid (½x = ${halfSize}px)`;
+        }
+
+        const hintBadge = document.getElementById('badge-object-snap-hint');
+        if (hintBadge) {
+            if (isOn) {
+                hintBadge.className = 'text-[10px] text-emerald-300 bg-emerald-950/70 border border-emerald-700/60 rounded px-1.5 py-0.5 hidden sm:inline-flex items-center gap-1 font-semibold';
+                hintBadge.textContent = `Grid Snap (${stepPx}px)`;
+            } else if (isShift) {
+                hintBadge.className = 'text-[10px] text-emerald-300 bg-emerald-950/70 border border-emerald-700/60 rounded px-1.5 py-0.5 hidden sm:inline-flex items-center gap-1 font-semibold';
+                hintBadge.textContent = `[Shift] Snapping (${stepPx}px)`;
+            } else {
+                hintBadge.className = 'text-[10px] text-slate-400 bg-slate-800/80 border border-slate-700/60 rounded px-1.5 py-0.5 hidden sm:inline-flex items-center gap-1 font-medium';
+                hintBadge.textContent = '[Shift] Hold to Snap';
+            }
+        }
+    }
+
+    /**
+     * Toggles persistent Object Snap to Grid (`state.objectSnapToGrid`) and refreshes HUD & viewport preview.
+     *
+     * @param {boolean} [explicitValue] - Optional explicit boolean state; toggles current value when omitted.
+     * @param {{ silent?: boolean }} [options] - Suppress toast notification when `silent: true`.
+     * @returns {boolean} New `state.objectSnapToGrid` boolean value.
+     */
+    function toggleObjectSnapToGrid(explicitValue, options = null) {
+        const nextVal = typeof explicitValue === 'boolean' ? explicitValue : !state.objectSnapToGrid;
+        state.objectSnapToGrid = nextVal;
+        syncObjectSnapHudUI();
+        updateContextualHUD(state.currentTool);
+        if (typeof activeDragReapplyFn === 'function') {
+            activeDragReapplyFn();
+        }
+        scheduleMapRedraw(true);
+        if (!(options && options.silent) && typeof showMessage === 'function') {
+            const stepPx = resolveObjectSnapStep();
+            showMessage(nextVal ? `Object Grid Snap enabled (${stepPx}px grid)` : 'Object Grid Snap disabled (Hold Shift to snap)', 'info');
+        }
+        return nextVal;
+    }
+
+    /**
+     * Sets Object Grid Snap step granularity (`'full'` = 1x TILE_SIZE, `'half'` = 0.5x TILE_SIZE).
+     *
+     * @param {'full'|'half'} mode - Target step mode.
+     * @param {{ silent?: boolean }} [options] - Suppress toast notification when `silent: true`.
+     */
+    function setObjectSnapStepMode(mode, options = null) {
+        state.objectSnapStepMode = (mode === 'half') ? 'half' : 'full';
+        syncObjectSnapHudUI();
+        if (typeof activeDragReapplyFn === 'function') {
+            activeDragReapplyFn();
+        }
+        scheduleMapRedraw(true);
+        if (!(options && options.silent) && typeof showMessage === 'function') {
+            const stepPx = resolveObjectSnapStep();
+            showMessage(`Object snap grid set to ${state.objectSnapStepMode === 'half' ? '½x Half-Tile' : '1x Full-Tile'} (${stepPx}px)`, 'info');
+        }
+    }
+
+    /**
+     * Invoked when `Shift` modifier key state changes so live placement previews and active object drags
+     * immediately snap or unsnap without requiring extra mouse movement.
+     */
+    function onSnapModifierChanged() {
+        syncObjectSnapHudUI();
+        if (typeof activeDragReapplyFn === 'function') {
+            activeDragReapplyFn();
+        }
+        scheduleMapRedraw(true);
+    }
+
+    let activeDragReapplyFn = null;
+
+    function updateContextualHUD(toolName = state.currentTool) {
         if (typeof document === 'undefined') return;
         const hud = document.getElementById('contextual-viewport-hud');
         if (!hud) return;
 
         const stampPanel = document.getElementById('hud-stamp-panel');
+        const stampCtrlHint = document.getElementById('hud-stamp-ctrl-hint');
+        const surfacePanel = document.getElementById('hud-surface-panel');
         const autotilePanel = document.getElementById('hud-autotile-panel');
         const animPanel = document.getElementById('hud-anim-panel');
         const terrainPanel = document.getElementById('hud-terrain-panel');
         const cliffPanel = document.getElementById('hud-cliff-panel');
+        const wallpaperPanel = document.getElementById('hud-wallpaper-panel');
         const passabilityPanel = document.getElementById('hud-passability-panel');
         const regionPanel = document.getElementById('hud-region-panel');
+        const walkDummyPanel = document.getElementById('hud-walk-dummy-panel');
+        const objectSnapPanel = document.getElementById('hud-object-snap-panel');
 
-        [stampPanel, autotilePanel, animPanel, terrainPanel, cliffPanel, passabilityPanel, regionPanel].forEach(p => {
+        [stampPanel, surfacePanel, autotilePanel, animPanel, terrainPanel, cliffPanel, wallpaperPanel, passabilityPanel, regionPanel, walkDummyPanel, objectSnapPanel].forEach(p => {
             if (p) p.classList.add('hidden');
         });
+        if (stampCtrlHint && stampCtrlHint.style) {
+            stampCtrlHint.style.display = (toolName === 'objectPlace') ? 'none' : '';
+        }
+
+        const isObjectOrShapeTool = (toolName === 'objectPlace' || toolName === 'objectSelect' || (typeof toolName === 'string' && toolName.startsWith('shape')));
 
         let hasVisiblePanel = false;
         if (toolName === 'paint' || toolName === 'line' || toolName === 'rect' || toolName === 'bucket') {
-            if (stampPanel) { stampPanel.classList.remove('hidden'); hasVisiblePanel = true; }
+            const activeSurf = resolveActiveSurfaceMaterial();
+            if (activeSurf && surfacePanel) {
+                surfacePanel.classList.remove('hidden');
+                syncSurfaceHudPanel(activeSurf, toolName);
+                hasVisiblePanel = true;
+            } else if (stampPanel) {
+                stampPanel.classList.remove('hidden');
+                hasVisiblePanel = true;
+            }
         } else if (toolName === 'autotile') {
             if (autotilePanel) { autotilePanel.classList.remove('hidden'); hasVisiblePanel = true; }
             if (stampPanel) { stampPanel.classList.remove('hidden'); hasVisiblePanel = true; }
@@ -1135,6 +1799,14 @@
                 terrainPanel.classList.remove('hidden');
                 hasVisiblePanel = true;
             }
+        } else if (toolName === 'wallpaper') {
+            if (wallpaperPanel) {
+                wallpaperPanel.classList.remove('hidden');
+                if (root.TileWeaver.wallpaperBrushHud && typeof root.TileWeaver.wallpaperBrushHud.syncWallpaperBrushHudUI === 'function') {
+                    root.TileWeaver.wallpaperBrushHud.syncWallpaperBrushHudUI();
+                }
+                hasVisiblePanel = true;
+            }
         } else if (toolName === 'terrain' || toolName === 'terrainBucket') {
             if (terrainPanel) { terrainPanel.classList.remove('hidden'); hasVisiblePanel = true; }
         } else if (toolName === 'passability') {
@@ -1148,8 +1820,27 @@
                 stampPanel.classList.remove('hidden');
                 hasVisiblePanel = true;
             }
-        } else if (toolName === 'objectPlace') {
-            if (stampPanel) { stampPanel.classList.remove('hidden'); hasVisiblePanel = true; }
+        } else if (isObjectOrShapeTool) {
+            const isArmedForHud = root.TileWeaver.objectInteraction && typeof root.TileWeaver.objectInteraction.isObjectStampArmed === 'function'
+                ? root.TileWeaver.objectInteraction.isObjectStampArmed(state)
+                : true;
+            if (toolName === 'objectPlace' && isArmedForHud && stampPanel) {
+                stampPanel.classList.remove('hidden');
+                hasVisiblePanel = true;
+            }
+            if (objectSnapPanel) {
+                objectSnapPanel.classList.remove('hidden');
+                syncObjectSnapHudUI();
+                hasVisiblePanel = true;
+            }
+        } else if (toolName === 'walkDummy') {
+            if (walkDummyPanel) {
+                walkDummyPanel.classList.remove('hidden');
+                if (root.TileWeaver.walkDummyPreview && typeof root.TileWeaver.walkDummyPreview.syncWalkDummyHudUI === 'function') {
+                    root.TileWeaver.walkDummyPreview.syncWalkDummyHudUI();
+                }
+                hasVisiblePanel = true;
+            }
         }
 
         if (hasVisiblePanel) {
@@ -1296,6 +1987,26 @@
             });
         }
 
+        // Wire Object Grid Snap HUD & Sidebar controls if present
+        ['btn-hud-object-snap', 'btn-sidebar-object-snap'].forEach(btnId => {
+            const snapBtn = document.getElementById(btnId);
+            if (snapBtn && !snapBtn._twWired) {
+                snapBtn._twWired = true;
+                snapBtn.addEventListener('click', () => toggleObjectSnapToGrid());
+            }
+        });
+        const snapFullBtn = document.getElementById('btn-object-snap-full');
+        if (snapFullBtn && !snapFullBtn._twWired) {
+            snapFullBtn._twWired = true;
+            snapFullBtn.addEventListener('click', () => setObjectSnapStepMode('full'));
+        }
+        const snapHalfBtn = document.getElementById('btn-object-snap-half');
+        if (snapHalfBtn && !snapHalfBtn._twWired) {
+            snapHalfBtn._twWired = true;
+            snapHalfBtn.addEventListener('click', () => setObjectSnapStepMode('half'));
+        }
+        syncObjectSnapHudUI();
+
         // Guard against duplicate listener attachment on bootstrapApp({ force: true })
         if (mapCanvas.dataset && mapCanvas.dataset.twViewportWired === '1') {
             return;
@@ -1343,18 +2054,25 @@
             return null;
         }
 
-        // Helper: Hit-test objects on active or visible object layers
-        function findObjectAtPixel(pixelX, pixelY) {
+        // Helper: Hit-test objects on active or visible object layers (Y-sort-consistent + WeakMap 1-bit alpha click-through)
+        function findObjectAtPixel(pixelX, pixelY, options = null) {
+            if (root.TileWeaver.objectInteraction && typeof root.TileWeaver.objectInteraction.findTopObjectAtPixel === 'function') {
+                return root.TileWeaver.objectInteraction.findTopObjectAtPixel(state, pixelX, pixelY, options);
+            }
+            const activeLayerOnly = Boolean(options && options.activeLayerOnly);
+            const excludeLocked = Boolean(options && options.excludeLocked);
             const layersToSearch = [];
             const activeLayer = state.mapLayers[state.activeLayerIndex];
-            if (activeLayer && activeLayer.type === 'objectgroup' && activeLayer.visible !== false) {
+            if (activeLayer && activeLayer.type === 'objectgroup' && activeLayer.visible !== false && !(excludeLocked && activeLayer.locked)) {
                 layersToSearch.push(activeLayer);
             }
-            state.mapLayers.forEach(l => {
-                if (l.type === 'objectgroup' && l !== activeLayer && l.visible !== false) {
-                    layersToSearch.push(l);
-                }
-            });
+            if (!activeLayerOnly) {
+                state.mapLayers.forEach(l => {
+                    if (l.type === 'objectgroup' && l !== activeLayer && l.visible !== false && !(excludeLocked && l.locked)) {
+                        layersToSearch.push(l);
+                    }
+                });
+            }
 
             for (let li = 0; li < layersToSearch.length; li++) {
                 const layer = layersToSearch[li];
@@ -1385,68 +2103,108 @@
 
         function applyObjectDragStep(e) {
             if (!state.objectDragState) return;
-            const coords = (root.TileWeaver.rendering.getCanvasPixelCoordinates)
+            const coords = (e && root.TileWeaver.rendering.getCanvasPixelCoordinates)
                 ? root.TileWeaver.rendering.getCanvasPixelCoordinates(mapCanvas, e)
-                : getGridCoordinates(mapCanvas, e);
-            const pixelX = coords.x !== undefined ? coords.x : (coords.col * state.TILE_SIZE);
-            const pixelY = coords.y !== undefined ? coords.y : (coords.row * state.TILE_SIZE);
+                : (e ? getGridCoordinates(mapCanvas, e) : { x: state.hoverPixelX, y: state.hoverPixelY });
+            const pixelX = coords.x !== undefined ? coords.x : ((coords.col || 0) * state.TILE_SIZE);
+            const pixelY = coords.y !== undefined ? coords.y : ((coords.row || 0) * state.TILE_SIZE);
             const ds = state.objectDragState;
             const dx = pixelX - ds.startX;
             const dy = pixelY - ds.startY;
-            const isSnap = state.isShiftPressed;
+            const isSnap = isObjectSnapActive(Boolean(e && e.shiftKey));
+            const snapStep = resolveObjectSnapStep();
 
             if (ds.mode === 'translate') {
-                let newX = ds.origX + dx;
-                let newY = ds.origY + dy;
+                const rawX = ds.origX + dx;
+                const rawY = ds.origY + dy;
+                let newX;
+                let newY;
                 if (isSnap) {
-                    newX = Math.round(newX / state.TILE_SIZE) * state.TILE_SIZE;
-                    newY = Math.round(newY / state.TILE_SIZE) * state.TILE_SIZE;
+                    const meta = resolveObjectAlignmentMeta(ds.obj);
+                    const snapped = snapObjectCoords(
+                        rawX,
+                        rawY,
+                        ds.obj.width || state.TILE_SIZE,
+                        ds.obj.height || state.TILE_SIZE,
+                        meta.effectiveAlign,
+                        {
+                            mode: 'translate',
+                            step: snapStep,
+                            anchorOffsetX: meta.anchorOffX,
+                            anchorOffsetY: meta.anchorOffY,
+                            isPoint: meta.isPoint,
+                            isVectorShape: meta.isVectorShape
+                        }
+                    );
+                    newX = snapped.x;
+                    newY = snapped.y;
                 } else {
-                    newX = Math.round(newX);
-                    newY = Math.round(newY);
+                    newX = Math.round(rawX);
+                    newY = Math.round(rawY);
                 }
                 ds.obj.x = newX;
                 ds.obj.y = newY;
+                state.highGrassRevision = (state.highGrassRevision || 0) + 1;
             } else if (ds.mode === 'resize') {
-                const handle = ds.handle;
-                let newX = ds.origX;
-                let newY = ds.origY;
-                let newW = ds.origW;
-                let newH = ds.origH;
+                const handle = ds.handle || 'br';
+                const meta = resolveObjectAlignmentMeta(ds.obj);
+                const ob = ds.origBounds || getObjectVisualBounds({
+                    ...ds.obj,
+                    x: ds.origX,
+                    y: ds.origY,
+                    width: ds.origW,
+                    height: ds.origH
+                });
+                const minSize = isSnap ? snapStep : 8;
+                let left = ob.x;
+                let right = ob.x + ob.w;
+                let top = ob.y;
+                let bottom = ob.y + ob.h;
 
-                if (handle.includes('r')) newW = Math.max(8, ds.origW + dx);
+                if (handle.includes('r')) {
+                    let candR = (ds.isNewShape && isSnap)
+                        ? ((Math.floor(pixelX / snapStep) + 1) * snapStep)
+                        : (ob.x + ob.w + dx);
+                    if (isSnap && !ds.isNewShape) candR = Math.round(candR / snapStep) * snapStep;
+                    right = Math.max(left + minSize, Math.round(candR));
+                }
                 if (handle.includes('l')) {
-                    const potentialW = ds.origW - dx;
-                    if (potentialW >= 8) {
-                        newX = ds.origX + dx;
-                        newW = potentialW;
-                    }
+                    let candL = ob.x + dx;
+                    if (isSnap) candL = Math.round(candL / snapStep) * snapStep;
+                    left = Math.min(right - minSize, Math.round(candL));
                 }
-                if (handle.includes('b')) newH = Math.max(8, ds.origH + dy);
+                if (handle.includes('b')) {
+                    let candB = (ds.isNewShape && isSnap)
+                        ? ((Math.floor(pixelY / snapStep) + 1) * snapStep)
+                        : (ob.y + ob.h + dy);
+                    if (isSnap && !ds.isNewShape) candB = Math.round(candB / snapStep) * snapStep;
+                    bottom = Math.max(top + minSize, Math.round(candB));
+                }
                 if (handle.includes('t')) {
-                    const potentialH = ds.origH - dy;
-                    if (potentialH >= 8) {
-                        newY = ds.origY + dy;
-                        newH = potentialH;
-                    }
+                    let candT = ob.y + dy;
+                    if (isSnap) candT = Math.round(candT / snapStep) * snapStep;
+                    top = Math.min(bottom - minSize, Math.round(candT));
                 }
 
-                if (isSnap) {
-                    newX = Math.round(newX / state.TILE_SIZE) * state.TILE_SIZE;
-                    newY = Math.round(newY / state.TILE_SIZE) * state.TILE_SIZE;
-                    newW = Math.max(state.TILE_SIZE, Math.round(newW / state.TILE_SIZE) * state.TILE_SIZE);
-                    newH = Math.max(state.TILE_SIZE, Math.round(newH / state.TILE_SIZE) * state.TILE_SIZE);
-                } else {
-                    newX = Math.round(newX);
-                    newY = Math.round(newY);
-                    newW = Math.round(newW);
-                    newH = Math.round(newH);
+                const newW = Math.max(minSize, Math.round(right - left));
+                const newH = Math.max(minSize, Math.round(bottom - top));
+                let newX = left;
+                let newY = top;
+
+                if (meta.isGid) {
+                    const computeAlignedOrigin = root.TileWeaver.rendering && root.TileWeaver.rendering.computeAlignedOrigin;
+                    const off = (typeof computeAlignedOrigin === 'function')
+                        ? computeAlignedOrigin(0, 0, newW, newH, meta.effectiveAlign)
+                        : { x: 0, y: -newH };
+                    newX = Math.round(left - off.x - meta.anchorOffX);
+                    newY = Math.round(top - off.y - meta.anchorOffY);
                 }
 
                 ds.obj.x = newX;
                 ds.obj.y = newY;
                 ds.obj.width = newW;
                 ds.obj.height = newH;
+                state.highGrassRevision = (state.highGrassRevision || 0) + 1;
             }
         }
 
@@ -1466,6 +2224,19 @@
             if (startPanning(e)) return;
 
             if (e.button === 2) {
+                // WHY (RT-08): Right-clicking while an unplaced object stamp ghost is armed acts as an instant
+                // cancel/disarm escape hatch (Tiled/Figma convention) rather than eyedropper-picking another prop.
+                const objEngRight = root.TileWeaver.objectInteraction;
+                if (objEngRight && objEngRight.isObjectStampArmed(state)) {
+                    if (root.TileWeaver.tilesetManager && typeof root.TileWeaver.tilesetManager.disarmCollectionSelection === 'function') {
+                        root.TileWeaver.tilesetManager.disarmCollectionSelection({ skipRedraw: true });
+                    }
+                    if (root.TileWeaver.tools && typeof root.TileWeaver.tools.selectTool === 'function') {
+                        root.TileWeaver.tools.selectTool('objectSelect');
+                    }
+                    scheduleMapRedraw(true);
+                    return;
+                }
                 const { col, row } = getGridCoordinates(mapCanvas, e);
                 pickTile(col, row);
                 return;
@@ -1488,14 +2259,37 @@
                 return;
             }
 
-            // Object Layer & Object Tool Interactions
-            if ((activeLayer && activeLayer.type === 'objectgroup') || state.currentTool.startsWith('object') || state.currentTool.startsWith('shape')) {
+            // Interactive Walk-Dummy Preview tool never mutates map authoring state or pushes history
+            if (state.currentTool === 'walkDummy') {
+                if (root.TileWeaver.walkDummyPreview && typeof root.TileWeaver.walkDummyPreview.handlePointerDown === 'function') {
+                    root.TileWeaver.walkDummyPreview.handlePointerDown(pixelX, pixelY, e);
+                }
+                state.isDrawing = false;
+                scheduleMapRedraw(true);
+                return;
+            }
+
+            // Object Layer & Object Tool Interactions (exempt `wallpaper` so cross-layer snapping works even while an Object Layer is selected!)
+            if (state.currentTool !== 'wallpaper' && ((activeLayer && activeLayer.type === 'objectgroup') || state.currentTool.startsWith('object') || state.currentTool.startsWith('shape'))) {
                 const hist = getHistoryApi();
-                if (state.selectedObjectId) {
+                const objEng = root.TileWeaver.objectInteraction;
+                const isStampArmed = objEng && typeof objEng.isObjectStampArmed === 'function'
+                    ? objEng.isObjectStampArmed(state)
+                    : false;
+
+                // WHY (RT-08 / RT-10): Skip resize-handle hit-testing while an unplaced stamp ghost is armed OR while holding `Alt` (quick-clone gesture) so adjacent multi-stamping and Alt+Drag cloning never grab a corner handle.
+                if (state.selectedObjectId && !isStampArmed && !e.altKey) {
                     const selRef = root.TileWeaver.objectInspector ? root.TileWeaver.objectInspector.getSelectedObjectRef() : null;
                     if (selRef && selRef.obj && (!selRef.layer || !selRef.layer.locked)) {
                         const hitHandle = findResizeHandleAt(selRef.obj, pixelX, pixelY);
                         if (hitHandle) {
+                            if (root.TileWeaver.tilesetManager && typeof root.TileWeaver.tilesetManager.disarmCollectionSelection === 'function') {
+                                root.TileWeaver.tilesetManager.disarmCollectionSelection({ skipInspector: true, skipRedraw: true });
+                            }
+                            if (state.currentTool === 'objectPlace' && root.TileWeaver.tools && typeof root.TileWeaver.tools.selectTool === 'function') {
+                                root.TileWeaver.tools.selectTool('objectSelect');
+                            }
+                            const origBounds = getObjectVisualBounds(selRef.obj);
                             state.objectDragState = {
                                 mode: 'resize',
                                 handle: hitHandle.id,
@@ -1506,6 +2300,7 @@
                                 origY: selRef.obj.y,
                                 origW: selRef.obj.width || state.TILE_SIZE,
                                 origH: selRef.obj.height || state.TILE_SIZE,
+                                origBounds,
                                 preDragSnapshot: typeof hist.captureStateSnapshot === 'function' ? hist.captureStateSnapshot() : null
                             };
                             return;
@@ -1513,12 +2308,57 @@
                     }
                 }
 
-                const hitObjRef = findObjectAtPixel(pixelX, pixelY);
+                // WHY (RT-04): While an `objectPlace` stamp is armed, scope hit-testing strictly to the active unlocked Object Layer
+                // so placing items inside a background building (`alpha_map.json`) never hijacks the background layer!
+                // Holding `Ctrl` / `Cmd` while armed bypasses hit-testing to force-stamp onto an overlapping same-layer floor rug/table.
+                const forceStampOver = isStampArmed && Boolean(e.ctrlKey || e.metaKey);
+                const hitObjRef = forceStampOver
+                    ? null
+                    : findObjectAtPixel(pixelX, pixelY, isStampArmed ? { activeLayerOnly: true, excludeLocked: true } : null);
+
                 if (hitObjRef) {
-                    state.selectedObjectId = hitObjRef.obj.id;
-                    state.inspectorTargetMode = 'object';
+                    if (root.TileWeaver.tilesetManager && typeof root.TileWeaver.tilesetManager.disarmCollectionSelection === 'function') {
+                        root.TileWeaver.tilesetManager.disarmCollectionSelection({ skipInspector: true, skipRedraw: true });
+                    }
                     const hitLayerIdx = state.mapLayers.findIndex(l => l === hitObjRef.layer);
                     if (hitLayerIdx >= 0) state.activeLayerIndex = hitLayerIdx;
+
+                    // Transition out of `objectPlace` into `objectSelect` so the ghost disappears immediately and stays disarmed on release
+                    if (state.currentTool === 'objectPlace' && root.TileWeaver.tools && typeof root.TileWeaver.tools.selectTool === 'function') {
+                        root.TileWeaver.tools.selectTool('objectSelect');
+                    }
+
+                    let targetDragObj = hitObjRef.obj;
+                    let isAltClone = false;
+                    const preDragSnapshot = (!hitObjRef.layer.locked && typeof hist.captureStateSnapshot === 'function')
+                        ? hist.captureStateSnapshot()
+                        : null;
+
+                    // WHY (RT-10): `Alt + Drag` in `objectSelect` quick-clones the clicked object in one 1-step-undoable drag gesture!
+                    if (!isStampArmed && state.currentTool === 'objectSelect' && Boolean(e.altKey) && !hitObjRef.layer.locked &&
+                        root.TileWeaver.objectInspector &&
+                        typeof root.TileWeaver.objectInspector.deepClonePropertyObject === 'function' &&
+                        typeof root.TileWeaver.objectInspector.getNextObjectId === 'function') {
+                        const nextId = root.TileWeaver.objectInspector.getNextObjectId();
+                        const clonedObj = Object.assign(
+                            {},
+                            root.TileWeaver.objectInspector.deepClonePropertyObject(hitObjRef.obj),
+                            {
+                                id: nextId,
+                                name: hitObjRef.obj.name ? `${hitObjRef.obj.name} (Copy)` : `Object #${nextId}`
+                            }
+                        );
+                        if (typeof root.TileWeaver.objectInspector.syncObjectProperties === 'function') {
+                            root.TileWeaver.objectInspector.syncObjectProperties(clonedObj);
+                        }
+                        hitObjRef.layer.objects.push(clonedObj);
+                        targetDragObj = clonedObj;
+                        isAltClone = true;
+                        state.highGrassRevision = (state.highGrassRevision || 0) + 1;
+                    }
+
+                    state.selectedObjectId = targetDragObj.id;
+                    state.inspectorTargetMode = 'object';
 
                     if (root.TileWeaver.layerManager && root.TileWeaver.layerManager.renderLayersList) {
                         root.TileWeaver.layerManager.renderLayersList();
@@ -1535,12 +2375,13 @@
                     if (!hitObjRef.layer.locked) {
                         state.objectDragState = {
                             mode: 'translate',
-                            obj: hitObjRef.obj,
+                            obj: targetDragObj,
                             startX: pixelX,
                             startY: pixelY,
-                            origX: hitObjRef.obj.x,
-                            origY: hitObjRef.obj.y,
-                            preDragSnapshot: typeof hist.captureStateSnapshot === 'function' ? hist.captureStateSnapshot() : null
+                            origX: targetDragObj.x,
+                            origY: targetDragObj.y,
+                            isAltClone,
+                            preDragSnapshot
                         };
                     }
 
@@ -1561,10 +2402,20 @@
                         const inheritedCustom = {};
                         let imgObj = null;
 
-                        const metaKeys = new Set(['imageId', 'name', 'anchor', '__imageData', 'filename', 'imagePath']);
+                        const metaKeys = new Set(['imageId', 'name', 'anchor', '__imageData', 'filename', 'imagePath', 'type', 'class', 'isBush', 'bushDepthPx', 'custom']);
+                        const tileKnownKeys = new Set(['name', 'terrainType', 'passable', 'speedMult', 'isLadder', 'isDamage', 'isBush', 'bushDepthPx', '_bushExplicitlySet', 'custom']);
 
                         if (ts.isCollection && ts.images && ts.images.length > 0) {
-                            imgObj = ts.images.find(img => img.id === ts.activeImageId) || ts.images[0];
+                            // INVARIANT (RT-01 / RT-07): Require an explicitly armed collection card (never fall back to `ts.images[0]`)!
+                            imgObj = objEng && typeof objEng.resolveArmedCollectionImage === 'function'
+                                ? objEng.resolveArmedCollectionImage(ts)
+                                : ((ts.activeImageId !== null && ts.activeImageId !== undefined && ts.activeImageId !== '')
+                                    ? (ts.images.find(img => img && (img.id === ts.activeImageId || String(img.id) === String(ts.activeImageId))) || null)
+                                    : null);
+                            if (!imgObj) {
+                                showMessage('Choose an object from the Collection Dock to place it on the map.', 'info');
+                                return;
+                            }
                             if (imgObj) {
                                 tileW = imgObj.width || state.TILE_SIZE;
                                 tileH = imgObj.height || state.TILE_SIZE;
@@ -1575,14 +2426,22 @@
                                 const sourceProps = imgObj.tileProperties || (ts.tileProperties ? ts.tileProperties[imgObj.id] : null) || {};
                                 if (sourceProps.custom && typeof sourceProps.custom === 'object') {
                                     Object.entries(sourceProps.custom).forEach(([k, v]) => {
-                                        if (!metaKeys.has(k)) inheritedCustom[k] = v;
+                                        if (!metaKeys.has(k) && v !== undefined && !(k === 'aiMaterial' && !v)) {
+                                            inheritedCustom[k] = v;
+                                        }
                                     });
                                 }
                                 Object.entries(sourceProps).forEach(([k, v]) => {
-                                    if (k !== 'custom' && !metaKeys.has(k) && typeof v !== 'object') {
+                                    if (!metaKeys.has(k) && v !== undefined && typeof v !== 'object' && inheritedCustom[k] === undefined && !(k === 'aiMaterial' && !v)) {
                                         inheritedCustom[k] = v;
                                     }
                                 });
+                                // Sparse inheritance (`RT-08`): propagate `isBush` & `bushDepthPx` onto Placed Objects ONLY when enabled!
+                                if (imgObj.isBush === true || sourceProps.isBush === true || (sourceProps.custom && sourceProps.custom.isBush === true)) {
+                                    inheritedCustom.isBush = true;
+                                    inheritedCustom.bushDepthPx = Number(imgObj.bushDepthPx || sourceProps.bushDepthPx || (sourceProps.custom && sourceProps.custom.bushDepthPx)) ||
+                                        Math.max(1, Math.min(63, Math.round((tileH || 32) * 0.375)));
+                                }
                                 objType = sourceProps.type || sourceProps.class || (sourceProps.terrainType && sourceProps.terrainType !== 'Meadow' && sourceProps.terrainType !== 'Props' ? sourceProps.terrainType : '');
                             }
                         } else {
@@ -1594,7 +2453,22 @@
                             const sourceProps = (ts.tileProperties ? (ts.tileProperties[rawKey] || ts.tileProperties[tileKey]) : null) || {};
 
                             if (sourceProps.custom && typeof sourceProps.custom === 'object') {
-                                Object.assign(inheritedCustom, sourceProps.custom);
+                                Object.entries(sourceProps.custom).forEach(([k, v]) => {
+                                    if (k !== 'isBush' && k !== 'bushDepthPx' && v !== undefined && !(k === 'aiMaterial' && !v)) {
+                                        inheritedCustom[k] = v;
+                                    }
+                                });
+                            }
+                            Object.entries(sourceProps).forEach(([k, v]) => {
+                                if (!tileKnownKeys.has(k) && v !== undefined && typeof v !== 'object' && inheritedCustom[k] === undefined && !(k === 'aiMaterial' && !v)) {
+                                    inheritedCustom[k] = v;
+                                }
+                            });
+                            // Sparse inheritance (`RT-08`): preserve `isBush` & `bushDepthPx` when stamping a High Grass Grid Tile as an Object!
+                            if (sourceProps.isBush === true || (sourceProps.custom && sourceProps.custom.isBush === true)) {
+                                inheritedCustom.isBush = true;
+                                inheritedCustom.bushDepthPx = Number(sourceProps.bushDepthPx || (sourceProps.custom && sourceProps.custom.bushDepthPx)) ||
+                                    Math.max(1, Math.min(63, Math.round((tileH || 32) * 0.375)));
                             }
                             objName = sourceProps.name || `${ts.name} Tile`;
                             objType = sourceProps.terrainType || '';
@@ -1607,14 +2481,37 @@
                             const tsCols = ts.columns || (ts.image ? Math.max(1, Math.floor((ts.image.width - 2 * (ts.margin || 0) + (ts.spacing || 0)) / ((ts.tilewidth || state.TILE_SIZE) + (ts.spacing || 0)))) : 1);
                             const localTileId = isColl ? (imgObj.tileId !== undefined ? imgObj.tileId : 0) : (stampRow * tsCols + stampCol);
 
+                            const isSnap = isObjectSnapActive(Boolean(e && e.shiftKey));
+                            const effectiveAlign = alignment || 'bottomleft';
+                            const placeCoords = isSnap
+                                ? snapObjectCoords(pixelX, pixelY, tileW, tileH, effectiveAlign, {
+                                    mode: 'place',
+                                    step: resolveObjectSnapStep(),
+                                    anchorOffsetX: (isColl && imgObj.anchorOffsetX) || 0,
+                                    anchorOffsetY: (isColl && imgObj.anchorOffsetY) || 0
+                                })
+                                : { x: pixelX, y: pixelY };
+
+                            // WHY (RT-12): Persist active HUD `state.stampTransform` (`flipH`, `flipV`, `rotation`) onto the placed object
+                            // using unsigned 32-bit `>>> 0` bitflags so the placed prop matches its live hover ghost 1:1!
+                            const encodedXform = objEng && typeof objEng.encodeObjectGidTransform === 'function'
+                                ? objEng.encodeObjectGidTransform(gidVal, state.stampTransform, 0)
+                                : {
+                                    gid: (((gidVal >>> 0) & 0x1FFFFFFF) |
+                                          ((state.stampTransform && state.stampTransform.flipH) ? 0x80000000 : 0) |
+                                          ((state.stampTransform && state.stampTransform.flipV) ? 0x40000000 : 0)) >>> 0,
+                                    rotation: (state.stampTransform && state.stampTransform.rotation) || 0
+                                };
+
                             root.TileWeaver.objectInspector.createObjectOnActiveLayer({
                                 name: objName,
                                 type: objType,
-                                x: pixelX,
-                                y: pixelY,
+                                x: placeCoords.x,
+                                y: placeCoords.y,
                                 width: tileW,
                                 height: tileH,
-                                gid: gidVal,
+                                gid: encodedXform.gid,
+                                rotation: encodedXform.rotation,
                                 alignment: alignment,
                                 tilesetId: ts.id,
                                 imageId: isColl ? imgObj.id : undefined,
@@ -1627,10 +2524,20 @@
                         }
                     }
                 } else if (state.currentTool === 'shapeRect' || state.currentTool === 'shapeEllipse' || state.currentTool === 'shapeText') {
+                    const isSnap = isObjectSnapActive(Boolean(e && e.shiftKey));
+                    const snapStep = resolveObjectSnapStep();
+                    const placeCoords = isSnap
+                        ? snapObjectCoords(pixelX, pixelY, state.TILE_SIZE, state.TILE_SIZE, 'topleft', {
+                            mode: 'place',
+                            step: snapStep,
+                            isVectorShape: true
+                        })
+                        : { x: pixelX, y: pixelY };
+
                     const newObj = root.TileWeaver.objectInspector.createObjectOnActiveLayer({
                         name: state.currentTool === 'shapeText' ? 'Text Label' : 'New Shape',
-                        x: pixelX,
-                        y: pixelY,
+                        x: placeCoords.x,
+                        y: placeCoords.y,
                         width: state.TILE_SIZE,
                         height: state.TILE_SIZE,
                         ellipse: state.currentTool === 'shapeEllipse' ? true : undefined,
@@ -1644,19 +2551,29 @@
                             obj: newObj,
                             startX: pixelX,
                             startY: pixelY,
-                            origX: pixelX,
-                            origY: pixelY,
+                            origX: newObj.x,
+                            origY: newObj.y,
                             origW: state.TILE_SIZE,
                             origH: state.TILE_SIZE,
+                            origBounds: { x: newObj.x, y: newObj.y, w: state.TILE_SIZE, h: state.TILE_SIZE },
                             isNewShape: true
                         };
                     }
                     return;
                 } else if (state.currentTool === 'shapePoint') {
+                    const isSnap = isObjectSnapActive(Boolean(e && e.shiftKey));
+                    const placeCoords = isSnap
+                        ? snapObjectCoords(pixelX, pixelY, 16, 16, 'center', {
+                            mode: 'place',
+                            step: resolveObjectSnapStep(),
+                            isPoint: true
+                        })
+                        : { x: pixelX, y: pixelY };
+
                     root.TileWeaver.objectInspector.createObjectOnActiveLayer({
                         name: 'WayPoint',
-                        x: pixelX,
-                        y: pixelY,
+                        x: placeCoords.x,
+                        y: placeCoords.y,
                         width: 16,
                         height: 16,
                         point: true
@@ -1672,13 +2589,31 @@
                 return;
             }
 
-            // Guard locked or hidden tile layers before beginning history stroke
-            if (!activeLayer || activeLayer.locked || activeLayer.visible === false) {
+            // Guard locked or hidden tile layers before beginning history stroke (Wallpaper supports cross-layer snapping)
+            if (state.currentTool !== 'wallpaper' && (!activeLayer || activeLayer.locked || activeLayer.visible === false)) {
                 showMessage('Active layer is locked or hidden.', 'warning');
                 return;
             }
 
             if (state.currentTool === 'bucket') {
+                const activeSurf = resolveActiveSurfaceMaterial();
+                if (activeSurf) {
+                    const surfTs = state.tilesets.find(t => t && t.id === activeSurf.tilesetId);
+                    if (!surfTs) {
+                        showMessage('Tileset for active Floor Swatch is missing.', 'warning');
+                        return;
+                    }
+                    state.surfaceStrokeSalt = ((state.surfaceStrokeSalt || 0) + 1) >>> 0;
+                    const mode = beginStrokeHistory('bucket');
+                    floodFill(state.activeLayerIndex, col, row, activeLayer.data[row][col], null, {
+                        surfaceMaterial: activeSurf,
+                        strokeSalt: state.surfaceStrokeSalt
+                    });
+                    commitStrokeHistory(mode);
+                    state.isDrawing = false;
+                    scheduleMapRedraw();
+                    return;
+                }
                 const ts = state.tilesets[state.activeTilesetIndex];
                 if (!ts) {
                     showMessage("No tileset loaded — upload a PNG or click 'Load Starter RPG Demo' first.", 'info');
@@ -1727,6 +2662,10 @@
             }
 
             state.isDrawing = true;
+            visitedSurfaceCells.clear();
+            if (['paint', 'line', 'rect'].includes(state.currentTool) && resolveActiveSurfaceMaterial()) {
+                state.surfaceStrokeSalt = ((state.surfaceStrokeSalt || 0) + 1) >>> 0;
+            }
             state.strokeAnchorCol = col;
             state.strokeAnchorRow = row;
             state.lastPaintedCol = col;
@@ -1749,6 +2688,16 @@
             if (state.currentTool === 'cliff') {
                 if (row >= 0 && row < state.mapHeight && col >= 0 && col < state.mapWidth) {
                     applyCliffSculptPoints([{ col, row }], true, Boolean(e.altKey));
+                    strokeTouchedTerrain = true;
+                    state.lastTerrainCol = col;
+                    state.lastTerrainRow = row;
+                    state.lastPaintedCol = col;
+                    state.lastPaintedRow = row;
+                }
+                scheduleMapRedraw();
+            } else if (state.currentTool === 'wallpaper') {
+                if (row >= 0 && row < state.mapHeight && col >= 0 && col < state.mapWidth) {
+                    applyWallpaperPoints([{ col, row }], true, Boolean(e.altKey), Boolean(e.shiftKey));
                     strokeTouchedTerrain = true;
                     state.lastTerrainCol = col;
                     state.lastTerrainRow = row;
@@ -1781,6 +2730,14 @@
         let isMouseMovePending = false;
         let lastMoveEvent = null;
 
+        activeDragReapplyFn = () => {
+            if (!state.objectDragState) return;
+            applyObjectDragStep(lastMoveEvent || null);
+            if (root.TileWeaver.tileProperties && root.TileWeaver.tileProperties.renderTilePropertiesForm) {
+                root.TileWeaver.tileProperties.renderTilePropertiesForm();
+            }
+        };
+
         root.addEventListener('mousemove', (e) => {
             if (state.isPanning) {
                 state.panX = e.clientX - state.panStartX;
@@ -1808,6 +2765,19 @@
                 isMouseMovePending = false;
                 const evt = lastMoveEvent || e;
                 if (!evt) return;
+
+                if (state.currentTool === 'walkDummy' && state.walkDummy && state.walkDummy.isDragging) {
+                    const dummyCoords = (root.TileWeaver.rendering.getCanvasPixelCoordinates)
+                        ? root.TileWeaver.rendering.getCanvasPixelCoordinates(mapCanvas, evt)
+                        : getGridCoordinates(mapCanvas, evt);
+                    const dPx = dummyCoords.x !== undefined ? dummyCoords.x : (dummyCoords.col * state.TILE_SIZE);
+                    const dPy = dummyCoords.y !== undefined ? dummyCoords.y : (dummyCoords.row * state.TILE_SIZE);
+                    if (root.TileWeaver.walkDummyPreview && typeof root.TileWeaver.walkDummyPreview.handlePointerMove === 'function') {
+                        root.TileWeaver.walkDummyPreview.handlePointerMove(dPx, dPy, evt);
+                    }
+                    scheduleMapRedraw(true);
+                    return;
+                }
 
                 if (state.objectDragState) {
                     applyObjectDragStep(evt);
@@ -1856,7 +2826,8 @@
                 }
 
                 const activeLayer = state.mapLayers[state.activeLayerIndex];
-                const isObjectContext = (activeLayer && activeLayer.type === 'objectgroup') || state.currentTool.startsWith('object') || state.currentTool.startsWith('shape');
+                const activeTs = state.tilesets && state.tilesets[state.activeTilesetIndex];
+                const isObjectContext = (activeLayer && activeLayer.type === 'objectgroup') || Boolean(activeTs && activeTs.isCollection) || state.currentTool.startsWith('object') || state.currentTool.startsWith('shape');
 
                 const pixelChanged = (pixelX !== state.hoverPixelX || pixelY !== state.hoverPixelY);
                 const cellChanged = (targetCol !== state.hoverCol || targetRow !== state.hoverRow);
@@ -1864,18 +2835,22 @@
                 state.hoverPixelX = pixelX;
                 state.hoverPixelY = pixelY;
 
-                if (state.selectedObjectId) {
+                const isArmedForHover = root.TileWeaver.objectInteraction && typeof root.TileWeaver.objectInteraction.isObjectStampArmed === 'function'
+                    ? root.TileWeaver.objectInteraction.isObjectStampArmed(state)
+                    : false;
+                if (state.selectedObjectId && !isArmedForHover) {
                     const selRef = root.TileWeaver.objectInspector ? root.TileWeaver.objectInspector.getSelectedObjectRef() : null;
                     if (selRef && selRef.obj) {
                         const hHit = findResizeHandleAt(selRef.obj, pixelX, pixelY);
                         state.hoveredResizeHandle = hHit ? hHit.id : null;
                         mapCanvas.style.cursor = hHit ? hHit.cursor : '';
                     }
-                } else if (mapCanvas.style.cursor) {
-                    mapCanvas.style.cursor = '';
+                } else {
+                    state.hoveredResizeHandle = null;
+                    if (mapCanvas.style.cursor) mapCanvas.style.cursor = '';
                 }
 
-                if (state.isDrawing && (state.currentTool === 'terrain' || state.currentTool === 'cliff')) {
+                if (state.isDrawing && (state.currentTool === 'terrain' || state.currentTool === 'cliff' || state.currentTool === 'wallpaper')) {
                     if (cellChanged || (state.lastPaintedCol !== targetCol || state.lastPaintedRow !== targetRow)) {
                         const fromC = (state.lastPaintedCol !== -1) ? state.lastPaintedCol : targetCol;
                         const fromR = (state.lastPaintedRow !== -1) ? state.lastPaintedRow : targetRow;
@@ -1883,6 +2858,8 @@
 
                         if (state.currentTool === 'cliff') {
                             applyCliffSculptPoints(points, false, Boolean(evt.altKey));
+                        } else if (state.currentTool === 'wallpaper') {
+                            applyWallpaperPoints(points, false, Boolean(evt.altKey), Boolean(evt.shiftKey));
                         } else {
                             const dragVal = (state.currentTerrainPaintValue !== undefined && state.currentTerrainPaintValue !== null)
                                 ? state.currentTerrainPaintValue
@@ -1905,7 +2882,7 @@
                     state.hoverCol = targetCol;
                     state.hoverRow = targetRow;
 
-                    if (state.isDrawing && state.currentTool !== 'line' && state.currentTool !== 'rect' && state.currentTool !== 'bucket' && state.currentTool !== 'terrain' && state.currentTool !== 'cliff' && state.currentTool !== 'terrainBucket') {
+                    if (state.isDrawing && state.currentTool !== 'line' && state.currentTool !== 'rect' && state.currentTool !== 'bucket' && state.currentTool !== 'terrain' && state.currentTool !== 'cliff' && state.currentTool !== 'wallpaper' && state.currentTool !== 'terrainBucket') {
                         const fromC = (state.lastPaintedCol !== -1) ? state.lastPaintedCol : targetCol;
                         const fromR = (state.lastPaintedRow !== -1) ? state.lastPaintedRow : targetRow;
                         const points = getLinePoints(fromC, fromR, targetCol, targetRow);
@@ -1931,12 +2908,20 @@
                 scheduleMapRedraw();
             }
 
+            if (state.walkDummy && state.walkDummy.isDragging) {
+                if (root.TileWeaver.walkDummyPreview && typeof root.TileWeaver.walkDummyPreview.handlePointerUp === 'function') {
+                    root.TileWeaver.walkDummyPreview.handlePointerUp(e);
+                }
+                scheduleMapRedraw();
+            }
+
             if (state.objectDragState) {
                 const ds = state.objectDragState;
                 applyObjectDragStep(e);
                 state.objectDragState = null;
 
                 const changed = ds.obj && (
+                    Boolean(ds.isAltClone) ||
                     ds.obj.x !== ds.origX ||
                     ds.obj.y !== ds.origY ||
                     (ds.origW !== undefined && ds.obj.width !== ds.origW) ||
@@ -1981,6 +2966,7 @@
 
                 commitStrokeHistory(activeStrokeHistoryMode);
                 activeStrokeHistoryMode = null;
+                visitedSurfaceCells.clear();
 
                 state.isDrawing = false;
                 state.strokeLockedElevationZ = -1;
@@ -2078,6 +3064,11 @@
         applyCliffSculptPoints,
         executeTerrainFloodFill,
         getObjectVisualBounds,
+        resolveObjectAlignmentMeta,
+        toggleObjectSnapToGrid,
+        setObjectSnapStepMode,
+        syncObjectSnapHudUI,
+        onSnapModifierChanged,
         syncRegionHudBadge,
         updateContextualHUD,
         setZoomLevel,

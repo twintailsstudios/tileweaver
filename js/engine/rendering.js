@@ -11,6 +11,14 @@
 
     const root = typeof window !== 'undefined' ? window : (typeof global !== 'undefined' ? global : (typeof globalThis !== 'undefined' ? globalThis : {}));
     root.TileWeaver = root.TileWeaver || {};
+    if (typeof require === 'function' && !root.TileWeaver.objectInteraction) {
+        try {
+            const path = require('path');
+            const fs = require('fs');
+            const p = path.join(__dirname, 'objectInteractionEngine.js');
+            if (fs.existsSync(p)) require(p);
+        } catch (_) {}
+    }
 
     const { state } = root.TileWeaver.stateModule;
     const constants = root.TileWeaver.constants || {};
@@ -48,31 +56,48 @@
     }
 
     /**
-     * Marks a specific 16x16 tile chunk (plus immediate neighbors and vertical cliff drop span) dirty.
+     * Marks a specific 16x16 tile chunk (plus immediate neighbors, vertical cliff drop span, and tall foliage clump bleed) dirty.
      */
     function markLayerChunkDirty(layerIdxOrObj, col, row, radiusTiles = 2, southExtraTiles = 3) {
         const layer = (typeof layerIdxOrObj === 'object' && layerIdxOrObj !== null)
             ? layerIdxOrObj
             : (state.mapLayers && state.mapLayers[layerIdxOrObj]);
         if (!layer) return;
-        const entry = layerChunkCache.get(layer);
-        if (!entry) return;
+
+        const fcs = root.TileWeaver.foliageClumpScatter;
+        const clumpRows = (fcs && typeof fcs.resolveMaxCanopyRowsAcrossState === 'function')
+            ? fcs.resolveMaxCanopyRowsAcrossState(state, state.TILE_SIZE || 32)
+            : 0;
+
+        // When tall scattered clumps exist, an upper-layer road/wall edit or passability edit at `(col, row)` can
+        // suppress/repel clumps on lower ground layers (`RT2-08`), and clumps rooted at `row` extend `clumpRows`
+        // tiles NORTHWARD into `Chunk(cy - 1)` (`RT2-02`)!
+        const targetLayers = (clumpRows > 0 && Array.isArray(state.mapLayers)) ? state.mapLayers : [layer];
 
         if (col === undefined || row === undefined) {
-            entry.chunks.forEach(ch => { ch.dirty = true; });
+            for (let li = 0; li < targetLayers.length; li++) {
+                const entry = targetLayers[li] ? layerChunkCache.get(targetLayers[li]) : null;
+                if (entry) entry.chunks.forEach(ch => { ch.dirty = true; });
+            }
             return;
         }
 
-        const southPad = Math.max(3, southExtraTiles || 3);
-        const minCx = Math.max(0, Math.floor((col - radiusTiles) / CHUNK_TILES));
-        const maxCx = Math.floor((col + radiusTiles) / CHUNK_TILES);
-        const minCy = Math.max(0, Math.floor((row - radiusTiles) / CHUNK_TILES));
+        const horizPad = clumpRows > 0 ? Math.max(radiusTiles, 3) : radiusTiles;
+        const northPad = clumpRows > 0 ? Math.max(radiusTiles, clumpRows + 1) : radiusTiles;
+        const southPad = Math.max(3, southExtraTiles || 3, clumpRows > 0 ? 2 : 0);
+        const minCx = Math.max(0, Math.floor((col - horizPad) / CHUNK_TILES));
+        const maxCx = Math.floor((col + horizPad) / CHUNK_TILES);
+        const minCy = Math.max(0, Math.floor((row - northPad) / CHUNK_TILES));
         const maxCy = Math.floor((row + radiusTiles + southPad) / CHUNK_TILES);
 
-        for (let cy = minCy; cy <= maxCy; cy++) {
-            for (let cx = minCx; cx <= maxCx; cx++) {
-                const ch = entry.chunks.get((cy << 16) | cx);
-                if (ch) ch.dirty = true;
+        for (let li = 0; li < targetLayers.length; li++) {
+            const entry = targetLayers[li] ? layerChunkCache.get(targetLayers[li]) : null;
+            if (!entry) continue;
+            for (let cy = minCy; cy <= maxCy; cy++) {
+                for (let cx = minCx; cx <= maxCx; cx++) {
+                    const ch = entry.chunks.get((cy << 16) | cx);
+                    if (ch) ch.dirty = true;
+                }
             }
         }
     }
@@ -240,6 +265,134 @@
     }
 
     /**
+     * Returns true when object grid snapping is active either via the persistent
+     * `state.objectSnapToGrid` HUD toggle or momentary `Shift` key hold.
+     *
+     * @param {boolean} [shiftOverride=false] - Optional raw `event.shiftKey` flag.
+     * @returns {boolean}
+     */
+    function isObjectSnapEnabled(shiftOverride = false) {
+        return Boolean(state.objectSnapToGrid || shiftOverride || state.isShiftPressed);
+    }
+
+    /**
+     * Resolves the active pixel step size for object grid snapping (`TILE_SIZE` for `'full'`,
+     * or `Math.max(1, Math.round(TILE_SIZE / 2))` for `'half'`).
+     *
+     * @returns {number}
+     */
+    function getObjectSnapStep() {
+        const tileSize = Math.max(1, state.TILE_SIZE || 32);
+        if (state.objectSnapStepMode === 'half') {
+            return Math.max(1, Math.round(tileSize / 2));
+        }
+        return tileSize;
+    }
+
+    /**
+     * Alignment-aware grid snapping for Collection of Images props, Tile Objects, and Vector Shapes.
+     * Ensures objects with `'bottom-center'` or `'center'` anchors snap cleanly into tile cells
+     * (odd tile spans anchor at cell centers `col * step + step/2`; even tile spans anchor on grid lines
+     * `col * step`) instead of straddling halfway across adjacent columns, while `'bottomleft'` / `'topleft'`
+     * objects align their bounding edges directly onto grid cell boundaries.
+     *
+     * @param {number} rawX - Cursor pixel X (`mode: 'place'`) or translated origin X (`mode: 'translate'`).
+     * @param {number} rawY - Cursor pixel Y (`mode: 'place'`) or translated origin Y (`mode: 'translate'`).
+     * @param {number} width - Visual width of the object in pixels.
+     * @param {number} height - Visual height of the object in pixels.
+     * @param {string} [rawAlign='bottomleft'] - Effective alignment string (`'bottom-center'`, `'bottomleft'`, `'topleft'`, etc.).
+     * @param {Object} [options=null] - `{ mode: 'place' | 'translate', step, anchorOffsetX, anchorOffsetY, isPoint, isVectorShape }`.
+     * @returns {{ x: number, y: number }} Snapped `{ x, y }` object origin in world pixels.
+     */
+    function snapObjectOriginToGrid(rawX, rawY, width, height, rawAlign, options = null) {
+        const opts = options || {};
+        const mode = opts.mode || 'translate';
+        const step = Math.max(1, Number(opts.step) || getObjectSnapStep());
+        const halfStep = Math.round(step / 2);
+        const isSubGrid = state.objectSnapStepMode === 'half' && !opts.forceCellParity;
+        const anchorOffX = Number(opts.anchorOffsetX) || 0;
+        const anchorOffY = Number(opts.anchorOffsetY) || 0;
+
+        if (opts.isPoint) {
+            return {
+                x: Math.round(rawX / step) * step,
+                y: Math.round(rawY / step) * step
+            };
+        }
+
+        const defaultAlign = opts.isVectorShape ? 'topleft' : 'bottomleft';
+        const clean = String(rawAlign || defaultAlign).toLowerCase().replace(/[-_\s]/g, '');
+
+        let hAlign = 'left';
+        if (clean === 'bottom' || clean === 'bottomcenter' || clean === 'center' || clean === 'middle' || clean === 'top' || clean === 'topcenter') {
+            hAlign = 'center';
+        } else if (clean === 'bottomright' || clean === 'right' || clean === 'centerright' || clean === 'middleright' || clean === 'topright') {
+            hAlign = 'right';
+        }
+
+        let vAlign = 'bottom';
+        if (clean === 'topleft' || clean === 'top' || clean === 'topcenter' || clean === 'topright') {
+            vAlign = 'top';
+        } else if (clean === 'left' || clean === 'centerleft' || clean === 'middleleft' || clean === 'center' || clean === 'middle' || clean === 'right' || clean === 'centerright' || clean === 'middleright') {
+            vAlign = 'center';
+        }
+
+        const objW = Math.max(1, Number(width) || (state.TILE_SIZE || 32));
+        const objH = Math.max(1, Number(height) || (state.TILE_SIZE || 32));
+
+        let snappedX;
+        if (hAlign === 'left') {
+            snappedX = (mode === 'place')
+                ? (Math.floor(rawX / step) * step - anchorOffX)
+                : (Math.round((rawX + anchorOffX) / step) * step - anchorOffX);
+        } else if (hAlign === 'right') {
+            snappedX = (mode === 'place')
+                ? ((Math.floor(rawX / step) + 1) * step - anchorOffX)
+                : (Math.round((rawX + anchorOffX) / step) * step - anchorOffX);
+        } else {
+            // Horizontally centered anchor ('bottom-center', 'center', 'top-center')
+            const spanCols = Math.max(1, Math.round(objW / step));
+            if (isSubGrid || (spanCols % 2 === 0)) {
+                snappedX = (mode === 'place')
+                    ? (Math.round(rawX / step) * step - anchorOffX)
+                    : (Math.round((rawX + anchorOffX) / step) * step - anchorOffX);
+            } else {
+                snappedX = (mode === 'place')
+                    ? (Math.floor(rawX / step) * step + halfStep - anchorOffX)
+                    : (Math.round(((rawX + anchorOffX) - halfStep) / step) * step + halfStep - anchorOffX);
+            }
+        }
+
+        let snappedY;
+        if (vAlign === 'top') {
+            snappedY = (mode === 'place')
+                ? (Math.floor(rawY / step) * step - anchorOffY)
+                : (Math.round((rawY + anchorOffY) / step) * step - anchorOffY);
+        } else if (vAlign === 'bottom') {
+            snappedY = (mode === 'place')
+                ? ((Math.floor(rawY / step) + 1) * step - anchorOffY)
+                : (Math.round((rawY + anchorOffY) / step) * step - anchorOffY);
+        } else {
+            // Vertically centered anchor ('center', 'center-left', 'center-right')
+            const spanRows = Math.max(1, Math.round(objH / step));
+            if (isSubGrid || (spanRows % 2 === 0)) {
+                snappedY = (mode === 'place')
+                    ? (Math.round(rawY / step) * step - anchorOffY)
+                    : (Math.round((rawY + anchorOffY) / step) * step - anchorOffY);
+            } else {
+                snappedY = (mode === 'place')
+                    ? (Math.floor(rawY / step) * step + halfStep - anchorOffY)
+                    : (Math.round(((rawY + anchorOffY) - halfStep) / step) * step + halfStep - anchorOffY);
+            }
+        }
+
+        return {
+            x: Math.round(snappedX),
+            y: Math.round(snappedY)
+        };
+    }
+
+    /**
      * Renders a tileset onto a palette canvas without reallocating GPU backing stores on unchanged dimensions.
      */
     function renderTilesetOnCanvas(canvas, ts, zoom = 1.0) {
@@ -347,21 +500,44 @@
      * `halfCrop: 'left' | 'right'` mixed drops, `subQuads` elevated ground junctions, and animated overlays)
      * using each overlay's own transform flags (`[P0-2.1]`).
      */
-    function drawCellOverlays(targetCtx, overlays, destX, destY, tileSize, defaultTs, tilesetMap, animTileMap, now) {
+    function drawCellOverlays(targetCtx, overlays, destX, destY, tileSize, defaultTs, tilesetMap, animTileMap, now, passFilter = 'all', hostTile = null, layerHostsGround = false, hostLayer = null, col = -1, row = -1) {
         if (!Array.isArray(overlays) || overlays.length === 0) return;
         const halfTile = Math.floor(tileSize / 2);
         const remTile = tileSize - halfTile;
+        const cliffTrans = root.TileWeaver.cliffTransitions;
+        const wallPortals = root.TileWeaver.wallPortals;
+        const compositor = root.TileWeaver.overlayCompositor;
+        const resolveOvTs = (tsId) => {
+            if (tsId) {
+                const hit = tilesetMap ? tilesetMap.get(tsId) : null;
+                if (hit) return hit;
+                if (cliffTrans && typeof cliffTrans.getCompanionTilesetById === 'function') {
+                    const comp = cliffTrans.getCompanionTilesetById(tsId);
+                    if (comp) return comp;
+                }
+                if (wallPortals && typeof wallPortals.getCompanionTilesetById === 'function') {
+                    const pComp = wallPortals.getCompanionTilesetById(tsId);
+                    if (pComp) return pComp;
+                }
+            }
+            return defaultTs;
+        };
 
         for (let oi = 0; oi < overlays.length; oi++) {
             const ov = overlays[oi];
             if (!ov) continue;
+            if (passFilter !== 'all' && compositor && typeof compositor.shouldRenderOverlayUnderBase === 'function') {
+                const isUnder = compositor.shouldRenderOverlayUnderBase(hostTile, ov, layerHostsGround, hostLayer, col, row);
+                if (passFilter === 'underBase' && !isUnder) continue;
+                if (passFilter === 'overBase' && isUnder) continue;
+            }
 
             // Elevated 3/4-material sub-quadrant junction painted on top of a plateau
             if (Array.isArray(ov.subQuads) && ov.subQuads.length === 4) {
                 for (let qi = 0; qi < 4; qi++) {
                     const q = ov.subQuads[qi];
                     if (!q) continue;
-                    const qTs = (q.tilesetId && tilesetMap ? tilesetMap.get(q.tilesetId) : null) || defaultTs;
+                    const qTs = resolveOvTs(q.tilesetId);
                     if (!qTs || !qTs.image) continue;
                     const qM = qTs.margin || 0;
                     const qS = qTs.spacing || 0;
@@ -391,7 +567,7 @@
 
             let ovTx = ov.tx || 0;
             let ovTy = ov.ty || 0;
-            let ovTs = (ov.tilesetId && tilesetMap ? tilesetMap.get(ov.tilesetId) : null) || defaultTs;
+            let ovTs = resolveOvTs(ov.tilesetId);
 
             if (ov.animTileId && animTileMap) {
                 const anim = animTileMap.get(ov.animTileId);
@@ -447,12 +623,15 @@
      * Renders a rectangular tile region `[c0..c1, r0..r1]` of a `tilelayer` onto `targetCtx`
      * with pixel origin `(originPxX, originPxY)`.
      */
-    function renderTileLayerRegion(targetCtx, layerIndex, layer, c0, r0, c1, r1, originPxX, originPxY, tilesetMap, defaultTileset, animTileMap, now) {
+    function renderTileLayerRegion(targetCtx, layerIndex, layer, c0, r0, c1, r1, originPxX, originPxY, tilesetMap, defaultTileset, animTileMap, now, skipScatteredClumps = false) {
         if (!layer || !layer.data) return;
         const tileSize = state.TILE_SIZE || 32;
         const autotileApi = root.TileWeaver.autotile;
         const drawDualSub = autotileApi && autotileApi.drawDualGridCellSubQuadrants;
         const drawAutoSub = autotileApi && autotileApi.drawAutotileCellSubQuadrants;
+        const cliffElev = root.TileWeaver.cliffElevation;
+        const compositor = root.TileWeaver.overlayCompositor;
+        const layerHostsGround = Boolean(cliffElev && typeof cliffElev.layerHostsGroundTerrain === 'function' && cliffElev.layerHostsGroundTerrain(layer));
 
         for (let y = r0; y <= r1; y++) {
             const row = layer.data[y];
@@ -487,13 +666,17 @@
                             const spacing = ts.spacing || 0;
                             const srcX = margin + activeFrame.tx * (tileSize + spacing);
                             const srcY = margin + activeFrame.ty * (tileSize + spacing);
+                            const splitUnder = Boolean(tile.overlays && compositor && compositor.cellHasUnderBaseOverlays(tile, layerHostsGround, layer, x, y));
+                            if (splitUnder) {
+                                drawCellOverlays(targetCtx, tile.overlays, destX, destY, tileSize, ts, tilesetMap, animTileMap, now, 'underBase', tile, layerHostsGround, layer, x, y);
+                            }
                             drawTileTransformed(
                                 targetCtx, ts.image, srcX, srcY, tileSize, tileSize,
                                 destX, destY, tileSize, tileSize,
                                 tile.flipH, tile.flipV, tile.rotation
                             );
                             if (tile.overlays) {
-                                drawCellOverlays(targetCtx, tile.overlays, destX, destY, tileSize, ts, tilesetMap, animTileMap, now);
+                                drawCellOverlays(targetCtx, tile.overlays, destX, destY, tileSize, ts, tilesetMap, animTileMap, now, splitUnder ? 'overBase' : 'all', tile, layerHostsGround, layer, x, y);
                             }
                             continue;
                         }
@@ -505,7 +688,7 @@
 
                 // 2. Collection Prop on Tile Layer
                 if (ts.isCollection && ts.images) {
-                    const imgObj = ts.images.find(img => img.id === tile.imageId);
+                    const imgObj = ts.images.find(img => img && (img.id === tile.imageId || String(img.id) === String(tile.imageId)));
                     if (!imgObj || imgObj.isMissing || !imgObj.image) continue;
                     const imgEl = imgObj.image;
                     if (imgEl && imgEl.width > 0) {
@@ -532,13 +715,17 @@
                             drawY = destY + (imgObj.anchorOffsetY || 0);
                         }
 
+                        const splitUnder = Boolean(tile.overlays && compositor && compositor.cellHasUnderBaseOverlays(tile, layerHostsGround, layer, x, y));
+                        if (splitUnder) {
+                            drawCellOverlays(targetCtx, tile.overlays, destX, destY, tileSize, defaultTileset, tilesetMap, animTileMap, now, 'underBase', tile, layerHostsGround, layer, x, y);
+                        }
                         drawTileTransformed(
                             targetCtx, imgEl, 0, 0, imgEl.naturalWidth || imgEl.width, imgEl.naturalHeight || imgEl.height,
                             drawX, drawY, destW, destH,
                             tile.flipH, tile.flipV, tile.rotation
                         );
                         if (tile.overlays) {
-                            drawCellOverlays(targetCtx, tile.overlays, destX, destY, tileSize, defaultTileset, tilesetMap, animTileMap, now);
+                            drawCellOverlays(targetCtx, tile.overlays, destX, destY, tileSize, defaultTileset, tilesetMap, animTileMap, now, splitUnder ? 'overBase' : 'all', tile, layerHostsGround, layer, x, y);
                         }
                         continue;
                     }
@@ -581,6 +768,11 @@
                     const srcX = margin + tile.tx * (tw + spacing);
                     const srcY = margin + tile.ty * (th + spacing);
 
+                    const splitUnder = Boolean(tile.overlays && compositor && compositor.cellHasUnderBaseOverlays(tile, layerHostsGround, layer, x, y));
+                    if (splitUnder) {
+                        drawCellOverlays(targetCtx, tile.overlays, destX, destY, tileSize, ts, tilesetMap, animTileMap, now, 'underBase', tile, layerHostsGround, layer, x, y);
+                    }
+
                     drawTileTransformed(
                         targetCtx, ts.image, srcX, srcY, tw, th,
                         destX, destY, tileSize, tileSize,
@@ -588,7 +780,149 @@
                     );
 
                     if (tile.overlays) {
-                        drawCellOverlays(targetCtx, tile.overlays, destX, destY, tileSize, ts, tilesetMap, animTileMap, now);
+                        drawCellOverlays(targetCtx, tile.overlays, destX, destY, tileSize, ts, tilesetMap, animTileMap, now, splitUnder ? 'overBase' : 'all', tile, layerHostsGround, layer, x, y);
+                    }
+                }
+            }
+        }
+
+        // Option #2 Bleed-Padded Tall Foliage Clump Scatter Pass (`RT2-02`):
+        // Keeps `512x512` chunk caching ON (`0.00ms` idle cost!) while expanding the clump gather window by
+        // `(c0 - 2 .. c1 + 2, r0 - 1 .. r1 + clumpRows)` so tall `64x112..252px` clumps rooted in `Chunk(cy + 1)`
+        // cleanly render their upper canopies across `512px` seams with zero amputation!
+        if (!skipScatteredClumps) {
+            const fcs = root.TileWeaver.foliageClumpScatter;
+            const clumpRows = (fcs && typeof fcs.resolveMaxCanopyRowsAcrossState === 'function')
+                ? fcs.resolveMaxCanopyRowsAcrossState(state, tileSize)
+                : 0;
+            if (clumpRows > 0 && typeof fcs.renderScatteredClumpsForLayer === 'function') {
+                const hasElevClumps = Boolean(cliffElev && typeof cliffElev.layerHasElevationData === 'function' && cliffElev.layerHasElevationData(layer));
+                if (!hasElevClumps || typeof fcs.collectScatteredClumpsInRect !== 'function') {
+                    fcs.renderScatteredClumpsForLayer(
+                        targetCtx,
+                        layerIndex,
+                        layer,
+                        c0 - 2,
+                        r0 - 1,
+                        c1 + 2,
+                        r1 + clumpRows,
+                        originPxX,
+                        originPxY,
+                        tilesetMap
+                    );
+                } else {
+                    const regionClumps = fcs.collectScatteredClumpsInRect({
+                        layer,
+                        layerIndex,
+                        minCol: c0 - 2,
+                        minRow: r0 - 1,
+                        maxCol: c1 + 2,
+                        maxRow: r1 + clumpRows
+                    });
+                    if (regionClumps.length > 0) {
+                        let maxClumpZ = 0;
+                        for (let ci = 0; ci < regionClumps.length; ci++) {
+                            if (regionClumps[ci].tierZ > maxClumpZ) maxClumpZ = regionClumps[ci].tierZ;
+                        }
+                        const navCompClump = root.TileWeaver.cliffNavCompiler;
+                        const unitHClump = Math.max(1, state.cliffBrushHeight || 2);
+                        const analysisClump = (navCompClump && typeof navCompClump.getCachedLayerCliffSubGrid === 'function')
+                            ? navCompClump.getCachedLayerCliffSubGrid(layer, state.mapWidth, state.mapHeight, unitHClump)
+                            : null;
+                        let maxElevZ = maxClumpZ;
+                        if (analysisClump && analysisClump.localPlateauZ) {
+                            for (let r = r0; r <= r1; r++) {
+                                for (let c = c0; c <= c1; c++) {
+                                    const zCell = analysisClump.localPlateauZ[((r << 1)) * (state.mapWidth * 2) + (c << 1)] || 0;
+                                    if (zCell > maxElevZ) maxElevZ = zCell;
+                                }
+                            }
+                        }
+                        const halfTile = Math.floor(tileSize / 2);
+                        for (let tz = 0; tz <= maxElevZ; tz++) {
+                            fcs.renderScatteredClumpsForLayer(
+                                targetCtx,
+                                layerIndex,
+                                layer,
+                                c0 - 2,
+                                r0 - 1,
+                                c1 + 2,
+                                r1 + clumpRows,
+                                originPxX,
+                                originPxY,
+                                tilesetMap,
+                                {
+                                    preCollectedClumps: regionClumps,
+                                    filterFn: (cl) => cl.tierZ === tz
+                                }
+                            );
+                            // Re-blit `(tz + 1)` cliff overhang surfaces (`upper_walls`, `tops`, `tops_decor`) above `tz` lowland clumps (`RT2-07`)
+                            if (tz < maxElevZ && layer.data) {
+                                const nextZ = tz + 1;
+                                for (let ry = r0; ry <= r1; ry++) {
+                                    const rArr = layer.data[ry];
+                                    if (!rArr) continue;
+                                    for (let cx = c0; cx <= c1; cx++) {
+                                        const tCell = rArr[cx];
+                                        if (!tCell || !Array.isArray(tCell.overlays)) continue;
+                                        const cliffOvs = tCell.overlays.filter(o => o && o.cliffPass);
+                                        if (cliffOvs.length === 0) continue;
+                                        for (let oi = 0; oi < tCell.overlays.length; oi++) {
+                                            const ov = tCell.overlays[oi];
+                                            if (!ov || !ov.cliffPass) continue;
+                                            const ovTs = (ov.tilesetId && tilesetMap && tilesetMap.get(ov.tilesetId)) || defaultTileset;
+                                            if (!ovTs || !ovTs.image) continue;
+                                            let tierZ = Math.max(1, ov.elevationZ || 1);
+                                            let clamped = false;
+                                            if (ov.cliffPass === 'walls') {
+                                                const idxInCliff = cliffOvs.indexOf(ov);
+                                                for (let cj = idxInCliff + 1; cj < cliffOvs.length; cj++) {
+                                                    const lz = Math.max(1, cliffOvs[cj].elevationZ || 1);
+                                                    if (lz < tierZ) { tierZ = lz; clamped = true; }
+                                                }
+                                            }
+                                            for (let dy = 0; dy <= 1; dy++) {
+                                                for (let dx = 0; dx <= 1; dx++) {
+                                                    if (ov.halfCrop === 'left' && dx === 1) continue;
+                                                    if (ov.halfCrop === 'right' && dx === 0) continue;
+                                                    const sq = (Array.isArray(ov.subQuads) && ov.subQuads.length === 4) ? ov.subQuads[dy * 2 + dx] : null;
+                                                    if (Array.isArray(ov.subQuads) && ov.subQuads.length === 4 && !sq) continue;
+                                                    const subPass = (analysisClump && navCompClump && typeof navCompClump.classifyCliffOverlaySubPass === 'function')
+                                                        ? navCompClump.classifyCliffOverlaySubPass(analysisClump, ov, cx, ry, dx, dy, clamped)
+                                                        : ov.cliffPass;
+                                                    if (subPass !== 'upper_walls' && subPass !== 'tops' && subPass !== 'tops_decor') continue;
+                                                    const subTierZ = (analysisClump && navCompClump && typeof navCompClump.resolveCliffSubPassTierZ === 'function')
+                                                        ? navCompClump.resolveCliffSubPassTierZ(analysisClump, ov, subPass, tierZ, cx, ry, dx, dy, clamped)
+                                                        : tierZ;
+                                                    if (subTierZ !== nextZ) continue;
+                                                    const useTs = (sq && sq.tilesetId && tilesetMap && tilesetMap.get(sq.tilesetId)) || ovTs;
+                                                    if (!useTs || !useTs.image) continue;
+                                                    const m = useTs.margin || 0;
+                                                    const sp = useTs.spacing || 0;
+                                                    const tw = useTs.tilewidth || tileSize;
+                                                    const th = useTs.tileheight || tileSize;
+                                                    const tx = sq ? (sq.tx || 0) : (ov.tx || 0);
+                                                    const ty = sq ? (sq.ty || 0) : (ov.ty || 0);
+                                                    const halfSrcW = Math.floor(tw / 2);
+                                                    const halfSrcH = Math.floor(th / 2);
+                                                    targetCtx.drawImage(
+                                                        useTs.image,
+                                                        m + tx * (tw + sp) + dx * halfSrcW,
+                                                        m + ty * (th + sp) + dy * halfSrcH,
+                                                        halfSrcW,
+                                                        halfSrcH,
+                                                        cx * tileSize + dx * halfTile - originPxX,
+                                                        ry * tileSize + dy * halfTile - originPxY,
+                                                        halfTile,
+                                                        halfTile
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -709,12 +1043,17 @@
         const worldSpanW = canvasWorldW > 0 ? canvasWorldW : mapCanvas.width;
         const worldSpanH = canvasWorldH > 0 ? canvasWorldH : mapCanvas.height;
 
+        const fcsCull = root.TileWeaver.foliageClumpScatter;
+        const clumpSouthPad = (fcsCull && typeof fcsCull.resolveMaxCanopyRowsAcrossState === 'function')
+            ? fcsCull.resolveMaxCanopyRowsAcrossState(state, tileSize)
+            : 0;
+
         // Calculate visible tile bounds for Viewport Frustum Culling
         const mapContainer = typeof document !== 'undefined' ? document.getElementById('map-container') : null;
-        let minCol = Math.max(0, Math.floor(canvasOriginX / tileSize));
-        let maxCol = Math.max(0, Math.min((state.mapWidth || 1) - 1, Math.ceil((canvasOriginX + worldSpanW) / tileSize)));
+        let minCol = Math.max(0, Math.floor(canvasOriginX / tileSize) - (clumpSouthPad > 0 ? 2 : 0));
+        let maxCol = Math.max(0, Math.min((state.mapWidth || 1) - 1, Math.ceil((canvasOriginX + worldSpanW) / tileSize) + (clumpSouthPad > 0 ? 2 : 0)));
         let minRow = Math.max(0, Math.floor(canvasOriginY / tileSize));
-        let maxRow = Math.max(0, Math.min((state.mapHeight || 1) - 1, Math.ceil((canvasOriginY + worldSpanH) / tileSize)));
+        let maxRow = Math.max(0, Math.min((state.mapHeight || 1) - 1, Math.ceil((canvasOriginY + worldSpanH) / tileSize) + clumpSouthPad));
 
         if (mapContainer && mapCanvas && typeof mapContainer.getBoundingClientRect === 'function' && typeof mapCanvas.getBoundingClientRect === 'function') {
             const containerRect = mapContainer.getBoundingClientRect();
@@ -733,7 +1072,7 @@
                     minCol = Math.max(0, Math.min(state.mapWidth - 1, Math.floor((canvasOriginX + visibleLeft * scaleX) / tileSize) - 4));
                     maxCol = Math.max(0, Math.min(state.mapWidth - 1, Math.ceil((canvasOriginX + visibleRight * scaleX) / tileSize) + 4));
                     minRow = Math.max(0, Math.min(state.mapHeight - 1, Math.floor((canvasOriginY + visibleTop * scaleY) / tileSize) - 4));
-                    maxRow = Math.max(0, Math.min(state.mapHeight - 1, Math.ceil((canvasOriginY + visibleBottom * scaleY) / tileSize) + 4));
+                    maxRow = Math.max(0, Math.min(state.mapHeight - 1, Math.ceil((canvasOriginY + visibleBottom * scaleY) / tileSize) + 4 + clumpSouthPad));
                 }
             }
         }
@@ -742,7 +1081,7 @@
         if (Array.isArray(state.tilesets)) {
             for (let i = 0; i < state.tilesets.length; i++) {
                 const t = state.tilesets[i];
-                if (t && t.id) tilesetMap.set(t.id, t);
+                if (t && t.id && !tilesetMap.has(t.id)) tilesetMap.set(t.id, t);
             }
         }
         const defaultTileset = (state.tilesets && state.tilesets[state.activeTilesetIndex]) || (state.tilesets && state.tilesets[0]) || null;
@@ -775,9 +1114,28 @@
                 (state.dimInactiveLayers && l !== state.activeLayerIndex ? 0.65 : 1.0);
             mapCtx.globalAlpha = layerOpacity;
 
-            // Render Object Group Layer (objectgroup)
+            // Render Object Group Layer (objectgroup) — non-mutating Y-sort when `draworder !== 'index'`
             if (layer.type === 'objectgroup' && layer.objects) {
-                for (let oi = 0; oi < layer.objects.length; oi++) {
+                let drawOrderIndices = null;
+                if (layer.draworder !== 'index' && layer.objects.length > 1) {
+                    const hgeSort = root.TileWeaver.highGrassEngine;
+                    drawOrderIndices = new Array(layer.objects.length);
+                    for (let idx = 0; idx < layer.objects.length; idx++) drawOrderIndices[idx] = idx;
+                    drawOrderIndices.sort((ia, ib) => {
+                        const oa = layer.objects[ia];
+                        const ob = layer.objects[ib];
+                        if (!oa || !ob) return ia - ib;
+                        const ya = (hgeSort && typeof hgeSort.computeObjectVisualFootBounds === 'function')
+                            ? hgeSort.computeObjectVisualFootBounds(oa, state.tilesets, tileSize).bottomY
+                            : ((oa.gid && oa.gid > 0) ? (oa.y || 0) : ((oa.y || 0) + (oa.height || 0)));
+                        const yb = (hgeSort && typeof hgeSort.computeObjectVisualFootBounds === 'function')
+                            ? hgeSort.computeObjectVisualFootBounds(ob, state.tilesets, tileSize).bottomY
+                            : ((ob.gid && ob.gid > 0) ? (ob.y || 0) : ((ob.y || 0) + (ob.height || 0)));
+                        return (ya - yb) || (ia - ib);
+                    });
+                }
+                for (let stepIdx = 0; stepIdx < layer.objects.length; stepIdx++) {
+                    const oi = drawOrderIndices ? drawOrderIndices[stepIdx] : stepIdx;
                     const obj = layer.objects[oi];
                     if (!obj || obj.visible === false) continue;
 
@@ -822,9 +1180,12 @@
 
                             if (matchedTs.isCollection && matchedTs.images) {
                                 const localId = Math.max(0, gid - (matchedTs.firstgid || 1));
-                                const imgObj = (obj.imageId ? matchedTs.images.find(img => img.id === obj.imageId) : null) ||
-                                               matchedTs.images.find(img => img.tileId === localId) ||
-                                               matchedTs.images[localId] ||
+                                const hasObjImgId = obj.imageId !== undefined && obj.imageId !== null && obj.imageId !== '';
+                                const hasExplicitTileIds = matchedTs.images.some(img => img && typeof img.tileId === 'number');
+                                const imgObj = (hasObjImgId ? matchedTs.images.find(img => img && (img.id === obj.imageId || String(img.id) === String(obj.imageId))) : null) ||
+                                               (obj.localTileId !== undefined ? matchedTs.images.find(img => img && img.tileId === obj.localTileId) : null) ||
+                                               matchedTs.images.find(img => img && img.tileId === localId) ||
+                                               (!hasExplicitTileIds ? matchedTs.images[localId] : null) ||
                                                matchedTs.images[0];
                                 if (imgObj && !imgObj.isMissing && imgObj.image && imgObj.image.width > 0) {
                                     drawImg = imgObj.image;
@@ -919,28 +1280,36 @@
                     }
 
                     // Single accurate selection bounding box + zoom-scaled 8 resize handles
+                    // WHY (RT-08): Hide the 8 corner/edge resize handles while an unplaced stamp ghost is armed
+                    // so rapid multi-stamping adjacent props has zero visual handle clutter.
                     if (state.selectedObjectId === obj.id) {
+                        const objEngSel = root.TileWeaver.objectInteraction;
+                        const showHandles = objEngSel && typeof objEngSel.shouldRenderObjectResizeHandles === 'function'
+                            ? objEngSel.shouldRenderObjectResizeHandles(state, obj)
+                            : true;
                         mapCtx.save();
                         mapCtx.strokeStyle = '#fbbf24';
                         mapCtx.lineWidth = Math.max(1, 2 / (state.zoomLevel || 1));
                         mapCtx.strokeRect(renderedTopLeftX, renderedTopLeftY, renderedW, renderedH);
 
-                        const hHalf = Math.max(2, 4 / (state.zoomLevel || 1));
-                        const hPts = [
-                            [renderedTopLeftX, renderedTopLeftY],
-                            [renderedTopLeftX + renderedW, renderedTopLeftY],
-                            [renderedTopLeftX, renderedTopLeftY + renderedH],
-                            [renderedTopLeftX + renderedW, renderedTopLeftY + renderedH],
-                            [renderedTopLeftX + renderedW / 2, renderedTopLeftY],
-                            [renderedTopLeftX + renderedW / 2, renderedTopLeftY + renderedH],
-                            [renderedTopLeftX, renderedTopLeftY + renderedH / 2],
-                            [renderedTopLeftX + renderedW, renderedTopLeftY + renderedH / 2]
-                        ];
-                        mapCtx.fillStyle = '#fbbf24';
-                        mapCtx.strokeStyle = '#0f172a';
-                        for (let hi = 0; hi < hPts.length; hi++) {
-                            mapCtx.fillRect(hPts[hi][0] - hHalf, hPts[hi][1] - hHalf, hHalf * 2, hHalf * 2);
-                            mapCtx.strokeRect(hPts[hi][0] - hHalf, hPts[hi][1] - hHalf, hHalf * 2, hHalf * 2);
+                        if (showHandles) {
+                            const hHalf = Math.max(2, 4 / (state.zoomLevel || 1));
+                            const hPts = [
+                                [renderedTopLeftX, renderedTopLeftY],
+                                [renderedTopLeftX + renderedW, renderedTopLeftY],
+                                [renderedTopLeftX, renderedTopLeftY + renderedH],
+                                [renderedTopLeftX + renderedW, renderedTopLeftY + renderedH],
+                                [renderedTopLeftX + renderedW / 2, renderedTopLeftY],
+                                [renderedTopLeftX + renderedW / 2, renderedTopLeftY + renderedH],
+                                [renderedTopLeftX, renderedTopLeftY + renderedH / 2],
+                                [renderedTopLeftX + renderedW, renderedTopLeftY + renderedH / 2]
+                            ];
+                            mapCtx.fillStyle = '#fbbf24';
+                            mapCtx.strokeStyle = '#0f172a';
+                            for (let hi = 0; hi < hPts.length; hi++) {
+                                mapCtx.fillRect(hPts[hi][0] - hHalf, hPts[hi][1] - hHalf, hHalf * 2, hHalf * 2);
+                                mapCtx.strokeRect(hPts[hi][0] - hHalf, hPts[hi][1] - hHalf, hHalf * 2, hHalf * 2);
+                            }
                         }
                         mapCtx.restore();
                     }
@@ -963,6 +1332,11 @@
         }
 
         mapCtx.globalAlpha = 1.0;
+
+        // 1B. Render Interactive Walk-Dummy Wading & 2.5D Cliff Foreground Micro-Overdraw Pass
+        if (state.currentTool === 'walkDummy' && root.TileWeaver.walkDummyPreview && typeof root.TileWeaver.walkDummyPreview.renderWalkDummyPass === 'function') {
+            root.TileWeaver.walkDummyPreview.renderWalkDummyPass(mapCtx, tilesetMap, defaultTileset);
+        }
 
         // 2. Render Map Grid Overlay (Single batched path, culled to visible bounds)
         if (state.showGrid) {
@@ -992,11 +1366,19 @@
             mapCtx.textBaseline = 'middle';
 
             const cliffElev = root.TileWeaver.cliffElevation;
+            const wpMod = root.TileWeaver.wallpaperFacade;
             const anyLayerHasElev = Boolean(
                 cliffElev &&
                 typeof cliffElev.getDerivedCliffPassabilityAt === 'function' &&
                 Array.isArray(state.mapLayers) &&
                 state.mapLayers.some(l => cliffElev.layerHasElevationData ? cliffElev.layerHasElevationData(l) : false)
+            );
+            const anyLayerHasDerivedPass = anyLayerHasElev || Boolean(
+                cliffElev &&
+                typeof cliffElev.getDerivedCliffPassabilityAt === 'function' &&
+                wpMod &&
+                typeof wpMod.mapHasAnyWallpapersOrPortals === 'function' &&
+                wpMod.mapHasAnyWallpapersOrPortals()
             );
 
             for (let y = minRow; y <= maxRow; y++) {
@@ -1005,7 +1387,7 @@
                     const manualFlag = pRow ? (pRow[x] || 0) : 0;
                     const flag = manualFlag !== 0
                         ? manualFlag
-                        : (anyLayerHasElev ? cliffElev.getDerivedCliffPassabilityAt(x, y) : 0);
+                        : (anyLayerHasDerivedPass ? cliffElev.getDerivedCliffPassabilityAt(x, y) : 0);
                     if (!flag) continue;
 
                     const isDerived = manualFlag === 0;
@@ -1042,6 +1424,41 @@
                     if (isDerived) mapCtx.globalAlpha = 1.0;
                 }
             }
+
+            // Sub-grid 16x16 Height-Scaled Overhang Pocket Outline (`16px` @ 1x, `48px` @ 2x, `80px` @ 3x)
+            const navComp = root.TileWeaver.cliffNavCompiler;
+            if (anyLayerHasElev && navComp && typeof navComp.analyzeLayerCliffSubGrid === 'function') {
+                const subSize = Math.max(1, tileSize / 2);
+                const unitH = Math.max(1, state.cliffBrushHeight || 2);
+                const getSubGridFn = typeof navComp.getCachedLayerCliffSubGrid === 'function'
+                    ? navComp.getCachedLayerCliffSubGrid
+                    : navComp.analyzeLayerCliffSubGrid;
+                mapCtx.save();
+                mapCtx.fillStyle = 'rgba(168, 85, 247, 0.14)';
+                mapCtx.strokeStyle = 'rgba(192, 132, 252, 0.55)';
+                mapCtx.lineWidth = 1;
+                if (typeof mapCtx.setLineDash === 'function') mapCtx.setLineDash([2, 2]);
+                for (let l = 0; l < state.mapLayers.length; l++) {
+                    const lyr = state.mapLayers[l];
+                    if (!lyr || lyr.visible === false || lyr.type === 'objectgroup' || !cliffElev.layerHasElevationData(lyr)) continue;
+                    const analysis = getSubGridFn(lyr, state.mapWidth, state.mapHeight, unitH);
+                    const minSx = Math.max(0, minCol * 2);
+                    const maxSx = Math.min(analysis.subW - 1, maxCol * 2 + 1);
+                    const minSy = Math.max(0, minRow * 2);
+                    const maxSy = Math.min(analysis.subH - 1, maxRow * 2 + 1);
+                    for (let sy = minSy; sy <= maxSy; sy++) {
+                        for (let sx = minSx; sx <= maxSx; sx++) {
+                            if (analysis.pocketUpperZ[sy * analysis.subW + sx] > 0) {
+                                const spx = sx * subSize;
+                                const spy = sy * subSize;
+                                mapCtx.fillRect(spx, spy, subSize, subSize);
+                                mapCtx.strokeRect(spx + 0.5, spy + 0.5, Math.max(1, subSize - 1), Math.max(1, subSize - 1));
+                            }
+                        }
+                    }
+                }
+                mapCtx.restore();
+            }
         }
 
         // 4. Render Region ID Heatmap Overlay (Zero string allocation via REGION_HSLA)
@@ -1065,10 +1482,69 @@
             }
         }
 
+        // 4B. Render 16x16 High Grass / Bush Wading Sub-Grid Overlay
+        if (state.showHighGrass && root.TileWeaver.walkDummyPreview && typeof root.TileWeaver.walkDummyPreview.renderHighGrassOverlay === 'function') {
+            root.TileWeaver.walkDummyPreview.renderHighGrassOverlay(mapCtx, minCol, minRow, maxCol, maxRow, tileSize);
+        }
+
         // 5. Render Mouse Hover Cursor & Active Shape Previews
         if (state.hoverCol >= 0 && state.hoverCol < state.mapWidth && state.hoverRow >= 0 && state.hoverRow < state.mapHeight) {
             if (state.isDrawing && (state.currentTool === 'line' || state.currentTool === 'rect')) {
-                mapCtx.strokeStyle = '#60a5fa';
+                const activeSurfPreview = typeof state.getActiveSurfaceMaterial === 'function' ? state.getActiveSurfaceMaterial() : null;
+                const surfEngPreview = root.TileWeaver.surfaceVariationEngine;
+                const surfTsPreview = activeSurfPreview && Array.isArray(state.tilesets)
+                    ? state.tilesets.find(t => t && t.id === activeSurfPreview.tilesetId)
+                    : null;
+                const activeLayerPreview = state.mapLayers && state.mapLayers[state.activeLayerIndex];
+
+                if (activeSurfPreview && surfEngPreview && surfTsPreview && surfTsPreview.image) {
+                    const margin = surfTsPreview.margin || 0;
+                    const spacing = surfTsPreview.spacing || 0;
+                    const salt = state.surfaceStrokeSalt || 0;
+                    mapCtx.globalAlpha = 0.55;
+                    if (state.currentTool === 'line') {
+                        const points = getLinePoints(state.shapeStartCol, state.shapeStartRow, state.hoverCol, state.hoverRow);
+                        for (let i = 0; i < points.length && i < 400; i++) {
+                            const pt = points[i];
+                            const v = surfEngPreview.sampleSurfaceVariation(activeSurfPreview, {
+                                col: pt.col,
+                                row: pt.row,
+                                layerData: activeLayerPreview ? activeLayerPreview.data : null,
+                                strokeSalt: salt
+                            });
+                            if (v) {
+                                const srcX = margin + v.tx * (tileSize + spacing);
+                                const srcY = margin + v.ty * (tileSize + spacing);
+                                drawTileTransformed(mapCtx, surfTsPreview.image, srcX, srcY, tileSize, tileSize, pt.col * tileSize, pt.row * tileSize, tileSize, tileSize, v.flipH, v.flipV, v.rotation);
+                            }
+                        }
+                    } else {
+                        const minC = Math.max(0, Math.min(state.shapeStartCol, state.hoverCol));
+                        const maxC = Math.min(state.mapWidth - 1, Math.max(state.shapeStartCol, state.hoverCol));
+                        const minR = Math.max(0, Math.min(state.shapeStartRow, state.hoverRow));
+                        const maxR = Math.min(state.mapHeight - 1, Math.max(state.shapeStartRow, state.hoverRow));
+                        let drawn = 0;
+                        for (let r = minR; r <= maxR && drawn < 400; r++) {
+                            for (let c = minC; c <= maxC && drawn < 400; c++) {
+                                const v = surfEngPreview.sampleSurfaceVariation(activeSurfPreview, {
+                                    col: c,
+                                    row: r,
+                                    layerData: activeLayerPreview ? activeLayerPreview.data : null,
+                                    strokeSalt: salt
+                                });
+                                if (v) {
+                                    const srcX = margin + v.tx * (tileSize + spacing);
+                                    const srcY = margin + v.ty * (tileSize + spacing);
+                                    drawTileTransformed(mapCtx, surfTsPreview.image, srcX, srcY, tileSize, tileSize, c * tileSize, r * tileSize, tileSize, tileSize, v.flipH, v.flipV, v.rotation);
+                                }
+                                drawn++;
+                            }
+                        }
+                    }
+                    mapCtx.globalAlpha = 1.0;
+                }
+
+                mapCtx.strokeStyle = activeSurfPreview ? '#f59e0b' : '#60a5fa';
                 mapCtx.lineWidth = 2;
 
                 if (state.currentTool === 'line') {
@@ -1097,44 +1573,232 @@
                     mapCtx.fillStyle = rId > 0 ? REGION_HSLA[rId & 255] : 'rgba(239, 68, 68, 0.35)';
                     mapCtx.fillRect(state.hoverCol * tileSize, state.hoverRow * tileSize, tileSize, tileSize);
                 } else if (state.currentTool === 'cliff') {
-                    const h = Math.max(1, state.cliffBrushHeight || 2);
-                    const R = Math.max(0, (state.terrainBrushRadius || 1) - 1);
-                    const boxX = (state.hoverCol - R) * tileSize;
-                    const boxY = (state.hoverRow - R) * tileSize;
-                    const boxSize = (2 * R + 1) * tileSize;
-                    const effMode = state.isAltPressed ? 'lower' : (state.cliffSculptMode || 'raise');
+                    const rawSculptMode = state.cliffSculptMode || 'raise';
+                    if (rawSculptMode === 'stairs' || rawSculptMode === 'ledge') {
+                        const cliffTrans = root.TileWeaver.cliffTransitions;
+                        const activeLayer = state.mapLayers && state.mapLayers[state.activeLayerIndex];
+                        const h = Math.max(1, state.cliffBrushHeight || 2);
+                        const existingHit = (cliffTrans && activeLayer)
+                            ? cliffTrans.findTransitionAtCell(activeLayer, state.hoverCol, state.hoverRow, h)
+                            : null;
+                        const site = (cliffTrans && activeLayer)
+                            ? cliffTrans.detectCliffTransitionSite(activeLayer, state.hoverCol, state.hoverRow, rawSculptMode, h)
+                            : { valid: false };
 
-                    let strokeHex = '#f59e0b';
-                    let fillRgba = 'rgba(245, 158, 11, 0.32)';
-                    let wallRgba = 'rgba(245, 158, 11, 0.14)';
-                    if (effMode === 'lower') {
-                        strokeHex = '#f43f5e';
-                        fillRgba = 'rgba(244, 63, 94, 0.30)';
-                        wallRgba = 'rgba(244, 63, 94, 0.12)';
-                    } else if (effMode === 'flatten') {
-                        strokeHex = '#38bdf8';
-                        fillRgba = 'rgba(56, 189, 248, 0.30)';
-                        wallRgba = 'rgba(56, 189, 248, 0.12)';
-                    }
+                        if (existingHit && (state.isAltPressed || existingHit.kind === rawSculptMode)) {
+                            const fp = cliffTrans.computeTransitionFootprint(existingHit, h, state.mapWidth, state.mapHeight);
+                            const fx = fp.minC * tileSize;
+                            const fy = fp.minR * tileSize;
+                            const fw = (fp.maxC - fp.minC + 1) * tileSize;
+                            const fh = (fp.maxR - fp.minR + 1) * tileSize;
+                            mapCtx.fillStyle = 'rgba(244, 63, 94, 0.28)';
+                            mapCtx.fillRect(fx, fy, fw, fh);
+                            mapCtx.strokeStyle = '#f43f5e';
+                            mapCtx.lineWidth = 2;
+                            mapCtx.strokeRect(fx, fy, fw, fh);
+                        } else if (site && site.valid && cliffTrans) {
+                            const previewTr = {
+                                kind: rawSculptMode,
+                                dir: site.dir,
+                                col: site.col,
+                                row: site.row,
+                                upperZ: site.upperZ,
+                                lowerZ: site.lowerZ
+                            };
+                            const fp = cliffTrans.computeTransitionFootprint(previewTr, h, state.mapWidth, state.mapHeight);
+                            const strokeHex = rawSculptMode === 'ledge' ? '#06b6d4' : '#10b981';
+                            const fillRgba = rawSculptMode === 'ledge' ? 'rgba(6, 182, 212, 0.28)' : 'rgba(16, 185, 129, 0.28)';
+                            const fx = fp.minC * tileSize;
+                            const fy = fp.minR * tileSize;
+                            const fw = (fp.maxC - fp.minC + 1) * tileSize;
+                            const fh = (fp.maxR - fp.minR + 1) * tileSize;
+                            mapCtx.fillStyle = fillRgba;
+                            mapCtx.fillRect(fx, fy, fw, fh);
+                            mapCtx.strokeStyle = strokeHex;
+                            mapCtx.lineWidth = 2.5;
+                            mapCtx.strokeRect(fx, fy, fw, fh);
+                        } else {
+                            const px = state.hoverCol * tileSize;
+                            const py = state.hoverRow * tileSize;
+                            mapCtx.fillStyle = 'rgba(148, 163, 184, 0.16)';
+                            mapCtx.fillRect(px, py, tileSize, tileSize);
+                            mapCtx.strokeStyle = 'rgba(248, 113, 113, 0.75)';
+                            mapCtx.lineWidth = 1.5;
+                            mapCtx.strokeRect(px, py, tileSize, tileSize);
+                        }
+                    } else {
+                        const h = Math.max(1, state.cliffBrushHeight || 2);
+                        const R = Math.max(0, (state.terrainBrushRadius || 1) - 1);
+                        const boxX = (state.hoverCol - R) * tileSize;
+                        const boxY = (state.hoverRow - R) * tileSize;
+                        const boxSize = (2 * R + 1) * tileSize;
+                        const effMode = state.isAltPressed ? 'lower' : rawSculptMode;
 
-                    // Plateau footprint box
-                    mapCtx.fillStyle = fillRgba;
-                    mapCtx.fillRect(boxX, boxY, boxSize, boxSize);
-                    mapCtx.strokeStyle = strokeHex;
-                    mapCtx.lineWidth = 2.5;
-                    mapCtx.strokeRect(boxX, boxY, boxSize, boxSize);
+                        let strokeHex = '#f59e0b';
+                        let fillRgba = 'rgba(245, 158, 11, 0.32)';
+                        let wallRgba = 'rgba(245, 158, 11, 0.14)';
+                        if (effMode === 'lower') {
+                            strokeHex = '#f43f5e';
+                            fillRgba = 'rgba(244, 63, 94, 0.30)';
+                            wallRgba = 'rgba(244, 63, 94, 0.12)';
+                        } else if (effMode === 'flatten') {
+                            strokeHex = '#38bdf8';
+                            fillRgba = 'rgba(56, 189, 248, 0.30)';
+                            wallRgba = 'rgba(56, 189, 248, 0.12)';
+                        }
 
-                    // Extruded vertical wall drop preview below southern lip
-                    const dropH = h * tileSize;
-                    mapCtx.fillStyle = wallRgba;
-                    mapCtx.fillRect(boxX, boxY + boxSize, boxSize, dropH);
-                    if (typeof mapCtx.setLineDash === 'function') {
-                        mapCtx.save();
-                        mapCtx.setLineDash([4, 4]);
+                        // Plateau footprint box
+                        mapCtx.fillStyle = fillRgba;
+                        mapCtx.fillRect(boxX, boxY, boxSize, boxSize);
                         mapCtx.strokeStyle = strokeHex;
-                        mapCtx.lineWidth = 1.5;
-                        mapCtx.strokeRect(boxX, boxY + boxSize, boxSize, dropH);
-                        mapCtx.restore();
+                        mapCtx.lineWidth = 2.5;
+                        mapCtx.strokeRect(boxX, boxY, boxSize, boxSize);
+
+                        // Extruded vertical wall drop preview below southern lip
+                        const dropH = h * tileSize;
+                        mapCtx.fillStyle = wallRgba;
+                        mapCtx.fillRect(boxX, boxY + boxSize, boxSize, dropH);
+                        if (typeof mapCtx.setLineDash === 'function') {
+                            mapCtx.save();
+                            mapCtx.setLineDash([4, 4]);
+                            mapCtx.strokeStyle = strokeHex;
+                            mapCtx.lineWidth = 1.5;
+                            mapCtx.strokeRect(boxX, boxY + boxSize, boxSize, dropH);
+                            mapCtx.restore();
+                        }
+                    }
+                } else if (state.currentTool === 'wallpaper') {
+                    const wpMod = root.TileWeaver.wallpaperFacade;
+                    const portals = root.TileWeaver.wallPortals;
+                    const wpMode = state.wallpaperToolMode || 'brush';
+                    const wpH = Math.max(1, state.wallpaperBrushHeight || 2);
+                    const isErase = Boolean(state.isAltPressed);
+
+                    if (wpMode === 'door' || wpMode === 'arch' || wpMode === 'window') {
+                        const resolved = wpMod && typeof wpMod.resolveTargetWallLayer === 'function'
+                            ? wpMod.resolveTargetWallLayer(state.activeLayerIndex, state.hoverCol, state.hoverRow, 6, isErase)
+                            : { layer: state.mapLayers && state.mapLayers[state.activeLayerIndex] };
+                        const hostLayer = resolved.layer;
+                        const existingHit = (portals && hostLayer) ? portals.findPortalAtCell(hostLayer, state.hoverCol, state.hoverRow) : null;
+                        const site = (portals && hostLayer && !isErase)
+                            ? portals.detectWallPortalSite(hostLayer, state.hoverCol, state.hoverRow, wpMode)
+                            : { valid: false };
+
+                        if (existingHit && (isErase || existingHit.kind === wpMode)) {
+                            const fp = portals.computePortalFootprint(hostLayer, existingHit, wpH, state.mapWidth, state.mapHeight);
+                            const fx = fp.minC * tileSize;
+                            const fy = fp.minR * tileSize;
+                            const fw = (fp.maxC - fp.minC + 1) * tileSize;
+                            const fh = (fp.maxR - fp.minR + 1) * tileSize;
+                            mapCtx.fillStyle = 'rgba(244, 63, 94, 0.28)';
+                            mapCtx.fillRect(fx, fy, fw, fh);
+                            mapCtx.strokeStyle = '#f43f5e';
+                            mapCtx.lineWidth = 2;
+                            mapCtx.strokeRect(fx, fy, fw, fh);
+                        } else if (site && site.valid && portals) {
+                            const previewPortal = {
+                                kind: wpMode,
+                                axis: site.axis,
+                                col: site.col,
+                                row: site.row,
+                                span: site.span,
+                                castSunbeam: wpMode === 'window' && state.wallpaperWindowSunbeam !== false
+                            };
+                            const fp = portals.computePortalFootprint(hostLayer, previewPortal, wpH, state.mapWidth, state.mapHeight);
+                            const strokeHex = wpMode === 'window' ? '#38bdf8' : (wpMode === 'arch' ? '#a855f7' : '#10b981');
+                            const fillRgba = wpMode === 'window' ? 'rgba(56, 189, 248, 0.24)' : (wpMode === 'arch' ? 'rgba(168, 85, 247, 0.24)' : 'rgba(16, 185, 129, 0.24)');
+                            const fx = fp.minC * tileSize;
+                            const fy = fp.minR * tileSize;
+                            const fw = (fp.maxC - fp.minC + 1) * tileSize;
+                            const fh = (fp.maxR - fp.minR + 1) * tileSize;
+                            mapCtx.fillStyle = fillRgba;
+                            mapCtx.fillRect(fx, fy, fw, fh);
+                            mapCtx.strokeStyle = strokeHex;
+                            mapCtx.lineWidth = 2.5;
+                            mapCtx.strokeRect(fx, fy, fw, fh);
+                        } else {
+                            const px = state.hoverCol * tileSize;
+                            const py = state.hoverRow * tileSize;
+                            mapCtx.fillStyle = 'rgba(148, 163, 184, 0.16)';
+                            mapCtx.fillRect(px, py, tileSize, tileSize);
+                            mapCtx.strokeStyle = 'rgba(248, 113, 113, 0.75)';
+                            mapCtx.lineWidth = 1.5;
+                            mapCtx.strokeRect(px, py, tileSize, tileSize);
+                        }
+                    } else if (wpMode === 'roomFill') {
+                        const px = state.hoverCol * tileSize;
+                        const py = state.hoverRow * tileSize;
+                        mapCtx.fillStyle = isErase ? 'rgba(244, 63, 94, 0.28)' : 'rgba(168, 85, 247, 0.26)';
+                        mapCtx.fillRect(px, py, tileSize, tileSize);
+                        mapCtx.strokeStyle = isErase ? '#f43f5e' : '#c084fc';
+                        mapCtx.lineWidth = 2.5;
+                        mapCtx.strokeRect(px, py, tileSize, tileSize);
+                    } else {
+                        // Magnetic Wall-Snap Brush Hover Preview (`0..H` upward raycast)
+                        const scanH = isErase ? 6 : wpH;
+                        const resolved = wpMod && typeof wpMod.resolveTargetWallLayer === 'function'
+                            ? wpMod.resolveTargetWallLayer(state.activeLayerIndex, state.hoverCol, state.hoverRow, scanH, isErase)
+                            : { layer: state.mapLayers && state.mapLayers[state.activeLayerIndex] };
+                        const hostLayer = resolved.layer;
+                        let rHit = -1;
+                        if (wpMod && hostLayer) {
+                            const rMin = Math.max(0, state.hoverRow - scanH);
+                            for (let r = state.hoverRow; r >= rMin; r--) {
+                                if (isErase) {
+                                    if (wpMod.findAnchorAt(hostLayer, state.hoverCol, r)) { rHit = r; break; }
+                                } else if (wpMod.isValidSouthWallAnchor(hostLayer, state.hoverCol, r)) {
+                                    rHit = r;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (rHit >= 0 && wpMod && hostLayer) {
+                            const existingAnchor = wpMod.findAnchorAt(hostLayer, state.hoverCol, rHit);
+                            const previewId = (existingAnchor && isErase)
+                                ? existingAnchor.autotileId
+                                : (wpMod.resolveActiveWallpaperAutotileId(hostLayer, state.hoverCol, rHit) || '__preview__');
+                            const previewDrop = previewId === '__preview__'
+                                ? Math.min(wpH, Math.max(0, (state.mapHeight || 20) - 1 - rHit))
+                                : Math.max(1, wpMod.computeEffectiveAnchorDrop(
+                                    hostLayer,
+                                    { col: state.hoverCol, row: rHit, autotileId: previewId, height: isErase && existingAnchor ? existingAnchor.height : wpH, forceFullInfill: Boolean(state.isShiftPressed) },
+                                    state.mapHeight
+                                ));
+                            const strokeHex = isErase ? '#f43f5e' : '#c084fc';
+                            const capFill = isErase ? 'rgba(244, 63, 94, 0.34)' : 'rgba(192, 132, 252, 0.34)';
+                            const curtainFill = isErase ? 'rgba(244, 63, 94, 0.16)' : 'rgba(192, 132, 252, 0.18)';
+                            const ax = state.hoverCol * tileSize;
+                            const ay = rHit * tileSize;
+
+                            mapCtx.fillStyle = capFill;
+                            mapCtx.fillRect(ax, ay, tileSize, tileSize);
+                            mapCtx.strokeStyle = strokeHex;
+                            mapCtx.lineWidth = 2;
+                            mapCtx.strokeRect(ax, ay, tileSize, tileSize);
+
+                            if (previewDrop > 0) {
+                                const dh = previewDrop * tileSize;
+                                mapCtx.fillStyle = curtainFill;
+                                mapCtx.fillRect(ax, ay + tileSize, tileSize, dh);
+                                if (typeof mapCtx.setLineDash === 'function') {
+                                    mapCtx.save();
+                                    mapCtx.setLineDash([4, 4]);
+                                    mapCtx.strokeStyle = strokeHex;
+                                    mapCtx.lineWidth = 1.5;
+                                    mapCtx.strokeRect(ax, ay + tileSize, tileSize, dh);
+                                    mapCtx.restore();
+                                }
+                            }
+                        } else {
+                            const px = state.hoverCol * tileSize;
+                            const py = state.hoverRow * tileSize;
+                            mapCtx.fillStyle = 'rgba(148, 163, 184, 0.12)';
+                            mapCtx.fillRect(px, py, tileSize, tileSize);
+                            mapCtx.strokeStyle = 'rgba(192, 132, 252, 0.55)';
+                            mapCtx.lineWidth = 1.5;
+                            mapCtx.strokeRect(px, py, tileSize, tileSize);
+                        }
                     }
                 } else if (state.currentTool === 'terrain') {
                     const R = Math.max(0, (state.terrainBrushRadius || 1) - 1);
@@ -1152,24 +1816,135 @@
                 } else if (state.currentTool === 'animtile') {
                     mapCtx.fillStyle = 'rgba(168, 85, 247, 0.4)';
                     mapCtx.fillRect(state.hoverCol * tileSize, state.hoverRow * tileSize, tileSize, tileSize);
-                } else if (state.tilesets && state.tilesets[state.activeTilesetIndex]) {
+                } else if (state.currentTool === 'walkDummy') {
+                    // Walk-Dummy renders its own live sprite & foot anchor ring in Step 1B
+                } else if (['paint', 'bucket', 'line', 'rect'].includes(state.currentTool) &&
+                           typeof state.getActiveSurfaceMaterial === 'function' &&
+                           state.getActiveSurfaceMaterial()) {
+                    const activeSurf = state.getActiveSurfaceMaterial();
+                    const surfEng = root.TileWeaver.surfaceVariationEngine;
+                    const surfTs = Array.isArray(state.tilesets) ? state.tilesets.find(t => t && t.id === activeSurf.tilesetId) : null;
+                    const activeLayer = state.mapLayers && state.mapLayers[state.activeLayerIndex];
+                    const R = (state.currentTool === 'paint') ? Math.max(0, (state.surfaceBrushRadius || 1) - 1) : 0;
+                    const previewSalt = ((state.surfaceStrokeSalt || 0) + (state.isDrawing ? 0 : 1)) >>> 0;
+
+                    if (surfEng && surfTs && surfTs.image) {
+                        const margin = surfTs.margin || 0;
+                        const spacing = surfTs.spacing || 0;
+                        mapCtx.globalAlpha = 0.55;
+                        for (let dr = -R; dr <= R; dr++) {
+                            const pr = state.hoverRow + dr;
+                            if (pr < 0 || pr >= state.mapHeight) continue;
+                            for (let dc = -R; dc <= R; dc++) {
+                                const pc = state.hoverCol + dc;
+                                if (pc < 0 || pc >= state.mapWidth) continue;
+                                const v = surfEng.sampleSurfaceVariation(activeSurf, {
+                                    col: pc,
+                                    row: pr,
+                                    layerData: activeLayer ? activeLayer.data : null,
+                                    strokeSalt: previewSalt
+                                });
+                                if (v) {
+                                    const srcX = margin + v.tx * (tileSize + spacing);
+                                    const srcY = margin + v.ty * (tileSize + spacing);
+                                    drawTileTransformed(
+                                        mapCtx, surfTs.image,
+                                        srcX, srcY, tileSize, tileSize,
+                                        pc * tileSize, pr * tileSize, tileSize, tileSize,
+                                        v.flipH, v.flipV, v.rotation
+                                    );
+                                }
+                            }
+                        }
+                        mapCtx.globalAlpha = 1.0;
+                    }
+
+                    const boxX = (state.hoverCol - R) * tileSize;
+                    const boxY = (state.hoverRow - R) * tileSize;
+                    const boxSize = (2 * R + 1) * tileSize;
+                    mapCtx.strokeStyle = '#f59e0b';
+                    mapCtx.lineWidth = 2;
+                    mapCtx.strokeRect(boxX, boxY, boxSize, boxSize);
+                } else if (state.objectDragState || state.currentTool === 'objectSelect' || state.currentTool === 'picker') {
+                    // INVARIANT (RT-05): Suppress ALL hover & placement ghosts during active object/shape drag, selection, or picking.
+                } else if ((root.TileWeaver.objectInteraction && root.TileWeaver.objectInteraction.isVectorShapeTool(state.currentTool)) ||
+                           ['shapeRect', 'shapeEllipse', 'shapePoint', 'shapePolyline', 'shapePolygon', 'shapeText'].includes(state.currentTool)) {
+                    const snapActive = isObjectSnapEnabled();
+                    const snapStep = getObjectSnapStep();
+                    const rawX = (state.hoverPixelX !== undefined) ? state.hoverPixelX : (state.hoverCol * tileSize);
+                    const rawY = (state.hoverPixelY !== undefined) ? state.hoverPixelY : (state.hoverRow * tileSize);
+                    mapCtx.save();
+                    if (state.currentTool === 'shapePoint' || state.currentTool === 'shapePolyline' || state.currentTool === 'shapePolygon') {
+                        const ptPos = snapActive
+                            ? snapObjectOriginToGrid(rawX, rawY, 16, 16, 'center', { mode: 'place', step: snapStep, isPoint: true })
+                            : { x: Math.round(rawX), y: Math.round(rawY) };
+                        mapCtx.fillStyle = snapActive ? 'rgba(16, 185, 129, 0.35)' : 'rgba(248, 113, 113, 0.30)';
+                        mapCtx.strokeStyle = snapActive ? '#10b981' : '#f87171';
+                        mapCtx.lineWidth = 1.5;
+                        mapCtx.beginPath();
+                        mapCtx.arc(ptPos.x, ptPos.y, 6, 0, Math.PI * 2);
+                        mapCtx.fill();
+                        mapCtx.stroke();
+                    } else {
+                        const shapePos = snapActive
+                            ? snapObjectOriginToGrid(rawX, rawY, tileSize, tileSize, 'topleft', { mode: 'place', step: snapStep, isVectorShape: true })
+                            : { x: Math.round(rawX), y: Math.round(rawY) };
+                        mapCtx.fillStyle = snapActive ? 'rgba(16, 185, 129, 0.16)' : 'rgba(56, 189, 248, 0.16)';
+                        mapCtx.strokeStyle = snapActive ? '#10b981' : '#38bdf8';
+                        mapCtx.lineWidth = 1.5;
+                        if (state.currentTool === 'shapeEllipse') {
+                            mapCtx.beginPath();
+                            mapCtx.ellipse(shapePos.x + tileSize / 2, shapePos.y + tileSize / 2, tileSize / 2, tileSize / 2, 0, 0, Math.PI * 2);
+                            mapCtx.fill();
+                            mapCtx.stroke();
+                        } else {
+                            mapCtx.fillRect(shapePos.x, shapePos.y, tileSize, tileSize);
+                            mapCtx.strokeRect(shapePos.x, shapePos.y, tileSize, tileSize);
+                        }
+                    }
+                    mapCtx.restore();
+                } else if (state.tilesets && state.tilesets[state.activeTilesetIndex] &&
+                           (root.TileWeaver.objectInteraction
+                               ? root.TileWeaver.objectInteraction.shouldRenderStampGhost(state)
+                               : true)) {
                     const ts = state.tilesets[state.activeTilesetIndex];
                     const activeLayer = state.mapLayers[state.activeLayerIndex];
                     const isObjectContext = (activeLayer && activeLayer.type === 'objectgroup') || state.currentTool === 'objectPlace' || ts.isCollection;
+                    const snapActive = Boolean(isObjectContext && isObjectSnapEnabled());
+                    const snapStep = snapActive ? getObjectSnapStep() : tileSize;
 
                     if (ts.isCollection && ts.images && ts.images.length > 0) {
-                        const imgObj = ts.images.find(img => img.id === ts.activeImageId) || ts.images[0];
+                        // INVARIANT (RT-01 / RT-03): Resolve ONLY an explicitly armed dock image (never fall back to `ts.images[0]`).
+                        const objEngGhost = root.TileWeaver.objectInteraction;
+                        const imgObj = objEngGhost && typeof objEngGhost.resolveArmedCollectionImage === 'function'
+                            ? objEngGhost.resolveArmedCollectionImage(ts)
+                            : ((ts.activeImageId !== null && ts.activeImageId !== undefined && ts.activeImageId !== '')
+                                ? (ts.images.find(img => img && (img.id === ts.activeImageId || String(img.id) === String(ts.activeImageId))) || null)
+                                : null);
                         if (imgObj && imgObj.image && imgObj.image.width > 0) {
                             const imgEl = imgObj.image;
                             mapCtx.globalAlpha = 0.55;
                             const destW = imgObj.width || tileSize;
                             const destH = imgObj.height || tileSize;
-                            const cellX = (isObjectContext && state.hoverPixelX !== undefined) ? state.hoverPixelX : (state.hoverCol * tileSize);
-                            const cellY = (isObjectContext && state.hoverPixelY !== undefined) ? state.hoverPixelY : (state.hoverRow * tileSize);
+                            const effectiveAlign = imgObj.anchor || ts.objectalignment || 'bottomleft';
+                            const anchorOffX = imgObj.anchorOffsetX || 0;
+                            const anchorOffY = imgObj.anchorOffsetY || 0;
+                            const rawX = (isObjectContext && state.hoverPixelX !== undefined) ? state.hoverPixelX : (state.hoverCol * tileSize);
+                            const rawY = (isObjectContext && state.hoverPixelY !== undefined) ? state.hoverPixelY : (state.hoverRow * tileSize);
+                            const snappedPos = snapActive
+                                ? snapObjectOriginToGrid(rawX, rawY, destW, destH, effectiveAlign, {
+                                    mode: 'place',
+                                    step: snapStep,
+                                    anchorOffsetX: anchorOffX,
+                                    anchorOffsetY: anchorOffY
+                                })
+                                : { x: rawX, y: rawY };
+                            const cellX = snappedPos.x;
+                            const cellY = snappedPos.y;
 
-                            const aligned = computeAlignedOrigin(cellX, cellY, destW, destH, ts.objectalignment || imgObj.anchor || 'bottomleft');
-                            const drawX = aligned.x + (imgObj.anchorOffsetX || 0);
-                            const drawY = aligned.y + (imgObj.anchorOffsetY || 0);
+                            const aligned = computeAlignedOrigin(cellX, cellY, destW, destH, effectiveAlign);
+                            const drawX = aligned.x + anchorOffX;
+                            const drawY = aligned.y + anchorOffY;
 
                             drawTileTransformed(
                                 mapCtx, imgEl, 0, 0, imgEl.naturalWidth || imgEl.width, imgEl.naturalHeight || imgEl.height,
@@ -1178,11 +1953,11 @@
                             );
                             mapCtx.globalAlpha = 1.0;
 
-                            mapCtx.strokeStyle = '#6366f1';
+                            mapCtx.strokeStyle = snapActive ? '#10b981' : '#6366f1';
                             mapCtx.lineWidth = 1.5;
                             mapCtx.strokeRect(drawX, drawY, destW, destH);
 
-                            mapCtx.fillStyle = '#ef4444';
+                            mapCtx.fillStyle = snapActive ? '#10b981' : '#ef4444';
                             mapCtx.strokeStyle = '#ffffff';
                             mapCtx.lineWidth = 1;
                             mapCtx.beginPath();
@@ -1202,13 +1977,22 @@
                         const outH = swappedAxes ? rawW : rawH;
                         const destW = outW * tileSize;
                         const destH = outH * tileSize;
-                        const cellX = (isObjectContext && state.hoverPixelX !== undefined) ? state.hoverPixelX : (state.hoverCol * tileSize);
-                        const cellY = (isObjectContext && state.hoverPixelY !== undefined) ? state.hoverPixelY : (state.hoverRow * tileSize);
+                        const effectiveAlign = ts.objectalignment || 'bottomleft';
+                        const rawX = (isObjectContext && state.hoverPixelX !== undefined) ? state.hoverPixelX : (state.hoverCol * tileSize);
+                        const rawY = (isObjectContext && state.hoverPixelY !== undefined) ? state.hoverPixelY : (state.hoverRow * tileSize);
+                        const snappedPos = snapActive
+                            ? snapObjectOriginToGrid(rawX, rawY, destW, destH, effectiveAlign, {
+                                mode: 'place',
+                                step: snapStep
+                            })
+                            : { x: rawX, y: rawY };
+                        const cellX = snappedPos.x;
+                        const cellY = snappedPos.y;
 
                         let baseDrawX = cellX;
                         let baseDrawY = cellY;
                         if (isObjectContext) {
-                            const aligned = computeAlignedOrigin(cellX, cellY, destW, destH, ts.objectalignment || 'bottomleft');
+                            const aligned = computeAlignedOrigin(cellX, cellY, destW, destH, effectiveAlign);
                             baseDrawX = aligned.x;
                             baseDrawY = aligned.y;
                         }
@@ -1235,11 +2019,11 @@
                         mapCtx.globalAlpha = 1.0;
 
                         if (isObjectContext) {
-                            mapCtx.strokeStyle = '#6366f1';
+                            mapCtx.strokeStyle = snapActive ? '#10b981' : '#6366f1';
                             mapCtx.lineWidth = 1.5;
                             mapCtx.strokeRect(baseDrawX, baseDrawY, destW, destH);
 
-                            mapCtx.fillStyle = '#ef4444';
+                            mapCtx.fillStyle = snapActive ? '#10b981' : '#ef4444';
                             mapCtx.strokeStyle = '#ffffff';
                             mapCtx.lineWidth = 1;
                             mapCtx.beginPath();
@@ -1448,6 +2232,9 @@
         drawCellOverlays,
         renderTileLayerRegion,
         computeAlignedOrigin,
+        isObjectSnapEnabled,
+        getObjectSnapStep,
+        snapObjectOriginToGrid,
         drawTileset,
         drawMap,
         requestRender,

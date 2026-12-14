@@ -514,7 +514,12 @@
                     });
                 }
 
-                // 3. Update active UI components, invalidate composite caches, and redraw all canvases
+                // 3. Update active UI components, invalidate composite & clump frame caches, and redraw all canvases
+                state.structureRevision = (state.structureRevision || 0) + 1;
+                state.highGrassRevision = (state.highGrassRevision || 0) + 1;
+                if (window.TileWeaver.foliageClumpScatter && typeof window.TileWeaver.foliageClumpScatter.invalidateClumpFrameCache === 'function') {
+                    window.TileWeaver.foliageClumpScatter.invalidateClumpFrameCache();
+                }
                 if (window.TileWeaver.stateModule && window.TileWeaver.stateModule.recomputeTilesetGids) {
                     window.TileWeaver.stateModule.recomputeTilesetGids();
                 }
@@ -562,7 +567,9 @@
         // HISTORY INVARIANT: Snapshot state before converting asset to tileset
         pushHistoryState();
 
-        const tsId = 'ts_' + (state.tilesetIdCounter++);
+        const tsId = (window.TileWeaver.stateModule && typeof window.TileWeaver.stateModule.generateUniqueTilesetId === 'function')
+            ? window.TileWeaver.stateModule.generateUniqueTilesetId('ts_')
+            : ('ts_' + (state.tilesetIdCounter++));
         const tileSize = state.TILE_SIZE || 32;
         const assetW = asset.width || (asset.image ? (asset.image.naturalWidth || asset.image.width) : tileSize);
         const assetH = asset.height || (asset.image ? (asset.image.naturalHeight || asset.image.height) : tileSize);
@@ -600,6 +607,9 @@
         state.activeTilesetIndex = state.tilesets.length - 1;
         if (window.TileWeaver.tilesetManager && window.TileWeaver.tilesetManager.renderTilesetSelect) {
             window.TileWeaver.tilesetManager.renderTilesetSelect();
+        }
+        if (window.TileWeaver.rendering && typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+            window.TileWeaver.rendering.markAllChunksDirty();
         }
         drawTileset();
         drawMap();
@@ -681,6 +691,8 @@
         pushHistoryState();
 
         // Unlink/mark-missing any tileset or collection item referencing this asset so syncAssetsFromExistingTilesets does not resurrect it
+        const missingTsIds = new Set();
+        const removedCollPairs = [];
         if (asset && Array.isArray(state.tilesets)) {
             state.tilesets.forEach(ts => {
                 if (!ts) return;
@@ -688,10 +700,12 @@
                     ts.assetId = null;
                     ts.image = null;
                     ts.isMissing = true;
+                    missingTsIds.add(ts.id);
                 } else if (ts.isCollection && Array.isArray(ts.images)) {
                     for (let i = ts.images.length - 1; i >= 0; i--) {
                         const cImg = ts.images[i];
                         if (cImg && (cImg.assetId === assetId || (cImg.filename && asset.filename && cImg.filename === asset.filename))) {
+                            removedCollPairs.push({ tsId: ts.id, imgIdStr: String(cImg.id), imgName: cImg.name || '' });
                             if (window.TileWeaver.stateModule && typeof window.TileWeaver.stateModule.removeCollectionImage === 'function') {
                                 window.TileWeaver.stateModule.removeCollectionImage(ts, cImg.id);
                             } else {
@@ -702,6 +716,26 @@
                 }
             });
         }
+
+        // Prune any orphaned `scatterClumps` referencing deleted Collection images or missing tilesets & clear frame cache (`RT2-05`)
+        if (window.TileWeaver.foliageClumpScatter) {
+            if ((missingTsIds.size > 0 || removedCollPairs.length > 0) && typeof window.TileWeaver.foliageClumpScatter.pruneDeletedClumpRefs === 'function') {
+                window.TileWeaver.foliageClumpScatter.pruneDeletedClumpRefs(
+                    state.materials,
+                    (c) => {
+                        if (!c) return false;
+                        if (missingTsIds.has(c.tilesetId)) return true;
+                        return removedCollPairs.some(p => p.tsId === c.tilesetId && (String(c.imageId) === p.imgIdStr || (p.imgName && c.imageName === p.imgName)));
+                    },
+                    state.TILE_SIZE || 32
+                );
+            }
+            if (typeof window.TileWeaver.foliageClumpScatter.invalidateClumpFrameCache === 'function') {
+                window.TileWeaver.foliageClumpScatter.invalidateClumpFrameCache();
+            }
+        }
+        state.structureRevision = (state.structureRevision || 0) + 1;
+        state.highGrassRevision = (state.highGrassRevision || 0) + 1;
 
         removeAssetFromState(assetId);
         closeConfirmDeleteAssetModal();

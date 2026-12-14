@@ -161,7 +161,7 @@ function rewriteHtmlForSelfHostedDist(htmlPath) {
         `$1?v=${version}$2`
     );
     content = content.replace(
-        /(<script\s+src="js\/[^"?]+\.js)(")/g,
+        /(<script\s+src="(?:js|plugins)\/[^"?]+\.js)(")/g,
         `$1?v=${version}$2`
     );
 

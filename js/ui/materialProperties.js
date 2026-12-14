@@ -112,13 +112,28 @@
         document.getElementById('mat-prop-priority')?.addEventListener('change', handlePriorityChange);
         document.getElementById('mat-prop-color')?.addEventListener('change', handleColorChange);
         document.getElementById('mat-prop-ai-material')?.addEventListener('change', handleAiMaterialChange);
+        document.getElementById('mat-prop-chk-bush')?.addEventListener('change', handleHighGrassChange);
+        document.getElementById('mat-prop-bush-depth')?.addEventListener('input', handleHighGrassChange);
+        document.getElementById('mat-prop-bush-depth')?.addEventListener('change', handleHighGrassChange);
+
+        if (window.TileWeaver.materialClumpScatterUI && typeof window.TileWeaver.materialClumpScatterUI.initMaterialClumpScatterUI === 'function') {
+            window.TileWeaver.materialClumpScatterUI.initMaterialClumpScatterUI({
+                getActiveMaterial: () => (currentEditingMaterialId && window.TileWeaver.terrainSwatches)
+                    ? window.TileWeaver.terrainSwatches.getMaterialById(currentEditingMaterialId)
+                    : null,
+                onScatterChanged: () => renderMaterialPropertiesForm(false)
+            });
+        }
 
         // Smart-Anchor Toolbar Listeners
         document.getElementById('select-mat-dist-mode')?.addEventListener('change', (e) => {
             previewDistributionMode = e.target.value;
             if (currentEditingMaterialId) {
                 const mat = window.TileWeaver.terrainSwatches.getMaterialById(currentEditingMaterialId);
-                if (mat) renderLivePreviewCanvas(mat);
+                if (mat) {
+                    mat.distributionMode = previewDistributionMode === 'organic' ? 'organic' : 'uniform';
+                    renderLivePreviewCanvas(mat);
+                }
             }
         });
         document.getElementById('btn-mat-balance-unlocked')?.addEventListener('click', balanceUnlockedVariations);
@@ -127,6 +142,75 @@
             if (currentEditingMaterialId) {
                 const mat = window.TileWeaver.terrainSwatches.getMaterialById(currentEditingMaterialId);
                 if (mat) renderLivePreviewCanvas(mat);
+            }
+        });
+
+        // Floor & Surface Variation Rule Listeners
+        const handleSurfaceRuleToggle = () => {
+            if (!currentEditingMaterialId) return;
+            const mat = window.TileWeaver.terrainSwatches.getMaterialById(currentEditingMaterialId);
+            if (!mat || !mat.isSurface) return;
+
+            const chkAvoid = document.getElementById('mat-prop-avoid-adjacent');
+            const selPattern = document.getElementById('mat-prop-pattern-mode');
+            const chkFlipH = document.getElementById('mat-prop-allow-fliph');
+            const chkFlipV = document.getElementById('mat-prop-allow-flipv');
+            const chkRot90 = document.getElementById('mat-prop-allow-rot90');
+
+            if (chkAvoid) mat.avoidAdjacentDuplicates = Boolean(chkAvoid.checked);
+            if (selPattern) {
+                const nextPattern = (selPattern.value === 'checkerboard' || selPattern.value === 'running_bond') ? selPattern.value : 'free';
+                const patternChanged = mat.patternMode !== nextPattern;
+                mat.patternMode = nextPattern;
+                // Auto-seed alternating A/B phase groups the first time a designer switches a multi-tile swatch to Checkerboard/Running-Bond
+                if (patternChanged && nextPattern !== 'free' && Array.isArray(mat.variations) && mat.variations.length >= 2) {
+                    const hasAnyB = mat.variations.some(v => v && v.phaseGroup === 'B');
+                    if (!hasAnyB) {
+                        const half = Math.ceil(mat.variations.length / 2);
+                        mat.variations.forEach((v, idx) => {
+                            if (v) v.phaseGroup = idx < half ? 'A' : 'B';
+                        });
+                    }
+                }
+            }
+            if (chkFlipH) mat.allowFlipH = Boolean(chkFlipH.checked);
+            if (chkFlipV) mat.allowFlipV = Boolean(chkFlipV.checked);
+            if (chkRot90) mat.allowRotate90 = Boolean(chkRot90.checked);
+
+            state.structureRevision = (state.structureRevision || 0) + 1;
+            renderMaterialPropertiesForm(false);
+            if (window.TileWeaver.terrainSwatches) {
+                window.TileWeaver.terrainSwatches.renderTerrainSwatchesUI();
+            }
+            if (window.TileWeaver.rendering && typeof window.TileWeaver.rendering.drawMap === 'function') {
+                window.TileWeaver.rendering.drawMap();
+            }
+        };
+
+        document.getElementById('mat-prop-avoid-adjacent')?.addEventListener('change', handleSurfaceRuleToggle);
+        document.getElementById('mat-prop-pattern-mode')?.addEventListener('change', handleSurfaceRuleToggle);
+        document.getElementById('mat-prop-allow-fliph')?.addEventListener('change', handleSurfaceRuleToggle);
+        document.getElementById('mat-prop-allow-flipv')?.addEventListener('change', handleSurfaceRuleToggle);
+        document.getElementById('mat-prop-allow-rot90')?.addEventListener('change', handleSurfaceRuleToggle);
+
+        document.getElementById('btn-mat-prop-reroll-map')?.addEventListener('click', () => {
+            if (!currentEditingMaterialId) return;
+            const mat = window.TileWeaver.terrainSwatches.getMaterialById(currentEditingMaterialId);
+            if (!mat || !mat.isSurface) return;
+            const surfEng = window.TileWeaver.surfaceVariationEngine;
+            if (!surfEng || typeof surfEng.rerollSurfaceMaterialOnMap !== 'function') return;
+
+            const res = surfEng.rerollSurfaceMaterialOnMap(mat.id);
+            previewSeedOffset += 11.37;
+            calculateMapUsageVertexCount(mat);
+            renderMaterialPropertiesForm(false);
+            if (window.TileWeaver.rendering && typeof window.TileWeaver.rendering.drawMap === 'function') {
+                window.TileWeaver.rendering.drawMap();
+            }
+            if (res.rerolledCount > 0) {
+                showMessage(`Re-rolled ${res.rerolledCount} painted '${mat.name}' floor cell${res.rerolledCount === 1 ? '' : 's'} (Ctrl+Z to undo)!`, 'success');
+            } else {
+                showMessage(`No painted '${mat.name}' cells found on unlocked map layers yet.`, 'info');
             }
         });
 
@@ -286,10 +370,11 @@
     }
 
     /**
-     * Opens Terrain Material Properties modal for target material ID.
-     * @param {string} materialId - Material ID to edit.
+     * Opens Terrain Material Properties modal for target material ID (or material object).
+     * @param {string|Object} materialOrId - Material ID or material object to edit.
      */
-    function openMaterialPropertiesModal(materialId) {
+    function openMaterialPropertiesModal(materialOrId) {
+        const materialId = (materialOrId && typeof materialOrId === 'object') ? materialOrId.id : materialOrId;
         const mat = window.TileWeaver.terrainSwatches
             ? window.TileWeaver.terrainSwatches.getMaterialById(materialId)
             : null;
@@ -297,6 +382,12 @@
 
         currentEditingMaterialId = materialId;
         editingOriginalMatName = mat.name || '';
+        previewDistributionMode = mat.distributionMode === 'organic' ? 'organic' : 'uniform';
+        const distSel = document.getElementById('select-mat-dist-mode');
+        if (distSel) distSel.value = previewDistributionMode;
+        if (mat.isSurface && activeModalTab === 'transitions') {
+            activeModalTab = 'variations';
+        }
         modalOpenSnapshot = (window.TileWeaver.history && typeof window.TileWeaver.history.captureStateSnapshot === 'function')
             ? window.TileWeaver.history.captureStateSnapshot()
             : null;
@@ -393,6 +484,14 @@
      */
     function getMaterialVariations(mat) {
         if (!mat) return [];
+        if (mat.isSurface) {
+            const normFn = window.TileWeaver.stateModule && window.TileWeaver.stateModule.normalizeSurfaceVariations;
+            if (typeof normFn === 'function') {
+                return normFn(mat.variations, { tx: mat.tx || 0, ty: mat.ty || 0 });
+            }
+            if (Array.isArray(mat.variations) && mat.variations.length > 0) return mat.variations;
+            return [{ tx: mat.tx || 0, ty: mat.ty || 0, rate: 100, weight: 100, locked: false, isBase: true, phaseGroup: 'A' }];
+        }
         const info = getMaterialAutotileSlotInfo(mat);
         if (info && info.autotile && info.autotile.mapping) {
             const variations = getSlotVariations(info.autotile.mapping, info.slotKey);
@@ -402,7 +501,7 @@
     }
 
     /**
-     * Saves variations back into autotile mapping and material metadata.
+     * Saves variations back into autotile mapping (or directly onto `mat.variations` for `mat.isSurface`) and material metadata.
      * @param {Object} mat - Material object.
      * @param {Array<Object>} variations - Variations array to commit.
      */
@@ -412,6 +511,28 @@
         // Update mat default coords
         mat.tx = variations[0].tx;
         mat.ty = variations[0].ty;
+
+        if (mat.isSurface) {
+            window.TileWeaver.stateModule.calculateVariationRates(variations);
+            mat.variations = variations.map((v, idx) => ({
+                tx: v.tx,
+                ty: v.ty,
+                rate: v.rate,
+                weight: v.weight,
+                locked: !!v.locked,
+                isBase: idx === 0,
+                phaseGroup: v.phaseGroup === 'B' ? 'B' : 'A'
+            }));
+            if (window.TileWeaver.terrainSwatches && typeof window.TileWeaver.terrainSwatches.syncMaterialAnchorTileAiProperty === 'function') {
+                window.TileWeaver.terrainSwatches.syncMaterialAnchorTileAiProperty(mat);
+            }
+            if (window.TileWeaver.viewport && typeof window.TileWeaver.viewport.updateContextualHUD === 'function') {
+                window.TileWeaver.viewport.updateContextualHUD(state.currentTool);
+            }
+            state.structureRevision = (state.structureRevision || 0) + 1;
+            state.highGrassRevision = (state.highGrassRevision || 0) + 1;
+            return;
+        }
 
         // Synchronize with all linked autotiles
         const nameLower = mat.name.toLowerCase();
@@ -426,15 +547,40 @@
                 at.mapping[slotKey] = variations.length === 1 ? variations[0] : variations;
             }
         });
+        if (window.TileWeaver.terrainSwatches && typeof window.TileWeaver.terrainSwatches.syncMaterialAnchorTileAiProperty === 'function') {
+            window.TileWeaver.terrainSwatches.syncMaterialAnchorTileAiProperty(mat);
+        }
+        state.highGrassRevision = (state.highGrassRevision || 0) + 1;
     }
 
     /**
-     * Calculates map painted vertex usage count once upon opening the modal.
+     * Calculates map painted vertex or floor-cell usage count upon opening or re-rolling the modal.
      * @param {Object} mat - Target material.
      */
     function calculateMapUsageVertexCount(mat) {
         cachedPaintedVerticesCount = 0;
-        if (!mat || typeof mat.vertexVal !== 'number') return;
+        if (!mat) return;
+
+        if (mat.isSurface) {
+            const surfEng = window.TileWeaver.surfaceVariationEngine;
+            if (surfEng && typeof surfEng.countPaintedSurfaceCells === 'function') {
+                cachedPaintedVerticesCount = surfEng.countPaintedSurfaceCells(mat.id);
+            } else {
+                (state.mapLayers || []).forEach(layer => {
+                    if (!layer || !Array.isArray(layer.data)) return;
+                    for (let r = 0; r < layer.data.length; r++) {
+                        const rowArr = layer.data[r];
+                        if (!Array.isArray(rowArr)) continue;
+                        for (let c = 0; c < rowArr.length; c++) {
+                            if (rowArr[c] && rowArr[c].surfaceMaterialId === mat.id) cachedPaintedVerticesCount++;
+                        }
+                    }
+                });
+            }
+            return;
+        }
+
+        if (typeof mat.vertexVal !== 'number') return;
 
         state.mapLayers.forEach(layer => {
             if (layer.terrainVertices && Array.isArray(layer.terrainVertices)) {
@@ -478,8 +624,98 @@
         const selectAiMaterial = document.getElementById('mat-prop-ai-material');
         if (selectAiMaterial) selectAiMaterial.value = mat.aiMaterial || '';
 
+        const tileH = state.TILE_SIZE || 32;
+        const fcs = window.TileWeaver.foliageClumpScatter;
+        const hasClumps = Boolean(fcs && typeof fcs.materialHasScatterClumps === 'function' && fcs.materialHasScatterClumps(mat));
+        const maxCanopyH = hasClumps
+            ? fcs.resolveMaterialMaxCanopyPx(mat, state.tilesets, tileH)
+            : ((typeof mat.canopyHeightPx === 'number' && mat.canopyHeightPx > tileH)
+                ? Math.min(252, Math.round(mat.canopyHeightPx))
+                : Math.min(63, tileH));
+        const defaultDepth = hasClumps
+            ? Math.max(1, Math.min(maxCanopyH, Math.round(maxCanopyH * 0.82)))
+            : Math.max(1, Math.min(maxCanopyH, Math.round(tileH * 0.375)));
+        const matIsBush = typeof mat.isBush === 'boolean'
+            ? mat.isBush
+            : (mat.aiMaterial === 'tall_grass' || mat.aiMaterial === 'bush');
+        const matBushDepth = Math.max(1, Math.min(maxCanopyH, Math.round(Number(mat.bushDepthPx) || defaultDepth)));
+
+        const chkBush = document.getElementById('mat-prop-chk-bush');
+        if (chkBush) chkBush.checked = matIsBush;
+        const inputBushDepth = document.getElementById('mat-prop-bush-depth');
+        if (inputBushDepth) {
+            inputBushDepth.max = String(maxCanopyH);
+            inputBushDepth.value = String(matBushDepth);
+        }
+        const badgeBushDepth = document.getElementById('mat-prop-bush-depth-badge');
+        if (badgeBushDepth) badgeBushDepth.textContent = `${matBushDepth}px`;
+        const rowBushDepth = document.getElementById('mat-prop-bush-depth-controls');
+        if (rowBushDepth && rowBushDepth.classList) {
+            if (matIsBush) rowBushDepth.classList.remove('hidden');
+            else rowBushDepth.classList.add('hidden');
+        }
+        if (matIsBush && window.TileWeaver.materialClumpScatterUI && typeof window.TileWeaver.materialClumpScatterUI.renderMaterialClumpScatterPanel === 'function') {
+            window.TileWeaver.materialClumpScatterUI.renderMaterialClumpScatterPanel(mat);
+        }
+
         const vertexBadge = document.getElementById('mat-prop-vertex-val');
         if (vertexBadge) vertexBadge.textContent = `Vertex: ${mat.vertexVal}`;
+
+        // Toggle Dual-Grid vs Floor Swatch sections
+        const isSurf = Boolean(mat.isSurface);
+        const tabTransitions = document.getElementById('mat-prop-tab-transitions');
+        const btnRemapWizard = document.getElementById('btn-mat-prop-remap-wizard');
+        const prioritySection = document.getElementById('mat-prop-priority-section');
+        const surfaceRulesSection = document.getElementById('mat-prop-surface-rules-section');
+        const footerNote = document.getElementById('mat-prop-footer-note');
+        const distSelect = document.getElementById('select-mat-dist-mode');
+
+        if (distSelect) {
+            previewDistributionMode = mat.distributionMode === 'organic' ? 'organic' : (previewDistributionMode || 'uniform');
+            distSelect.value = previewDistributionMode;
+        }
+
+        [tabTransitions, btnRemapWizard, prioritySection].forEach(el => {
+            if (el && el.classList) {
+                if (isSurf) el.classList.add('hidden');
+                else el.classList.remove('hidden');
+            }
+        });
+        if (surfaceRulesSection && surfaceRulesSection.classList) {
+            if (isSurf) surfaceRulesSection.classList.remove('hidden');
+            else surfaceRulesSection.classList.add('hidden');
+        }
+        if (footerNote) {
+            footerNote.textContent = isSurf
+                ? 'New strokes apply updated weights & rules immediately; existing painted floor cells stay stable until you click Re-Roll on Map.'
+                : 'All changes apply live to map terrain rendering.';
+        }
+
+        if (isSurf) {
+            const chkAvoid = document.getElementById('mat-prop-avoid-adjacent');
+            const selPattern = document.getElementById('mat-prop-pattern-mode');
+            const patternHint = document.getElementById('mat-prop-pattern-hint');
+            const chkFlipH = document.getElementById('mat-prop-allow-fliph');
+            const chkFlipV = document.getElementById('mat-prop-allow-flipv');
+            const chkRot90 = document.getElementById('mat-prop-allow-rot90');
+            const rerollLabel = document.getElementById('mat-prop-reroll-map-label');
+
+            if (chkAvoid) chkAvoid.checked = mat.avoidAdjacentDuplicates !== false;
+            if (selPattern) selPattern.value = mat.patternMode || 'free';
+            if (patternHint && patternHint.classList) {
+                if (mat.patternMode === 'checkerboard' || mat.patternMode === 'running_bond') patternHint.classList.remove('hidden');
+                else patternHint.classList.add('hidden');
+            }
+            if (chkFlipH) chkFlipH.checked = Boolean(mat.allowFlipH);
+            if (chkFlipV) chkFlipV.checked = Boolean(mat.allowFlipV);
+            if (chkRot90) chkRot90.checked = Boolean(mat.allowRotate90);
+            if (recalculateStats) calculateMapUsageVertexCount(mat);
+            if (rerollLabel) {
+                rerollLabel.textContent = cachedPaintedVerticesCount > 0
+                    ? `Re-Roll ${cachedPaintedVerticesCount} Painted Cell${cachedPaintedVerticesCount === 1 ? '' : 's'} on Map`
+                    : 'Re-Roll Painted Cells on Map';
+            }
+        }
 
         // Render Tile Variations List & Budget Meter
         renderVariationsList(mat);
@@ -488,7 +724,7 @@
         renderLivePreviewCanvas(mat);
 
         // Render Usage Statistics Cards
-        if (recalculateStats) calculateMapUsageVertexCount(mat);
+        if (recalculateStats && !isSurf) calculateMapUsageVertexCount(mat);
         renderUsageStatistics(mat);
     }
 
@@ -600,6 +836,73 @@
             }
             window.TileWeaver.terrainSwatches.renderTerrainSwatchesUI();
         }
+        renderMaterialPropertiesForm(false);
+    }
+
+    /**
+     * Commits High Grass (`mat.isBush` & `mat.bushDepthPx`) updates on the active terrain material,
+     * propagating cleanly across owned anchor/variation tiles without polluting shared `grid_0` base tiles (`RT-07`).
+     */
+    function handleHighGrassChange() {
+        if (!currentEditingMaterialId) return;
+        const mat = window.TileWeaver.terrainSwatches
+            ? window.TileWeaver.terrainSwatches.getMaterialById(currentEditingMaterialId)
+            : null;
+        if (!mat) return;
+
+        const chkEl = document.getElementById('mat-prop-chk-bush');
+        const depthEl = document.getElementById('mat-prop-bush-depth');
+        const tileH = Math.max(4, state.TILE_SIZE || 32);
+        const fcs = window.TileWeaver.foliageClumpScatter;
+        const hasClumps = Boolean(fcs && typeof fcs.materialHasScatterClumps === 'function' && fcs.materialHasScatterClumps(mat));
+        const maxDepth = hasClumps
+            ? fcs.resolveMaterialMaxCanopyPx(mat, state.tilesets, tileH)
+            : ((typeof mat.canopyHeightPx === 'number' && mat.canopyHeightPx > tileH)
+                ? Math.min(252, Math.round(mat.canopyHeightPx))
+                : Math.min(63, tileH));
+        const defaultDepth = hasClumps
+            ? Math.max(1, Math.min(maxDepth, Math.round(maxDepth * 0.82)))
+            : Math.max(1, Math.min(maxDepth, Math.round(tileH * 0.375)));
+        const parsedDepth = (depthEl && depthEl.value !== '') ? parseInt(depthEl.value, 10) : NaN;
+        const clampedDepth = Math.max(1, Math.min(maxDepth, !Number.isNaN(parsedDepth) ? parsedDepth : (mat.bushDepthPx || defaultDepth)));
+
+        mat.isBush = Boolean(chkEl && chkEl.checked);
+        if (mat.isBush) {
+            mat.bushDepthPx = clampedDepth;
+        } else {
+            delete mat.bushDepthPx;
+        }
+
+        const badgeEl = document.getElementById('mat-prop-bush-depth-badge');
+        if (badgeEl) badgeEl.textContent = `${clampedDepth}px`;
+        if (depthEl) depthEl.max = String(maxDepth);
+        const controlsEl = document.getElementById('mat-prop-bush-depth-controls');
+        if (controlsEl && controlsEl.classList) {
+            if (mat.isBush) controlsEl.classList.remove('hidden');
+            else controlsEl.classList.add('hidden');
+        }
+        if (mat.isBush && window.TileWeaver.materialClumpScatterUI) {
+            if (typeof window.TileWeaver.materialClumpScatterUI.renderClumpHorizonMiniPreview === 'function') {
+                window.TileWeaver.materialClumpScatterUI.renderClumpHorizonMiniPreview(mat);
+            }
+        }
+
+        if (window.TileWeaver.terrainSwatches) {
+            if (typeof window.TileWeaver.terrainSwatches.syncMaterialAnchorTileAiProperty === 'function') {
+                window.TileWeaver.terrainSwatches.syncMaterialAnchorTileAiProperty(mat);
+            }
+            window.TileWeaver.terrainSwatches.renderTerrainSwatchesUI();
+        }
+        state.highGrassRevision = (state.highGrassRevision || 0) + 1;
+        if (window.TileWeaver.rendering) {
+            if (typeof window.TileWeaver.rendering.markAllChunksDirty === 'function') {
+                window.TileWeaver.rendering.markAllChunksDirty();
+            }
+            if (typeof window.TileWeaver.rendering.drawMap === 'function') {
+                window.TileWeaver.rendering.drawMap();
+            }
+        }
+        renderLivePreviewCanvas(mat);
     }
 
     /**
@@ -732,9 +1035,21 @@
         renderBudgetMeter(variations, baseRate, decoratorSum, isOverBudget);
 
         // 3. Render Cards
+        const showPhaseToggle = Boolean(mat.isSurface && (mat.patternMode === 'checkerboard' || mat.patternMode === 'running_bond'));
+        const buildPhasePillHtml = (phaseGrp) => {
+            if (!showPhaseToggle) return '';
+            const isB = phaseGrp === 'B';
+            return `<button type="button" class="btn-phase-group-toggle px-2 py-0.5 rounded text-[10px] font-bold font-mono border transition-colors ${
+                isB
+                    ? 'bg-purple-950/90 border-purple-500 text-purple-200 hover:bg-purple-900'
+                    : 'bg-amber-950/90 border-amber-500 text-amber-200 hover:bg-amber-900'
+            }" title="Click to toggle Checkerboard / Running-Bond Phase Group (Group A = Even Parity, Group B = Odd Parity)">Group ${isB ? 'B' : 'A'}</button>`;
+        };
+
         variations.forEach((v, idx) => {
             const card = document.createElement('div');
             const isBase = idx === 0;
+            const phaseGroup = v.phaseGroup === 'B' ? 'B' : 'A';
 
             card.className = isBase
                 ? "bg-slate-900/95 p-3 rounded-lg border-2 border-teal-500/70 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs shadow-md transition-all relative overflow-hidden"
@@ -763,11 +1078,12 @@
                 infoBox.className = "flex-1 flex flex-col gap-1.5 min-w-0";
                 infoBox.innerHTML = `
                     <div class="flex items-center justify-between gap-2 flex-wrap">
-                        <div class="flex items-center gap-1.5">
+                        <div class="flex items-center gap-1.5 flex-wrap">
                             <span class="font-mono font-bold text-teal-300 text-xs">Variation 1: (${v.tx}, ${v.ty})</span>
                             <span class="px-2 py-0.5 rounded-full bg-teal-950 text-teal-300 border border-teal-600/80 text-[10px] font-bold font-mono flex items-center gap-1 shadow-sm">
-                                <i class="ph ph-anchor-simple"></i> Base Ground Anchor
+                                <i class="ph ph-anchor-simple"></i> ${mat.isSurface ? 'Base Floor Anchor' : 'Base Ground Anchor'}
                             </span>
+                            ${buildPhasePillHtml(phaseGroup)}
                         </div>
                         <span class="px-2.5 py-0.5 rounded bg-slate-950 border border-teal-500/40 text-teal-300 font-mono font-bold text-xs shadow-inner">
                             ${baseRate.toFixed(1)}% Spawn Chance
@@ -789,6 +1105,12 @@
                 card.appendChild(thumbCanvas);
                 card.appendChild(infoBox);
                 card.appendChild(actionsBox);
+
+                infoBox.querySelector('.btn-phase-group-toggle')?.addEventListener('click', () => {
+                    v.phaseGroup = (v.phaseGroup === 'B') ? 'A' : 'B';
+                    saveMaterialVariations(mat, variations);
+                    renderMaterialPropertiesForm(false);
+                });
             } else {
                 // ================= DECORATOR VARIATION CARD =================
                 const currentRate = Math.max(0, parseFloat(v.rate) || 0);
@@ -799,7 +1121,7 @@
                 infoBox.className = "flex-1 flex flex-col gap-1.5 min-w-0";
                 infoBox.innerHTML = `
                     <div class="flex items-center justify-between gap-2 flex-wrap">
-                        <div class="flex items-center gap-2">
+                        <div class="flex items-center gap-2 flex-wrap">
                             <span class="font-mono font-bold text-slate-200 text-xs">Variation ${idx + 1}: (${v.tx}, ${v.ty})</span>
                             <button class="btn-lock-toggle px-1.5 py-0.5 rounded text-[10px] font-bold border transition-colors flex items-center gap-1 ${
                                 isLocked
@@ -809,6 +1131,7 @@
                                 <i class="ph ${isLocked ? 'ph-lock-simple-fill' : 'ph-lock-simple-open'}"></i>
                                 ${isLocked ? 'Locked' : 'Unlocked'}
                             </button>
+                            ${buildPhasePillHtml(phaseGroup)}
                         </div>
                         <div class="flex items-center gap-1 text-[11px]">
                             <label class="text-[10px] text-slate-400 font-bold uppercase">Rate:</label>
@@ -874,6 +1197,12 @@
 
                 lockBtn?.addEventListener('click', () => {
                     v.locked = !v.locked;
+                    saveMaterialVariations(mat, variations);
+                    renderMaterialPropertiesForm(false);
+                });
+
+                infoBox.querySelector('.btn-phase-group-toggle')?.addEventListener('click', () => {
+                    v.phaseGroup = (v.phaseGroup === 'B') ? 'A' : 'B';
                     saveMaterialVariations(mat, variations);
                     renderMaterialPropertiesForm(false);
                 });
@@ -955,20 +1284,79 @@
         const counts = new Map();
         variations.forEach(v => counts.set(v, 0));
 
-        for (let r = 0; r < gridRows; r++) {
-            for (let c = 0; c < gridCols; c++) {
-                const selectedVar = window.TileWeaver.autotile.resolveSlotEntry(
-                    variations,
-                    c + previewSeedOffset,
-                    r + previewSeedOffset,
-                    previewDistributionMode
-                ) || variations[0];
+        const surfEng = window.TileWeaver.surfaceVariationEngine;
+        const drawXformFn = window.TileWeaver.rendering && window.TileWeaver.rendering.drawTileTransformed;
 
-                counts.set(selectedVar, (counts.get(selectedVar) || 0) + 1);
+        if (mat.isSurface && surfEng && typeof surfEng.sampleSurfaceVariation === 'function') {
+            const simGrid = Array.from({ length: gridRows }, () => new Array(gridCols).fill(null));
+            const previewMat = Object.assign({}, mat, {
+                variations,
+                distributionMode: previewDistributionMode
+            });
+            const salt = Math.round(previewSeedOffset * 100) >>> 0;
 
-                const sx = margin + selectedVar.tx * step;
-                const sy = margin + selectedVar.ty * step;
-                ctx.drawImage(ts.image, sx, sy, state.TILE_SIZE, state.TILE_SIZE, c * cellSize, r * cellSize, cellSize, cellSize);
+            for (let r = 0; r < gridRows; r++) {
+                for (let c = 0; c < gridCols; c++) {
+                    const sampled = surfEng.sampleSurfaceVariation(previewMat, {
+                        col: c,
+                        row: r,
+                        layerData: simGrid,
+                        strokeSalt: salt
+                    }) || variations[0];
+                    simGrid[r][c] = sampled;
+
+                    const matchedVar = variations.find(v => v.tx === sampled.tx && v.ty === sampled.ty) || variations[0];
+                    counts.set(matchedVar, (counts.get(matchedVar) || 0) + 1);
+
+                    const sx = margin + sampled.tx * step;
+                    const sy = margin + sampled.ty * step;
+                    if (typeof drawXformFn === 'function' && (sampled.flipH || sampled.flipV || sampled.rotation)) {
+                        drawXformFn(ctx, ts.image, sx, sy, state.TILE_SIZE, state.TILE_SIZE, c * cellSize, r * cellSize, cellSize, cellSize, sampled.flipH, sampled.flipV, sampled.rotation);
+                    } else {
+                        ctx.drawImage(ts.image, sx, sy, state.TILE_SIZE, state.TILE_SIZE, c * cellSize, r * cellSize, cellSize, cellSize);
+                    }
+                }
+            }
+        } else {
+            for (let r = 0; r < gridRows; r++) {
+                for (let c = 0; c < gridCols; c++) {
+                    const selectedVar = window.TileWeaver.autotile.resolveSlotEntry(
+                        variations,
+                        c + previewSeedOffset,
+                        r + previewSeedOffset,
+                        previewDistributionMode
+                    ) || variations[0];
+
+                    counts.set(selectedVar, (counts.get(selectedVar) || 0) + 1);
+
+                    const sx = margin + selectedVar.tx * step;
+                    const sy = margin + selectedVar.ty * step;
+                    ctx.drawImage(ts.image, sx, sy, state.TILE_SIZE, state.TILE_SIZE, c * cellSize, r * cellSize, cellSize, cellSize);
+                }
+            }
+        }
+
+        // Overlay brick-staggered scattered tall foliage clumps in simulation preview when active (`RT2-13`)
+        const fcsPreview = window.TileWeaver.foliageClumpScatter;
+        const matIsBushNow = typeof mat.isBush === 'boolean'
+            ? mat.isBush
+            : (mat.aiMaterial === 'tall_grass' || mat.aiMaterial === 'bush');
+        if (matIsBushNow && fcsPreview && typeof fcsPreview.materialHasScatterClumps === 'function' && fcsPreview.materialHasScatterClumps(mat)) {
+            const tileScale = cellSize / Math.max(1, state.TILE_SIZE || 32);
+            const density = mat.scatterDensity || 'normal';
+            for (let r = 0; r < gridRows; r++) {
+                for (let c = 0; c < gridCols; c++) {
+                    const h0 = fcsPreview.hashSubCoord(c * 2, r * 2, Math.round(previewSeedOffset * 100) + (mat.vertexVal || 0));
+                    if (density === 'sparse' && (h0 % 100) >= 58) continue;
+                    const idx = fcsPreview.pickWeightedClumpIndex(mat.scatterClumps, h0);
+                    const frame = fcsPreview.resolveClumpDrawableFrame(mat.scatterClumps[idx], null, state.tilesets);
+                    if (!frame || !frame.image) continue;
+                    const dw = Math.max(2, Math.round(frame.width * tileScale));
+                    const dh = Math.max(2, Math.round(frame.height * tileScale));
+                    const rootX = Math.round((c + 0.5) * cellSize + (((h0 >>> 8) % 5) - 2));
+                    const rootY = Math.round((r + 0.82) * cellSize + ((c & 1) ? 1 : -1));
+                    ctx.drawImage(frame.image, frame.sx, frame.sy, frame.sw, frame.sh, Math.round(rootX - dw * 0.5), rootY - dh, dw, dh);
+                }
             }
         }
 
@@ -994,6 +1382,11 @@
 
         const linkedAutotilesCount = mat.autotileIds ? mat.autotileIds.length : 0;
         const variationsCount = getMaterialVariations(mat).length;
+        const thirdStatValue = mat.isSurface
+            ? (mat.patternMode === 'checkerboard' ? 'Checker' : (mat.patternMode === 'running_bond' ? 'Stagger' : 'Free'))
+            : linkedAutotilesCount;
+        const thirdStatLabel = mat.isSurface ? 'Pattern Mode' : 'Linked Autotiles';
+        const secondStatLabel = mat.isSurface ? 'Painted Cells' : 'Painted Vertices';
 
         statsContainer.innerHTML = `
             <div class="grid grid-cols-3 gap-2 text-center text-xs">
@@ -1003,11 +1396,11 @@
                 </div>
                 <div class="bg-slate-900 p-2 rounded border border-slate-800">
                     <span class="text-emerald-400 font-bold font-mono text-sm block">${cachedPaintedVerticesCount}</span>
-                    <span class="text-[10px] text-slate-400">Painted Vertices</span>
+                    <span class="text-[10px] text-slate-400">${secondStatLabel}</span>
                 </div>
                 <div class="bg-slate-900 p-2 rounded border border-slate-800">
-                    <span class="text-amber-400 font-bold font-mono text-sm block">${linkedAutotilesCount}</span>
-                    <span class="text-[10px] text-slate-400">Linked Autotiles</span>
+                    <span class="text-amber-400 font-bold font-mono text-sm block">${thirdStatValue}</span>
+                    <span class="text-[10px] text-slate-400">${thirdStatLabel}</span>
                 </div>
             </div>
         `;
